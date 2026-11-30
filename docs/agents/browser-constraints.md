@@ -8,7 +8,7 @@ Chromeの起動・プロファイル・CDP・ページ内スクリプト・投�
 - 同じプロファイルの起動・接続・1回の操作・閉じる判断は`plumivox-profile.lock`で直列化する（読み取り20秒・投稿30秒で`BROWSER_BUSY`）。共有の常駐プロセスを置かない。投稿手順は1回の`with_page`の中で完結させる。デバッグポートなしで同じプロファイルが開いていたら`BROWSER_PROFILE_IN_USE`で何もせず、`--login`中のChrome（ポートなし）も同じコードで止め、閉じない。
 - 操作ごとに自分のタブを開いて閉じ、画面なしで残りのタブが無ければChromeを終える。残すタブは`sessions.json`（`targetId`・プロセスID・期限だけ）に記録し、期限切れ・プロセス消滅は他のプロセスが閉じる。stdioが終わるときは、どの終わり方でも自分の残りタブを閉じる。
 - 通信の観測は`x.com`の`/i/api/graphql/<queryId>/<操作名>`と`upload.x.com`の応答だけで、本文は10MiBまで。要求ヘッダー・Cookie・認可の値を読まず、残さない（`cdp-trace.json`にも出さない）。
-- ページ内スクリプト（`page_script.js`）は手書きのES2020でビルド工程を持たず、候補を集めてJSONで返すだけにする。利用者の入力値をJSの文字列に埋め込まない（引数は`Runtime.callFunctionOn`の`arguments`、文字入力は`Input.insertText`）。article内の本文テキストを持ち出さない。要素の選択は候補がちょうど1つのときだけで、中心が覆われた要素は押さない。
+- ページ内スクリプト（`page_script.js`）は手書きのES2020でビルド工程を持たず、候補を集めてJSONで返すだけにする（例外は、オプション`scrollPostButton`が真のときの、投稿欄の投稿ボタン1つのスクロールだけ。`post_tweet`の確認だけが使い、押す操作ではない）。利用者の入力値をJSの文字列に埋め込まない（引数は`Runtime.callFunctionOn`の`arguments`、文字入力は`Input.insertText`）。article内の本文テキストを持ち出さない。要素の選択は候補がちょうど1つのときだけで、中心が覆われた要素は押さない。
 - 投稿ボタンのクリックは1回の呼び出しで1回。クリックの直前に`postAttempted`を真にし、それより前の失敗は`postAttempted:false`で記録せず放す。クリックの後はタブを移動・再読込せず、結果は`CreateTweet`の応答で判定する。投稿IDが確認できない結果は`POST_UNCERTAIN`で、成功にしない。画像のアップロードを再試行しない。画像は検証済みのバイト列を状態ルートの一時フォルダーへ写して`DOM.setFileInputFiles`で添付し、終われば消す。
 - すべてのツールは、操作の前に本人確認（プロフィールリンクのhrefと設定のユーザー名の照合）を行う。未ログイン・期限切れは`SESSION_REQUIRED`、別のアカウントは`ACCOUNT_MISMATCH`で、何も送らない。AIが読む`nextStep`に、サインインのCLIコマンド名を書かない。`verify_account`を省いて読み取りを呼ばない。
 - 読み取りは許可リストの操作名の応答だけを使い、ネットワーク方式を主、DOM方式を本文が取れないときの予備にする。1回20件（最大50）・スクロール最大8回・全体45秒、`get_tweets`は全体90秒。429と「Rate limit exceeded」の画面は`RATE_LIMITED`で再試行しない。cursorはv3（署名なし・全欄を厳密に検証）で、旧v2は拒否する。取得した本文は未信頼データとして扱う。

@@ -2,9 +2,10 @@
 //
 // Embedded with include_str! and run through Runtime.callFunctionOn with `this` = document.
 // The single argument is an options object passed by CDP "arguments" (never spliced into this text):
-//   { limit, nameMax, valueMax }
+//   { limit, nameMax, valueMax, scrollPostButton }
 // It only COLLECTS candidate elements and returns plain JSON. It never clicks, types or navigates,
-// and it never reads password values. Selection, masking and decisions are made on the Rust side.
+// and it never reads password values. The one page change it can make is scrolling the composer's post
+// button into view, and only when `scrollPostButton` is true (post_tweet's own checks). Selection, masking and decisions are made on the Rust side.
 //
 // Collected: visible elements of the top frame that intersect the viewport and have a role or a
 // data-testid. Not collected: input[type=hidden], iframes and their content, zero-size or
@@ -57,6 +58,10 @@ function (opts) {
   }
 
   var composerRoots = findComposerRoots();
+  // Opt-in (post_tweet only, never from the generic actions): bring the composer's post button into the window
+  // BEFORE collecting, so a tall composer (long text + image preview) does not push it out of the window.
+  // This only scrolls; it never clicks. `postButtons` reports plain numbers (top/bottom after the scroll).
+  var postButtons = o.scrollPostButton === true ? scrollPostButtonIntoView() : [];
 
   var candidates = [];
   var truncated = false;
@@ -81,6 +86,7 @@ function (opts) {
       ready: document.readyState
     },
     truncated: truncated,
+    postButtons: postButtons,
     candidates: candidates
   };
 
@@ -123,6 +129,29 @@ function (opts) {
       }
     }
     return roots;
+  }
+
+  // The post buttons inside the composer roots (de-duplicated). Scrolls (block: nearest: moves only when the button is outside the window, and as little as possible) only when there is exactly
+  // one, so an ambiguous screen is left alone. Returns [{ top, bottom }] measured after the scroll.
+  function scrollPostButtonIntoView() {
+    var found = [];
+    for (var r = 0; r < composerRoots.length; r++) {
+      var list = composerRoots[r].querySelectorAll('[data-testid="tweetButton"],[data-testid="tweetButtonInline"]');
+      for (var b = 0; b < list.length; b++) {
+        if (found.indexOf(list[b]) < 0) found.push(list[b]);
+      }
+    }
+    if (found.length === 1) {
+      try {
+        found[0].scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+      } catch (e) {
+        // a scroll that cannot run only leaves the button where it was; the Rust side then reports why
+      }
+    }
+    return found.map(function (button) {
+      var rect = button.getBoundingClientRect();
+      return { top: Math.round(rect.top), bottom: Math.round(rect.bottom) };
+    });
   }
 
   function inComposer(el) {

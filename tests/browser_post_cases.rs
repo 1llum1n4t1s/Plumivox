@@ -1015,12 +1015,113 @@ async fn posting(h: &mut Harness) -> Result<()> {
                     && wait["attached"] == 1
                     && wait["finalizedUploads"] == 0
                     && wait["pendingRequests"] == 1
-                    && wait["postButtonReady"] == true,
+                    && wait["postButtonReady"] == true
+                    && wait["postButton"] == "ready"
+                    && wait["windowHeight"] == 800,
                 "Unexpected uploadWait: {e}"
             );
             ensure!(
                 post_clicks(&env.trace("alice")) == 0,
                 "Clicked after a timeout"
+            );
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "A post button below the window is scrolled into view before the click",
+        {
+            // 長い本文で投稿欄が伸び、投稿ボタンが窓の外にある。クリックの前の確認でスクロールする
+            let env = one_account(h)?;
+            env.scene("alice", "post-ok,button-offscreen")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(&c, "post_tweet", json!({"text":"text only"})).await?;
+            ensure!(v["tweetId"].is_string(), "No post ID: {v}");
+            ensure!(
+                post_clicks(&env.trace("alice")) == 1,
+                "Expected exactly one click"
+            );
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "The post button is scrolled into view again right before the click",
+        {
+            // `button-rescroll`: スクロールは要求した呼び出しの間だけ。クリック直前の確認が自分でスクロールしなければ見つからない
+            let env = one_account(h)?;
+            env.scene("alice", "post-ok,button-offscreen,button-rescroll")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(
+                &c,
+                "post_tweet",
+                json!({"text":"rescroll","images":[path_str(&env.png)]}),
+            )
+            .await?;
+            ensure!(v["tweetId"].is_string(), "No post ID: {v}");
+            ensure!(
+                post_clicks(&env.trace("alice")) == 1,
+                "Expected exactly one click"
+            );
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "With an image, a post button below the window is scrolled into view while waiting for the upload",
+        {
+            // 画像のプレビューで投稿欄が伸び、投稿ボタンが窓の外にある。添付の完了の判定でスクロールする
+            let env = one_account(h)?;
+            env.scene("alice", "post-ok,button-offscreen")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(
+                &c,
+                "post_tweet",
+                json!({"text":"with image","images":[path_str(&env.png)]}),
+            )
+            .await?;
+            ensure!(v["tweetId"].is_string(), "No post ID: {v}");
+            ensure!(
+                post_clicks(&env.trace("alice")) == 1,
+                "Expected exactly one click"
+            );
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "A post button that stays below the window is never clicked and the timeout says why",
+        {
+            let env = one_account(h)?;
+            env.scene("alice", "upload-stall,button-offscreen,button-stuck")?;
+            let mut c = env
+                .spawn(&Opts {
+                    upload_wait_ms: Some("1500"),
+                    ..Opts::default()
+                })
+                .await?;
+            let e = call_err(
+                &c,
+                "post_tweet",
+                json!({"text":"stuck below","images":[path_str(&env.png)]}),
+            )
+            .await?;
+            ensure!(
+                e["code"] == "IMAGE_UPLOAD_FAILED" && e["postAttempted"] == false,
+                "Unexpected timeout: {e}"
+            );
+            let wait = &e["uploadWait"];
+            ensure!(
+                wait["postButton"] == "notVisible"
+                    && wait["postButtonReady"] == false
+                    && wait["postButtonTop"] == 1100.0
+                    && wait["postButtonBottom"] == 1140.0
+                    && wait["windowHeight"] == 800,
+                "Unexpected uploadWait: {e}"
+            );
+            ensure!(
+                post_clicks(&env.trace("alice")) == 0,
+                "Clicked a button that was never in the window"
             );
             close(&mut c).await?;
         }

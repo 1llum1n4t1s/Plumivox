@@ -17,6 +17,10 @@
 //   候補 JSON を返す。`Input.insertText` は投稿欄の値に、`DOM.setFileInputFiles` は添付枚数と upload.x.com の応答に反映する。
 //   投稿ボタンの座標への `mousePressed` で CreateTweet の Network イベント（requestWillBeSent → responseReceived →
 //   loadingFinished）を出し、`Network.getResponseBody` が本文を返す
+//   投稿ボタンの位置の場面: `button-offscreen`（投稿ボタンが窓の外にあって候補に出ない。`scrollPostButton` の要求で
+//   スクロールされると出る）、`button-stuck`（`button-offscreen` と一緒に使う。要求を受けてもスクロールされない）、
+//   `button-rescroll`（`button-offscreen` と一緒に使う。スクロールは要求した呼び出しの間だけで、求めない収集では戻る）。
+//   `<user-data-dir>/fake-no-scroll.txt` ができた後に `scrollPostButton` を受けたら、その呼び出しを失敗にする
 // - S7 の場面: `post-hold`（クリックの後、`<user-data-dir>/fake-release.txt` ができるまで応答のイベントを保留する。
 //   送信中の別プロセス・プロセスの強制終了の試験用）、`slow-home[=ms]`（`Page.navigate` の応答を遅らせる。クリック前に
 //   取り消す試験用。既定 1500 ms）。ログイン（`--login`）の場面: `--remote-debugging-port` の無い起動は、`--login` が開く
@@ -110,6 +114,8 @@ struct PageModel {
     /// 画像を選んだ後に、`page_view` を返した回数（`sheet-after-upload` が、添付の完了の確認より後に覆いを出す基準）
     views_since_upload: std::cell::Cell<u32>,
     posted: bool,
+    /// `button-offscreen`: 投稿ボタンを窓の中へスクロールする要求（`scrollPostButton`）を受けたか
+    scrolled: bool,
     /// `unexpected-dialog` の覆いを閉じたか（`Page.navigate` で元に戻る）
     dialog_dismissed: bool,
     next_request: u64,
@@ -702,8 +708,35 @@ fn handle_command(
                 Ok(json!({ "result": { "type": "undefined" } }))
             }
         }
-        "Runtime.callFunctionOn" => {
-            let view = page_view(&state);
+        "Runtime.callFunctionOn" => 'call: {
+            // `button-offscreen`: 投稿ボタンが窓の外にあり、`scrollPostButton` の要求を受けるとスクロールされて見える。
+            // `button-stuck` を足すと、要求を受けてもスクロールされず、窓の外のまま（時間切れの理由の試験用）
+            let scroll = params["arguments"][0]["value"]["scrollPostButton"] == true;
+            // `<user-data-dir>/fake-no-scroll.txt` ができた後に `scrollPostButton` を受けたら失敗にする
+            // （汎用操作の経路がスクロールを求めない、という退行の検出用）
+            if scroll && state.user_data_dir.join("fake-no-scroll.txt").exists() {
+                break 'call Err("scrollPostButton was requested where it must not be".to_string());
+            }
+            if state.has("button-offscreen") && !state.has("button-stuck") {
+                if state.has("button-rescroll") {
+                    // `button-rescroll`: スクロールは、要求した呼び出しの間だけ有効。次に求めない収集では元の位置へ戻る
+                    state.page.scrolled = scroll;
+                } else if scroll {
+                    state.page.scrolled = true;
+                }
+            }
+            let mut view = page_view(&state);
+            if scroll && state.has("button-offscreen") {
+                let (top, bottom) = if state.page.scrolled {
+                    (
+                        POST_BUTTON_RECT[1],
+                        POST_BUTTON_RECT[1] + POST_BUTTON_RECT[3],
+                    )
+                } else {
+                    (1100.0, 1140.0)
+                };
+                view["postButtons"] = json!([{ "top": top, "bottom": bottom }]);
+            }
             let probe = params["arguments"][0]["value"]["probe"].clone();
             let value = if probe.is_object() {
                 // 押す直前の当たり判定の取り直し: その点を含む候補（無ければ null）
@@ -942,7 +975,10 @@ fn page_view(state: &State) -> Value {
         let mut button = element(2, "button", "tweetButtonInline", "button", POST_BUTTON_RECT);
         button["inComposer"] = json!(true);
         button["disabled"] = json!(page.composer.trim().is_empty());
-        candidates.push(button);
+        // `button-offscreen`: スクロールされるまで、投稿ボタンは窓の外にあって候補に出ない
+        if !state.has("button-offscreen") || page.scrolled {
+            candidates.push(button);
+        }
         if page.attachments > 0 {
             page.views_since_upload
                 .set(page.views_since_upload.get() + 1);

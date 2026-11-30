@@ -25,7 +25,7 @@ use crate::browser::network::{
 };
 use crate::browser::page::CdpPage;
 use crate::browser::script::{self, Candidate, PageView, Point, ScriptOptions};
-use crate::browser::select::{Query, clickable_point, find, select_one};
+use crate::browser::select::{Query, SelectError, clickable_point, find, select_one};
 use crate::error::AppError;
 use crate::storage::{new_private_file, private_directory};
 use crate::x::account_check::{self, SETTLE_WAIT};
@@ -431,7 +431,7 @@ fn resume_prepare(
         *stage = STAGE_IMAGE;
         staged = Some(attach_images(page, &mut observer, request, cancel, sent)?);
     }
-    poll_view(page, cancel, SETTLE_BEFORE_CLICK, |view| {
+    poll_view_scrolled(page, cancel, SETTLE_BEFORE_CLICK, |view| {
         account_check::require_ready(view, request.user_name)?;
         view_is_allowed(view)?;
         if !is_resume_path(&view.page.path, stopped_path) {
@@ -510,7 +510,7 @@ fn prepare_steps(
     }
 
     // クリック前の最終確認: 覆い・投稿欄の文字・添付の枚数・投稿ボタン
-    poll_view(page, cancel, SETTLE_BEFORE_CLICK, |view| {
+    poll_view_scrolled(page, cancel, SETTLE_BEFORE_CLICK, |view| {
         // 入力・添付の間にアカウントが切り替わっていないか、画面で照合し直す
         account_check::require_ready(view, request.user_name)?;
         check_composer_text(view, &request.post.text)?;
@@ -546,7 +546,7 @@ pub fn submit(
     let point = (|| -> Result<Point, AppError> {
         cancel.check()?;
         // クリックの直前に、どの経路でも添付の枚数が画像の数と等しいことを確かめる
-        let view = poll_view(page, cancel, SETTLE_BEFORE_CLICK, |view| {
+        let view = poll_view_scrolled(page, cancel, SETTLE_BEFORE_CLICK, |view| {
             account_check::require_ready(view, &prepared.user_name)?;
             check_attachments(view, uploads)?;
             select_post_button(view).map(|_| ())
@@ -652,9 +652,21 @@ fn find_toast_id(page: &CdpPage, user_name: &str, cancel: &CancelSignal) -> Opti
 
 /// 画面の候補を集める。上限で打ち切られたら（覆いやトーストを見落とすので）止める
 fn collect(page: &CdpPage, cancel: &CancelSignal) -> Result<PageView, AppError> {
+    collect_with(page, cancel, false)
+}
+
+/// `collect` に、集める前の投稿ボタンのスクロールを選べるようにしたもの。投稿ボタンが押せるかを確かめる
+/// 前（添付の完了の判定・クリック前の確認）は `true` にする。長い本文と画像のプレビューで投稿欄が縦に伸びると、
+/// ボタンが窓（窓の高さ`innerHeight`）の外へ出て候補から消えるため。スクロールは投稿ボタンを押す操作ではない
+fn collect_with(
+    page: &CdpPage,
+    cancel: &CancelSignal,
+    scroll_post_button: bool,
+) -> Result<PageView, AppError> {
     let options = ScriptOptions {
         limit: CANDIDATE_LIMIT,
         value_max: VALUE_MAX,
+        scroll_post_button,
         ..ScriptOptions::default()
     };
     let view = script::collect(page, &options, cancel)?;
@@ -674,9 +686,29 @@ fn poll_view(
     wait: Duration,
     check: impl Fn(&PageView) -> Result<(), AppError>,
 ) -> Result<PageView, AppError> {
+    poll_view_with(page, cancel, wait, false, check)
+}
+
+/// `poll_view` で、集めるたびに投稿ボタンを窓の中へスクロールする（クリック前の確認用。`collect_with` 参照）
+fn poll_view_scrolled(
+    page: &CdpPage,
+    cancel: &CancelSignal,
+    wait: Duration,
+    check: impl Fn(&PageView) -> Result<(), AppError>,
+) -> Result<PageView, AppError> {
+    poll_view_with(page, cancel, wait, true, check)
+}
+
+fn poll_view_with(
+    page: &CdpPage,
+    cancel: &CancelSignal,
+    wait: Duration,
+    scroll_post_button: bool,
+    check: impl Fn(&PageView) -> Result<(), AppError>,
+) -> Result<PageView, AppError> {
     let deadline = Instant::now() + wait;
     loop {
-        let view = collect(page, cancel)?;
+        let view = collect_with(page, cancel, scroll_post_button)?;
         reject_overlay(&view)?;
         match check(&view) {
             Ok(()) => return Ok(view),
@@ -814,6 +846,31 @@ fn post_button(view: &PageView) -> Result<(usize, &Candidate), AppError> {
     }
 }
 
+/// 投稿ボタンが押せない理由を固定の語で返す（時間切れの診断用。`ready` は押せる）。
+/// `none`: 投稿欄に投稿ボタンが無い / `multiple`: 2つ以上ある / `notVisible`: ある（または窓の外）が見えていない /
+/// `disabled`: 無効 / `covered`: 中心が別の要素に覆われている / `ready`: 押せる
+fn post_button_state(view: &PageView) -> &'static str {
+    let in_window: Vec<&Candidate> = view
+        .candidates
+        .iter()
+        .filter(|c| c.in_composer && POST_BUTTON_TESTIDS.contains(&c.testid.as_str()))
+        .collect();
+    match in_window.as_slice() {
+        [] => match view.post_buttons.len() {
+            0 => "none",
+            1 => "notVisible",
+            _ => "multiple",
+        },
+        [button] => match clickable_point(button) {
+            Ok(_) => "ready",
+            Err(SelectError::NotVisible) => "notVisible",
+            Err(SelectError::Disabled) => "disabled",
+            Err(_) => "covered",
+        },
+        _ => "multiple",
+    }
+}
+
 /// 投稿欄の中の添付の数。添付の入れ物（`data-testid="attachments"`。`page_script.js` の `inAttachments`）の
 /// 中の画像 1 枚ごとに `role="group"` の枠が 1 つある（取り消しボタンには testid が無く、名前は表示言語で
 /// 変わるので使わない）。入れ物自身は role が無く、枠にならない。投稿欄の外（タイムラインの投稿など）は数えない
@@ -937,7 +994,8 @@ fn wait_for_uploads(
                 UploadState::Other => {}
             }
         }
-        let view = collect(page, cancel)?;
+        // 投稿ボタンが押せるかを見る前に窓の中へ寄せる（画像のプレビューで欄が伸びると窓の外へ出る）
+        let view = collect_with(page, cancel, true)?;
         reject_overlay(&view)?;
         let attached = attachment_count(&view);
         if attached > expected {
@@ -966,8 +1024,15 @@ fn wait_for_uploads(
                     "finalizedUploads": finalized,
                     "pendingRequests": observer.in_flight().len(),
                     "postButtonReady": select_post_button(&view).is_ok(),
+                    "postButton": post_button_state(&view),
+                    "windowHeight": view.page.height,
                 }
             });
+            // ボタンが 1 つだけ見つかったときは、窓に対する位置（スクロール後の上端・下端）の数も足す
+            if let [span] = view.post_buttons.as_slice() {
+                error.details["uploadWait"]["postButtonTop"] = json!(span.top);
+                error.details["uploadWait"]["postButtonBottom"] = json!(span.bottom);
+            }
             return Err(error);
         }
     }

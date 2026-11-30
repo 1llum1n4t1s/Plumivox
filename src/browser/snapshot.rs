@@ -362,6 +362,7 @@ mod tests {
                 ..PageInfo::default()
             },
             truncated: false,
+            post_buttons: Vec::new(),
             candidates: candidates
                 .into_iter()
                 .enumerate()

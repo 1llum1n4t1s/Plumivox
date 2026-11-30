@@ -572,6 +572,8 @@ async fn targets(h: &mut Harness) -> Result<()> {
             let env = dialog_env(h, IX)?;
             let mut c = env.spawn(&guard_opts()).await?;
             let session = session_of(&stuck_post(&c, "ix recheck").await?)?;
+            // 汎用操作（snapshot・action）はスクロールを求めない。求めたら偽 Chrome が呼び出しを失敗にする
+            std::fs::write(env.profile("alice")?.join("fake-no-scroll.txt"), b"x")?;
             let text = snapshot_text(&c, &session).await?;
             let shifting = ref_of(&text, "\"Shifting\"")?;
             // 同じ要素は、当たり判定が変わらなければ押せる

@@ -34,6 +34,10 @@ pub struct ScriptOptions {
     pub name_max: u32,
     /// 値の最大文字数（投稿欄の照合には大きめにする）
     pub value_max: u32,
+    /// 集める前に、投稿欄の投稿ボタン（ちょうど 1 つのとき）を窓の中へスクロールする（窓の外にあるときだけ最小限動かし、窓の中なら動かさない）。
+    /// 長い本文と画像のプレビューで欄が縦に伸びても、ボタンが窓の外へ出て候補から消えないようにする。
+    /// スクロールだけで、押しはしない。`post_tweet` の確認だけが使い、汎用操作は使わない
+    pub scroll_post_button: bool,
 }
 
 impl Default for ScriptOptions {
@@ -42,8 +46,16 @@ impl Default for ScriptOptions {
             limit: 700,
             name_max: 1000,
             value_max: 600,
+            scroll_post_button: false,
         }
     }
+}
+
+/// 投稿欄の投稿ボタン 1 つの上端・下端（ビューポート座標。`scroll_post_button` のときだけ返る。窓の外でも出る）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
+pub struct ButtonSpan {
+    pub top: f64,
+    pub bottom: f64,
 }
 
 /// 矩形（ビューポート座標）
@@ -210,6 +222,9 @@ pub struct PageView {
     pub page: PageInfo,
     /// 上限で打ち切ったか
     pub truncated: bool,
+    /// 投稿欄の中の投稿ボタンの位置（`scroll_post_button` のときだけ。窓の外のボタンも含む。理由の切り分け用）
+    #[serde(rename = "postButtons")]
+    pub post_buttons: Vec<ButtonSpan>,
     pub candidates: Vec<Candidate>,
 }
 
