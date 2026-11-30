@@ -2,7 +2,6 @@
 
 Plumivox のリリース・Windows 配布（Setup）・R2 への成果物保存に関する規約。
 
-- Plumivoxは今後のリリースでもXへのリリース告知を行わない。`vava`の告知工程は非該当とし、告知用の画像生成・ログイン・投稿も行わない。
 - Windowsの配布はSetup（Velopack）を既定にする（本人が2026-11-15に決定）。ユーザー単位・管理者不要・署名付きの`PlumivoxApp-win-Setup.exe`で導入し、更新は公開R2（`https://plumivox-updates.kagayoi.com/velopack/`）から取得して既定でログオン時に適用する。設計と境界は [Setup（Velopack）](setup-velopack.md) を参照する。GitHubの最新`main`を参照する既存プラグイン経路（`mcp.json`と同梱`dist/`）は、R2配信を確かめてから縮小するまで併存させ、今回の変更で削除しない。macOSは`osx`チャネルを配信するまでプラグイン経路を使う。
 - Windows x64・macOS arm64本体のCI成果物（`windows-x64`・`macos-arm64`）は`distribution.yml`から非公開R2（`plumivox-artifacts`）へ保存する。CIのjobは`guard`・`unix`（`macos-latest`だけ）・`windows`・`velopack`。`distribution.yml`は`main`のコミットに付けた軽量タグ`v<版>`の push（同じタグでの手動再実行を含む）で起動し、Setupの配信は同じワークフローの`velopack` jobが`windows` jobの成功後に公開R2（`plumivox-updates`）の`velopack/`へ書く。`main`の手動起動はmacOSの非公開成果物だけを作る。`v<版>`タグの push は公開操作なので、`vava`（版の更新・公開の依頼）でだけ行う。CIの手順はRustで実行し、PowerShellスクリプトを使わない。プラグインの起動時ダウンロードへは切り替えない。設定・取得・保持は [distribution.md](../distribution.md) を参照する。R2の実操作・Setupの公開・CI起動は依頼に含まれる場合だけ行う。
 - 配布CIは実Windowsと実macOSで各OSのE2E（偽Chrome）を実行する。検証後にfixture機能なしで正式配布物を再ビルドする。Keychain・SSH・Linuxの工程は無い。
