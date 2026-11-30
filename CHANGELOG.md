@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## 1.0.23 - 2026-11-30
+
+### 変更
+
+- X の操作を twitterapi.io と VPS の管理プロキシから、アカウントごとの専用プロファイルの Google Chrome を操作する方式へ載せ替えました。API キー・プロキシ・X のパスワードは不要になり、`plumivox --login` で開いた Chrome で本人がログインします。
+- `plumivox --login` は普通の Chrome の窓を開き、窓を閉じた後にログイン中のアカウントが設定と一致するかを確かめます（macOS では Cmd+Q で Chrome を終了します）。
+- 複数のアカウントを取り違えないよう、ユーザー名の照合、同じ X アカウントを指す設定が重なっているときの実行の拒否（`ACCOUNT_DUPLICATE`）、全応答への `account` と `userName` の付与を入れました。
+- ログイン状態の確認は `check_session` に変わり、`login_account`・`refresh_session` は無くなりました。`get_following_feed` は「フォロー中」のタイムラインを返し、`maxAccounts`・`followingCursor` は無くなりました。
+
+### 追加
+
+- 固定の手順が想定外の画面で止まったときだけ使える `browser_snapshot`（伏字にした画面構造）と `browser_action` を足しました。
+
+### 修正
+
+- 読み取りで X がエラーだけを返したとき、0 件として扱わず `BROWSER_UNEXPECTED_SCREEN` を返すようにしました。続きの取得が時間内に届かないときは `reachedEnd:false`・`stoppedBy:"timeout"` を返します。
+
+### 削除
+
+- 管理プロキシのオプションを廃止しました。`--proxy-daemon`・`--relay-log` は使い方の案内を出して終了し、`--setup` の `--prepare-key`・`--private-key-path`・`--api-key` はエラーになります。
+
 ## 1.0.22 - 2026-11-29
 
 ### 追加
