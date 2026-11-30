@@ -20,7 +20,7 @@ Plumivoxは、ログイン済みのChromeをChrome DevTools Protocolで操作し
 
 ## 1. 導入して、アカウントを設定する
 
-WindowsでSetup（[README](readme/ja/installation.md)）を使って導入した場合は、プラグインの追加は不要です。以下の手順の`dist/plumivox.exe`の代わりに`%LOCALAPPDATA%\PlumivoxApp\current\plumivox.exe`を使います（PowerShellでは`& "$env:LOCALAPPDATA\PlumivoxApp\current\plumivox.exe" --setup`）。設定・Chromeのプロファイルの保存先はプラグイン版と同じです。Setupの導入先は更新で中身が入れ替わるため、そこを`--settings-path`に指定すると拒否します。
+WindowsでSetup（[README](../README.ja.md#インストール)）を使って導入した場合は、プラグインの追加は不要です。以下の手順の`dist/plumivox.exe`の代わりに`%LOCALAPPDATA%\PlumivoxApp\current\plumivox.exe`を使います（PowerShellでは`& "$env:LOCALAPPDATA\PlumivoxApp\current\plumivox.exe" --setup`）。設定・Chromeのプロファイルの保存先はプラグイン版と同じです。Setupの導入先は更新で中身が入れ替わるため、そこを`--settings-path`に指定すると拒否します。
 
 プラグイン版の取得元はGitHubの最新`main`です。次のWindows向けコマンド例はPowerShellで実行します。
 

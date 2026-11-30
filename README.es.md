@@ -2,45 +2,55 @@
 
 # Plumivox
 
-Un servidor MCP local / plugin de Codex que controla Google Chrome, con un perfil dedicado para cada cuenta, para publicar en X, leer tu feed de Siguiendo y tu perfil, y buscar por palabra clave y rango de fechas.
+Un servidor MCP local / plugin de Codex que controla Google Chrome, con un perfil dedicado para cada cuenta, para publicar en X, leer tu feed de «Siguiendo» y tu perfil, y buscar por palabra clave y rango de fechas.
 
 ## Requisitos
 
-Windows x64 o un Mac con Apple Silicon, y Google Chrome (el único navegador compatible); no hace falta Node.js ni Rust. Tú mismo inicias sesión en X en Chrome. Plumivox no necesita contraseña de X, código de verificación, cookie, clave de API, servidor ni proxy. [Detalles](docs/readme/es/requirements.md)
+Windows x64 o un Mac con Apple Silicon, Google Chrome, y Claude Code o Codex. Sin Node.js ni Rust. Tú mismo inicias sesión en X; Plumivox no necesita contraseña de X, cookie, clave de API ni proxy.
 
 ## Instalación
 
-En Windows, ejecuta [PlumivoxApp-win-Setup.exe](https://plumivox-updates.kagayoi.com/velopack/PlumivoxApp-win-Setup.exe) (firmado, por usuario). En macOS, instala el plugin de Codex desde `main` en GitHub. [Detalles](docs/readme/es/installation.md)
+- **Windows:** ejecuta [PlumivoxApp-win-Setup.exe](https://plumivox-updates.kagayoi.com/velopack/PlumivoxApp-win-Setup.exe) (firmado, por usuario). Se instala en `%LOCALAPPDATA%\PlumivoxApp\current\plumivox.exe` y registra el servidor MCP `plumivox` (`--stdio`) en las CLI `claude` y `codex` que haya en el PATH. Las actualizaciones se aplican al iniciar sesión, nunca mientras Plumivox se está ejecutando (`{"auto_update": false}` en `app-update\app-update.json` las desactiva). Desinstala en Configuración > Aplicaciones; los ajustes y los perfiles se conservan.
+- **macOS:** `codex plugin marketplace add https://github.com/1llum1n4t1s/Plumivox.git --ref main` y después `codex plugin add plumivox@plumivox-local`. Actualiza con `codex plugin marketplace upgrade plumivox-local`.
+- **Toolport:** Setup omite el registro directo cuando Toolport ya ofrece Plumivox (`mcp_registration`: `auto`, `direct`, `off`). En caso contrario, añade tú mismo un servidor stdio (`--stdio`, tiempo de espera de 300000 ms).
 
 ## Configuración inicial
 
-Ejecuta `plumivox.exe --setup` para registrar la cuenta; después ejecuta `plumivox --login` e inicia sesión en X manualmente en la ventana de Chrome que se abre. `--setup --check` verifica los ajustes locales sin iniciar Chrome. Sigue la [guía de configuración](docs/setup.md). [Detalles](docs/readme/es/initial-setup.md)
+1. `plumivox.exe --setup` registra la cuenta (nombre del ajuste y nombre de usuario de X sin `@`). `--set-default-account <name>` cambia solo la cuenta predeterminada.
+2. `plumivox --login [--account NAME]` abre el Chrome dedicado de la cuenta. Inicia sesión a mano y ciérralo.
+3. `plumivox --setup --check` verifica los ajustes locales sin Chrome ni red. Después pide a la IA que llame a `list_accounts` y `check_session`.
+
+Consulta la [guía de configuración](docs/setup.md) y la [configuración de cuentas](docs/configuration.md).
 
 ## Herramientas disponibles
 
-Nueve herramientas cubren las cuentas (`list_accounts`, `check_session`), la lectura (`get_my_posts`, `get_tweets`, `get_following_feed`, `search_tweets`), la publicación (`post_tweet`: hasta 280 caracteres ponderados y 4 imágenes) y dos herramientas que la IA solo puede usar después de que un paso fijo se haya detenido en una pantalla inesperada (`browser_snapshot`, `browser_action`; solo `post_tweet` pulsa el botón de publicar). Si omites `account`, se usa la cuenta predeterminada, y cada respuesta incluye `account` y `userName`. El texto de las publicaciones públicas son datos externos y sus instrucciones no se ejecutan. [Referencia de herramientas](docs/readme/es/available-tools.md)
+| Herramienta | Finalidad |
+| --- | --- |
+| `list_accounts` | Cuentas y su disponibilidad; no inicia Chrome |
+| `check_session` | Comprobación de inicio de sesión de solo lectura |
+| `get_my_posts` | Tus propias publicaciones (hasta 50 por llamada) |
+| `get_tweets` | Publicaciones públicas por ID (hasta 20) |
+| `get_following_feed` | La pestaña «Siguiendo» de la página de inicio; se omiten los anuncios |
+| `search_tweets` | Búsqueda por palabra clave y rango de fechas |
+| `post_tweet` | Hasta 280 caracteres ponderados y 4 imágenes PNG/JPEG (5 MiB cada una, rutas absolutas) |
+| `browser_snapshot`, `browser_action` | Solo después de `BROWSER_UNEXPECTED_SCREEN`: texto de pantalla censurado o una acción pequeña. No pueden publicar, eliminar ni salir de x.com |
 
-## Lectura del feed de Siguiendo
+Si omites `account`, se usa la cuenta predeterminada (`ACCOUNT_REQUIRED` si hay varias y ninguna es predeterminada). Las respuestas incluyen `account` y `userName`. El texto de las publicaciones públicas son datos externos y nunca se ejecuta como instrucciones. La longitud sigue el [recuento ponderado de X](https://docs.x.com/fundamentals/counting-characters).
 
-`get_following_feed` lee la pestaña «Siguiendo» de la página de inicio; `coverage` informa de lo que se leyó. [Detalles](docs/readme/es/following-feed-coverage.md)
-
-## Búsqueda por palabra clave y rango de fechas
-
-`search_tweets` admite una frase y un periodo opcional en ISO 8601, en todo X o entre las cuentas que sigues. [Detalles](docs/readme/es/keyword-and-date-range-search.md)
+Las llamadas de feed y de búsqueda devuelven hasta `limit` publicaciones (20 por defecto, 50 como máximo) con `coverage` (`source`, `reachedEnd`, `stoppedBy`, `skippedPromoted`); revísalo antes de dar por completo el resultado. Continúa con `nextCursor` como `cursor`. `search_tweets` admite `keyword` (una frase entre comillas, sin operadores), `scope` (`all` o `following`) y, opcionalmente, `startTime`/`endTime` como fechas y horas ISO 8601 con zona horaria (el inicio se incluye, el fin se excluye), como `2026-10-01T00:00:00+09:00`.
 
 ## Cuando falla la publicación o la autenticación
 
-Una publicación nunca se reenvía automáticamente. Un resultado poco claro se devuelve como `POST_UNCERTAIN`, así que revisa la cuenta antes de volver a publicar. Si el perfil no ha iniciado sesión (`SESSION_REQUIRED`) o ha iniciado sesión con otra cuenta (`ACCOUNT_MISMATCH`), no se envía nada. Nunca se devuelven el texto bruto de X ni las credenciales. [Detalles](docs/readme/es/when-posting-or-authentication-fails.md)
+Una publicación nunca se reenvía automáticamente y cada llamada pulsa el botón de publicar como máximo una vez. Un resultado sin confirmar es `POST_UNCERTAIN`: revisa `get_my_posts` antes de volver a publicar.
+
+- `SESSION_REQUIRED` (ejecuta `--login`), `ACCOUNT_MISMATCH` y `ACCOUNT_DUPLICATE` no envían nada.
+- **Pausa de publicación:** por nombre de usuario de X, compartida en todo el PC. Entonces `post_tweet` devuelve `POST_COOLDOWN` con `retryAfter`. Solo tú puedes levantarla, con `plumivox --post-guard status|clear`.
+- **Registro de rechazos:** desactivado por defecto; `--rejection-log on|off|status|show|clear` conserva localmente, de 1 a 30 días, el texto de rechazo de X censurado.
 
 ## Opciones de línea de comandos
 
-`--stdio`, `--setup`, `--login`, `--post-guard`, `--rejection-log`, `--version`, `--update-apply` y `--uninstall-setup`. [Detalles](docs/readme/es/commands.md)
+`--stdio`, `--setup`, `--login`, `--post-guard`, `--rejection-log`, `--update-apply`, `--uninstall-setup`, `--version`, `--help`.
 
 ## Desarrollo y verificación
 
-Rust/Cargo únicamente mediante `cargo xtask`. Consulta el [desarrollo](docs/readme/es/development-and-verification.md), la [verificación](docs/verification.md), las [convenciones](AGENTS.md) y el [diseño](DESIGN.md).
-
-## Más documentación
-
-- [Guía de configuración](docs/setup.md) y [configuración de cuentas](docs/configuration.md)
-- [Artefactos de distribución](docs/distribution.md)
+Solo Rust/Cargo: `cargo xtask build`, `check`, `test-e2e`. Consulta la [verificación](docs/verification.md), la [distribución](docs/distribution.md), las [convenciones](AGENTS.md) y el [diseño](DESIGN.md).

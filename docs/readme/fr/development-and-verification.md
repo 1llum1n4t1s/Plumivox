@@ -1,7 +1,0 @@
-# Développement et vérification
-
-Node.js n'est pas nécessaire pour développer, compiler ou tester. Utilisez uniquement Rust/Cargo, via `cargo xtask build`, `cargo xtask check` et `cargo xtask test-e2e`. Les parcours du navigateur sont vérifiés avec un faux Chrome ; aucun test ne touche donc x.com ni vos vrais profils Chrome. Remplacez tout enregistrement qui spécifie un ancien lanceur Node par le démarrage natif décrit dans l'[installation](installation.md).
-
-Sous Windows, `cargo xtask build` met à jour `dist/plumivox.exe` après signature et vérification de la signature avec Sigilune (signature dans le cloud de Certum SimplySign). La CI de distribution signe aussi les artefacts Windows avec Sigilune avant de les stocker. Pour les réglages de la machine de développement et les Secrets de CI nécessaires à la signature, consultez les [artefacts de distribution](../../distribution.md). Setup Windows est empaqueté avec `cargo xtask velopack-pack` et vérifié de façon isolée avec `cargo xtask test-setup-velopack-e2e`, sans toucher à une installation réelle. La distribution n'est effectuée que par le travail de distribution de Setup de `distribution.yml`, qui démarre sur un push d'une étiquette légère `v<version>` sur un commit de `main`.
-
-Consultez la [procédure de compilation et de vérification pour les développeurs](../../verification.md), les [conventions de travail](../../../AGENTS.md) et la [conception du système](../../../DESIGN.md).

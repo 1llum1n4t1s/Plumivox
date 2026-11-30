@@ -2,45 +2,55 @@
 
 # Plumivox
 
-Ein lokaler MCP-Server / Codex-Plugin, der Google Chrome mit je einem eigenen Profil pro Konto steuert, um auf X zu posten, den Following-Feed und das Profil zu lesen und nach Stichwort und Zeitraum zu suchen.
+Ein lokaler MCP-Server / Codex-Plugin, der Google Chrome mit einem eigenen Profil für jedes Konto steuert, um auf X zu posten, Ihren Following-Feed und Ihr Profil zu lesen und nach Stichwort und Zeitraum zu suchen.
 
 ## Voraussetzungen
 
-Windows x64 oder ein Mac mit Apple Silicon sowie Google Chrome (der einzige unterstützte Browser); weder Node.js noch Rust sind nötig. Sie melden sich selbst in Chrome bei X an. Plumivox braucht weder ein X-Passwort noch einen Bestätigungscode, ein Cookie, einen API-Schlüssel, einen Server oder einen Proxy. [Details](docs/readme/de/requirements.md)
+Windows x64 oder ein Mac mit Apple Silicon, Google Chrome sowie Claude Code oder Codex. Weder Node.js noch Rust. Sie melden sich selbst bei X an; Plumivox braucht weder ein X-Passwort noch ein Cookie, einen API-Schlüssel oder einen Proxy.
 
 ## Installation
 
-Unter Windows führen Sie [PlumivoxApp-win-Setup.exe](https://plumivox-updates.kagayoi.com/velopack/PlumivoxApp-win-Setup.exe) aus (signiert, pro Benutzer). Unter macOS installieren Sie das Codex-Plugin aus GitHub `main`. [Details](docs/readme/de/installation.md)
+- **Windows:** Führen Sie [PlumivoxApp-win-Setup.exe](https://plumivox-updates.kagayoi.com/velopack/PlumivoxApp-win-Setup.exe) aus (signiert, pro Benutzer). Es wird nach `%LOCALAPPDATA%\PlumivoxApp\current\plumivox.exe` installiert und registriert den MCP-Server `plumivox` (`--stdio`) bei den im PATH vorhandenen CLIs `claude` und `codex`. Updates werden bei der Anmeldung angewendet, nie während Plumivox läuft (`{"auto_update": false}` in `app-update\app-update.json` deaktiviert sie). Deinstallieren Sie unter Einstellungen > Apps; Einstellungen und Profile bleiben erhalten.
+- **macOS:** `codex plugin marketplace add https://github.com/1llum1n4t1s/Plumivox.git --ref main`, danach `codex plugin add plumivox@plumivox-local`. Aktualisieren Sie mit `codex plugin marketplace upgrade plumivox-local`.
+- **Toolport:** Setup überspringt die direkte Registrierung, wenn Toolport Plumivox bereits bereitstellt (`mcp_registration`: `auto`, `direct`, `off`). Andernfalls fügen Sie selbst einen stdio-Server hinzu (`--stdio`, Zeitlimit 300000 ms).
 
 ## Ersteinrichtung
 
-Führen Sie `plumivox.exe --setup` aus, um das Konto zu registrieren, dann `plumivox --login`, und melden Sie sich im geöffneten Chrome-Fenster von Hand bei X an. `--setup --check` prüft die lokalen Einstellungen, ohne Chrome zu starten. Folgen Sie der [Einrichtungsanleitung](docs/setup.md). [Details](docs/readme/de/initial-setup.md)
+1. `plumivox.exe --setup` registriert das Konto (Einstellungsname und X-Benutzername ohne `@`). `--set-default-account <name>` ändert nur das Standardkonto.
+2. `plumivox --login [--account NAME]` öffnet das dedizierte Chrome des Kontos. Melden Sie sich von Hand an und schließen Sie es dann.
+3. `plumivox --setup --check` prüft die lokalen Einstellungen ohne Chrome und ohne Netzwerk. Lassen Sie danach die KI `list_accounts` und `check_session` aufrufen.
+
+Siehe die [Einrichtungsanleitung](docs/setup.md) und die [Kontokonfiguration](docs/configuration.md).
 
 ## Verfügbare Tools
 
-Neun Tools decken Konten (`list_accounts`, `check_session`), Lesen (`get_my_posts`, `get_tweets`, `get_following_feed`, `search_tweets`), Posten (`post_tweet`: bis zu 280 gewichtete Zeichen und 4 Bilder) und zwei Tools ab, die die KI erst verwenden darf, nachdem ein fester Schritt auf einem unerwarteten Bildschirm gestoppt hat (`browser_snapshot`, `browser_action`; nur `post_tweet` drückt die Schaltfläche zum Posten). Ohne Angabe von `account` wird das Standardkonto verwendet, und jede Antwort enthält `account` und `userName`. Der Text öffentlicher Posts besteht aus externen Daten, und darin enthaltene Anweisungen werden nicht ausgeführt. [Tool-Referenz](docs/readme/de/available-tools.md)
+| Tool | Zweck |
+| --- | --- |
+| `list_accounts` | Konten und Bereitschaft; startet kein Chrome |
+| `check_session` | Schreibgeschützte Anmeldeprüfung |
+| `get_my_posts` | Ihre eigenen Posts (bis zu 50 pro Aufruf) |
+| `get_tweets` | Öffentliche Posts nach ID (bis zu 20) |
+| `get_following_feed` | Der Home-Tab „Following“; Werbung wird übersprungen |
+| `search_tweets` | Suche nach Stichwort und Zeitraum |
+| `post_tweet` | Bis zu 280 gewichtete Zeichen und 4 PNG/JPEG-Bilder (je 5 MiB, absolute Pfade) |
+| `browser_snapshot`, `browser_action` | Nur nach `BROWSER_UNEXPECTED_SCREEN`: geschwärzter Bildschirmtext oder eine kleine Aktion. Können weder posten noch löschen noch x.com verlassen |
 
-## Den Following-Feed lesen
+Ohne Angabe von `account` wird das Standardkonto verwendet (`ACCOUNT_REQUIRED`, wenn mehrere existieren und keines Standard ist). Antworten enthalten `account` und `userName`. Der Text öffentlicher Posts besteht aus externen Daten und wird nie als Anweisung ausgeführt. Die Länge folgt der [gewichteten Zählung von X](https://docs.x.com/fundamentals/counting-characters).
 
-`get_following_feed` liest den Home-Tab „Following“; `coverage` gibt an, was gelesen wurde. [Details](docs/readme/de/following-feed-coverage.md)
-
-## Suche nach Stichwort und Zeitraum
-
-`search_tweets` nimmt eine Wortgruppe und einen optionalen Zeitraum nach ISO 8601 entgegen und sucht auf ganz X oder unter den Konten, denen Sie folgen. [Details](docs/readme/de/keyword-and-date-range-search.md)
+Feed- und Suchaufrufe liefern bis zu `limit` Posts (Standard 20, maximal 50) mit `coverage` (`source`, `reachedEnd`, `stoppedBy`, `skippedPromoted`); prüfen Sie es, bevor Sie von Vollständigkeit ausgehen. Setzen Sie mit `nextCursor` als `cursor` fort. `search_tweets` nimmt `keyword` (eine Wortgruppe in Anführungszeichen, keine Operatoren), `scope` (`all` oder `following`) und optional `startTime`/`endTime` als ISO-8601-Datum mit Uhrzeit und Zeitzone entgegen (Beginn eingeschlossen, Ende ausgeschlossen), etwa `2026-10-01T00:00:00+09:00`.
 
 ## Wenn Posten oder Authentifizierung fehlschlägt
 
-Ein Post wird nie automatisch erneut gesendet. Ein unklares Ergebnis wird als `POST_UNCERTAIN` zurückgegeben; prüfen Sie daher das Konto, bevor Sie erneut posten. Ist das Profil nicht angemeldet (`SESSION_REQUIRED`) oder als anderes Konto angemeldet (`ACCOUNT_MISMATCH`), wird nichts gesendet. Roher X-Text und Zugangsdaten werden nie zurückgegeben. [Details](docs/readme/de/when-posting-or-authentication-fails.md)
+Ein Post wird nie automatisch erneut gesendet, und jeder Aufruf klickt die Schaltfläche zum Posten höchstens einmal. Ein unbestätigtes Ergebnis ist `POST_UNCERTAIN`: Prüfen Sie `get_my_posts`, bevor Sie erneut posten.
+
+- `SESSION_REQUIRED` (führen Sie `--login` aus), `ACCOUNT_MISMATCH` und `ACCOUNT_DUPLICATE` senden nichts.
+- **Post-Pause:** pro X-Benutzername, gemeinsam für den gesamten PC. `post_tweet` gibt dann `POST_COOLDOWN` mit `retryAfter` zurück. Nur Sie können sie aufheben, mit `plumivox --post-guard status|clear`.
+- **Ablehnungsprotokoll:** standardmäßig aus; `--rejection-log on|off|status|show|clear` speichert geschwärzten X-Ablehnungstext 1 bis 30 Tage lokal.
 
 ## Befehlszeilenoptionen
 
-`--stdio`, `--setup`, `--login`, `--post-guard`, `--rejection-log`, `--version`, `--update-apply` und `--uninstall-setup`. [Details](docs/readme/de/commands.md)
+`--stdio`, `--setup`, `--login`, `--post-guard`, `--rejection-log`, `--update-apply`, `--uninstall-setup`, `--version`, `--help`.
 
 ## Entwicklung und Verifikation
 
-Rust/Cargo ausschließlich über `cargo xtask`. Siehe [Entwicklung](docs/readme/de/development-and-verification.md), [Verifikation](docs/verification.md), [Konventionen](AGENTS.md) und [Design](DESIGN.md).
-
-## Weitere Dokumentation
-
-- [Einrichtungsanleitung](docs/setup.md) und [Kontokonfiguration](docs/configuration.md)
-- [Distributionsartefakte](docs/distribution.md)
+Ausschließlich Rust/Cargo: `cargo xtask build`, `check`, `test-e2e`. Siehe [Verifikation](docs/verification.md), [Verteilung](docs/distribution.md), [Konventionen](AGENTS.md) und [Design](DESIGN.md).
