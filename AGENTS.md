@@ -16,7 +16,7 @@
 
 ## 必須コマンド
 
-開発にはRust/Cargo 1.100.0（`rust-toolchain.toml`で固定）を使う。実装・依存関係・ビルド設定を変更した場合は次で検証し、再生成した実行ファイルも一緒に更新する。
+開発にはRust/Cargo 1.100.1（`rust-toolchain.toml`で固定）を使う。実装・依存関係・ビルド設定を変更した場合は次で検証し、再生成した実行ファイルも一緒に更新する。
 
 ```powershell
 cargo test --locked --lib

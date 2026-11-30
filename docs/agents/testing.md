@@ -2,7 +2,7 @@
 
 Plumivox の検証コマンド、E2E、出力先、OS 別の確認、文書のみの変更の検証に関する規約。
 
-開発には`rust-toolchain.toml`で固定したRust/Cargo 1.100.0を使う。利用者のMCP実行にはNode.js・Rustを要求しない。WindowsのACL・ネイティブセットアップの検証にはWindows、macOSのUnix側の起動・ロック・ネイティブセットアップの検証には実macOSが必要で、Windowsでの成功を代用しない。E2Eは偽Chromeだけを使うので、検証にGoogle Chromeは要らない。
+開発には`rust-toolchain.toml`で固定したRust/Cargo 1.100.1を使う。利用者のMCP実行にはNode.js・Rustを要求しない。WindowsのACL・ネイティブセットアップの検証にはWindows、macOSのUnix側の起動・ロック・ネイティブセットアップの検証には実macOSが必要で、Windowsでの成功を代用しない。E2Eは偽Chromeだけを使うので、検証にGoogle Chromeは要らない。
 
 ```powershell
 cargo test --locked --lib

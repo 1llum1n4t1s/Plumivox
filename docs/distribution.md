@@ -26,7 +26,7 @@ GitHub Actionsの「Distribution」（`distribution.yml`）は、`main`のコミ
 - `windows`：Windows x64。Environment `release`（版タグ`v[0-9]*.[0-9]*.[0-9]*`限定、承認待ちなし）で実行し、署名用Secretsはこのjobの署名stepだけへ渡します。
 - `velopack`：`windows`の成功後に、Environment `r2-velopack`（版タグ限定）でWindowsのSetupを梱包・署名して公開R2へ配信します（[Setup（Velopack）の配信](#setupvelopackの配信)）。
 
-`main`の手動起動で動くのは`unix`のmacOSだけで、非公開R2へ成果物を保存します（`guard`・`windows`・`velopack`は版タグ以外では動きません）。CIは固定Git URLから対象のcommit SHAを取得・照合し、各runnerでRust/Cargo 1.100.0を使って次を実行します。Node製Actionは使いません（Windowsの署名に使うSigiluneのactionはPowerShellのcomposite actionです）。
+`main`の手動起動で動くのは`unix`のmacOSだけで、非公開R2へ成果物を保存します（`guard`・`windows`・`velopack`は版タグ以外では動きません）。CIは固定Git URLから対象のcommit SHAを取得・照合し、各runnerでRust/Cargo 1.100.1を使って次を実行します。Node製Actionは使いません（Windowsの署名に使うSigiluneのactionはPowerShellのcomposite actionです）。
 
 1. 依存の固定取得、`cargo xtask check`、`cargo xtask test-e2e`。
 2. fixture機能なしで準備用成果物を再ビルド。Windowsは続くstepでSigiluneが署名し、`cargo xtask ci-windows-verify-signature`が本人の署名・発行者・タイムスタンプを確認してから保存する（[コード署名](#windows配布物のコード署名)）。macOSはaarch64-apple-darwinを明示してビルドし、ARM64単独を確認。
@@ -45,7 +45,7 @@ CIのE2Eは偽Chromeを使い、本物のChromeにもx.comにも触れません�
 
 ## 検証して取得する
 
-開発端末にはRust/Cargo 1.100.0とcurl（AWS SigV4対応）が必要です。上の4変数をプロセスの環境変数へ設定します。値は秘密ストアから取り込み、シェル履歴に直接書かないでください。
+開発端末にはRust/Cargo 1.100.1とcurl（AWS SigV4対応）が必要です。上の4変数をプロセスの環境変数へ設定します。値は秘密ストアから取り込み、シェル履歴に直接書かないでください。
 
 成功したジョブのSummaryに表示されるコマンドの`<new-directory>`を新しい出力先に置き換えます。次はPowerShellの例です。`<commit>`は40桁の小文字SHA、`<run>`と`<attempt>`はその実行の正整数です。
 
@@ -102,7 +102,7 @@ WindowsのSetupは、上記の非公開成果物とは別の公開バケット`p
 
 `v<版>`タグ（Cargo.tomlの版と一致する、`main`の祖先の軽量タグ）のpushで、「Distribution」の`velopack` jobが起動します。`windows` jobの成功後に実行されるため、`windows`が失敗すると配信されません（`workflow_run`は既定ブランチのrefで動き、版タグ限定のEnvironmentに拒否されるため使いません）。公開済みの版を同じ`v<版>`で再実行すると、版付きの成果物の照合で失敗して公開バケットは何も変わりません。ジョブは次を順に行います。
 
-1. 固定Git URLから対象commitを取得・照合し、Rust 1.100.0とVelopack CLI 1.3.39-g8d2844f（`dotnet tool install --global vpk --version 1.3.39-g8d2844f`）を用意する。
+1. 固定Git URLから対象commitを取得・照合し、Rust 1.100.1とVelopack CLI 1.3.39-g8d2844f（`dotnet tool install --global vpk --version 1.3.39-g8d2844f`）を用意する。
 2. `cargo xtask ci-velopack-tag`でタグ（`GITHUB_REF_TYPE=tag`）名`v<版>`とCargo.tomlの版の一致、`cargo xtask check`、`cargo xtask test-setup-velopack-e2e`（未署名のテスト用packIdで隔離E2E）。
 3. 既定の機能だけで`plumivox.exe`をreleaseビルドし、`cargo xtask licenses`とxtask自体のビルドも済ませる。
 4. 署名用Secretsを渡すstepでは**cargoを動かさず**、先にビルドしたxtaskを直接実行して`velopack-pack --sign --binary <plumivox.exe>`を行う（Sigiluneの署名テンプレートで全PEとSetupに署名し、Setupとnupkg内の全PEの署名者・Certumの発行者・タイムスタンプを検証する）。
