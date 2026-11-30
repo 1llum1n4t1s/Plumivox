@@ -960,6 +960,97 @@ async fn posting(h: &mut Harness) -> Result<()> {
     );
     case!(
         h,
+        "Images are counted from the attachments tiles and the INIT, APPEND, FINALIZE upload order",
+        {
+            // 本物の X: 添付の入れ物（attachments）の中に画像ごとの group 枠があり（removeMedia の testid は無い）、
+            // 要求は INIT（202）→ APPEND（204）→ FINALIZE（201）の順に終わる
+            let env = one_account(h)?;
+            // `attachments-outside`: 投稿欄の外（タイムラインの投稿など）にも入れ物と枠がある。数えない
+            env.scene("alice", "post-ok,attachments-outside")?;
+            let second = env.dir.join("second.png");
+            let mut bytes = vec![137u8, 80, 78, 71, 13, 10, 26, 10];
+            bytes.extend_from_slice(b"second-image");
+            std::fs::write(&second, &bytes)?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(
+                &c,
+                "post_tweet",
+                json!({"text":"two images","images":[path_str(&env.png), path_str(&second)]}),
+            )
+            .await?;
+            ensure!(v["tweetId"].is_string(), "No post ID: {v}");
+            let trace = env.trace("alice");
+            ensure!(post_clicks(&trace) == 1, "Unexpected click count");
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "An upload that never finishes reports the counts that tell which condition is missing",
+        {
+            let env = one_account(h)?;
+            env.scene("alice", "upload-stall")?;
+            let mut c = env
+                .spawn(&Opts {
+                    upload_wait_ms: Some("1500"),
+                    ..Opts::default()
+                })
+                .await?;
+            let e = call_err(
+                &c,
+                "post_tweet",
+                json!({"text":"stalled upload","images":[path_str(&env.png)]}),
+            )
+            .await?;
+            ensure!(
+                e["code"] == "IMAGE_UPLOAD_FAILED"
+                    && e["stage"] == "image_upload"
+                    && e["postAttempted"] == false
+                    && e["uploadAttempts"] == 1,
+                "Unexpected timeout: {e}"
+            );
+            let wait = &e["uploadWait"];
+            ensure!(
+                wait["expected"] == 1
+                    && wait["attached"] == 1
+                    && wait["finalizedUploads"] == 0
+                    && wait["pendingRequests"] == 1
+                    && wait["postButtonReady"] == true,
+                "Unexpected uploadWait: {e}"
+            );
+            ensure!(
+                post_clicks(&env.trace("alice")) == 0,
+                "Clicked after a timeout"
+            );
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "Without exactly one file input in the composer nothing is selected or sent",
+        {
+            let env = one_account(h)?;
+            env.scene("alice", "file-input-missing")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let e = call_err(
+                &c,
+                "post_tweet",
+                json!({"text":"no input","images":[path_str(&env.png)]}),
+            )
+            .await?;
+            ensure!(e["postAttempted"] == false, "Unexpected failure: {e}");
+            ensure!(e["uploadAttempts"] == 0, "Unexpected failure: {e}");
+            let trace = env.trace("alice");
+            ensure!(post_clicks(&trace) == 0, "Clicked without an input");
+            ensure!(
+                trace.iter().all(|x| x["method"] != "DOM.setFileInputFiles"),
+                "Files were selected without an input"
+            );
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
         "Four images are selected in order and match the source files",
         {
             let env = one_account(h)?;

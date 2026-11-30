@@ -187,6 +187,8 @@ pub struct Candidate {
     pub in_sheet: bool,
     /// 投稿欄（投稿ボタンと同じ領域）の中か
     pub in_composer: bool,
+    /// 添付した画像の入れ物（`data-testid="attachments"`）の中か
+    pub in_attachments: bool,
 }
 
 /// ページ自身の情報

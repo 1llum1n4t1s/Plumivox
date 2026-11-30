@@ -25,6 +25,10 @@ type Result<T> = std::result::Result<T, BrowserError>;
 pub const GRAPHQL_HOST: &str = "x.com";
 /// 画像などのアップロード先ホスト
 pub const UPLOAD_HOST: &str = "upload.x.com";
+/// アップロードの操作名（画像 1 枚あたり、この順に 1 回ずつ出る）
+pub const UPLOAD_INIT: &str = "INIT";
+pub const UPLOAD_APPEND: &str = "APPEND";
+pub const UPLOAD_FINALIZE: &str = "FINALIZE";
 /// 応答本文の上限（バイト。10MiB）
 pub const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
 
@@ -60,7 +64,7 @@ pub enum BodyIssue {
 pub struct Observation {
     pub request_id: String,
     pub kind: RequestKind,
-    /// GraphQL は操作名、upload は URL パスの最後の要素
+    /// GraphQL は操作名、upload は `command` の固定語（INIT・APPEND・FINALIZE・STATUS）。無ければ URL パスの最後の要素
     pub operation: String,
     /// 応答の状態コード（応答が来る前に失敗したら `None`）
     pub status: Option<u16>,
@@ -97,8 +101,19 @@ pub fn classify_url(raw: &str) -> Option<(RequestKind, String)> {
         };
     }
     if host == UPLOAD_HOST {
-        let last = segments.last().copied().unwrap_or("");
-        return Some((RequestKind::Upload, last.to_string()));
+        // 操作名は `command` の値（INIT・APPEND・FINALIZE・STATUS の固定語だけ。クエリの他の値は読まない）。
+        // 画像 1 枚は INIT・APPEND・FINALIZE の 3 要求になるので、枚数と完了は要求の種類で数える
+        let command = url
+            .query_pairs()
+            .find(|(key, _)| key == "command")
+            .map(|(_, value)| value.to_ascii_uppercase())
+            .and_then(|value| {
+                [UPLOAD_INIT, UPLOAD_APPEND, UPLOAD_FINALIZE, "STATUS"]
+                    .into_iter()
+                    .find(|known| *known == value)
+            });
+        let name = command.unwrap_or_else(|| segments.last().copied().unwrap_or(""));
+        return Some((RequestKind::Upload, name.to_string()));
     }
     None
 }
@@ -378,6 +393,14 @@ mod tests {
         );
         assert_eq!(
             classify_url("https://upload.x.com/i/media/upload.json?command=INIT"),
+            Some((RequestKind::Upload, "INIT".to_string()))
+        );
+        assert_eq!(
+            classify_url("https://upload.x.com/i/media/upload.json?command=finalize&media_id=1"),
+            Some((RequestKind::Upload, "FINALIZE".to_string()))
+        );
+        assert_eq!(
+            classify_url("https://upload.x.com/i/media/upload.json?command=evil"),
             Some((RequestKind::Upload, "upload.json".to_string()))
         );
         for no in [

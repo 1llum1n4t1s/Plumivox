@@ -126,6 +126,7 @@ impl McpClient {
             "PLUMIVOX_FAKE_CHROME_SCENARIO",
             "PLUMIVOX_FAKE_CHROME_MAX_SECONDS",
             "PLUMIVOX_POST_RESPONSE_WAIT_MS",
+            "PLUMIVOX_POST_UPLOAD_WAIT_MS",
         ] {
             command.env_remove(key);
         }

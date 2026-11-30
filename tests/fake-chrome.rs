@@ -690,7 +690,12 @@ fn handle_command(
                 let shown = state.shown_user();
                 Ok(json!({ "result": { "type": "string", "value": format!("/{shown}") } }))
             } else if expression.contains("fileInput") {
-                Ok(json!({ "result": { "type": "object", "objectId": "file-input" } }))
+                if state.has("file-input-missing") {
+                    // 投稿欄の中の fileInput がちょうど 1 つではない: 式は null を返す
+                    Ok(json!({ "result": { "type": "object", "subtype": "null", "value": null } }))
+                } else {
+                    Ok(json!({ "result": { "type": "object", "objectId": "file-input" } }))
+                }
             } else if expression == "document" {
                 Ok(json!({ "result": { "type": "object", "objectId": "document-1" } }))
             } else {
@@ -942,15 +947,57 @@ fn page_view(state: &State) -> Value {
             page.views_since_upload
                 .set(page.views_since_upload.get() + 1);
         }
-        for _ in 0..page.attachments + state.extra_attachments() {
+        // 本物の X の形: 入れ物（`attachments`）の中に、画像 1 枚ごとの `role="group"` の枠と、
+        // testid の無い取り消しボタンが並ぶ（`removeMedia` の testid は無い）
+        let tiles = page.attachments + state.extra_attachments();
+        if tiles > 0 {
+            let mut box_ = element(
+                candidates.len(),
+                "div",
+                "attachments",
+                "",
+                [100.0, 300.0, 400.0, 200.0],
+            );
+            box_["inComposer"] = json!(true);
+            // page_script.js の `closest` は要素自身も含むので、入れ物自身も true
+            box_["inAttachments"] = json!(true);
+            candidates.push(box_);
+        }
+        // `attachments-outside`: 投稿欄の外（タイムラインの投稿など）にも、入れ物と画像の枠がある
+        if state.has("attachments-outside") {
+            for (testid, role) in [("attachments", ""), ("", "group"), ("", "group")] {
+                let mut outside = element(
+                    candidates.len(),
+                    "div",
+                    testid,
+                    role,
+                    [600.0, 300.0, 180.0, 180.0],
+                );
+                outside["inAttachments"] = json!(true);
+                candidates.push(outside);
+            }
+        }
+        for _ in 0..tiles {
+            let mut tile = element(
+                candidates.len(),
+                "div",
+                "",
+                "group",
+                [110.0, 310.0, 180.0, 180.0],
+            );
+            tile["inComposer"] = json!(true);
+            tile["inAttachments"] = json!(true);
+            candidates.push(tile);
             let mut remove = element(
                 candidates.len(),
                 "button",
-                "removeMedia",
+                "",
                 "button",
                 [120.0, 320.0, 20.0, 20.0],
             );
+            remove["name"] = json!("Remove media");
             remove["inComposer"] = json!(true);
+            remove["inAttachments"] = json!(true);
             candidates.push(remove);
         }
         if state.has("ix-extra") {
@@ -1383,19 +1430,40 @@ fn upload_images(state: &mut State, count: usize) -> Vec<Value> {
     } else if state.has("upload-fail") {
         (500, "{\"media_id\":1}")
     } else {
-        (200, "{\"media_id\":1}")
+        (201, "{\"media_id\":1}")
     };
-    let failed = status != 200;
+    let failed = !(200..300).contains(&status);
     state.page.bodies.insert(id.clone(), body.to_string());
-    if !failed {
-        state.page.attachments += count;
+    let url = |command: &str| format!("https://upload.x.com/i/media/upload.json?command={command}");
+    if failed {
+        // X の拒否は INIT の応答で返る（画像は 1 枚送れたことになる）
+        return network_events(&id, &url("INIT"), "POST", Some(status));
     }
-    network_events(
-        &id,
-        "https://upload.x.com/i/media/upload.json?command=FINALIZE",
-        "POST",
-        Some(status),
-    )
+    // 画像が付いた（枠は選んだ直後に出る）
+    state.page.attachments += count;
+    if state.has("upload-stall") {
+        // INIT の要求が出たまま終わらない（通信中の要求が残る）
+        return network_events(&id, &url("INIT"), "POST", None);
+    }
+    // 本物の X の順序と状態コード: 画像ごとに INIT（202）→ APPEND（204、本文なし）→ FINALIZE（201）
+    let mut events = Vec::new();
+    for _ in 0..count {
+        for (command, status, body) in [
+            ("INIT", 202, "{\"media_id\":1}"),
+            ("APPEND", 204, ""),
+            ("FINALIZE", 201, body),
+        ] {
+            let step_id = next_request_id(state);
+            state.page.bodies.insert(step_id.clone(), body.to_string());
+            events.extend(network_events(
+                &step_id,
+                &url(command),
+                "POST",
+                Some(status),
+            ));
+        }
+    }
+    events
 }
 
 /// 投稿ボタンのクリックに対する CreateTweet の Network イベント（場面で応答が変わる）

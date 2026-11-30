@@ -337,7 +337,8 @@ function (opts) {
       inDialog: !!el.closest('[role="dialog"],[role="alertdialog"],[aria-modal="true"]'),
       inAlert: !!el.closest('[role="alert"]'),
       inSheet: !!el.closest('[data-testid="sheetDialog"]'),
-      inComposer: inComposer(el)
+      inComposer: inComposer(el),
+      inAttachments: !!el.closest('[data-testid="attachments"]')
     };
   }
 }

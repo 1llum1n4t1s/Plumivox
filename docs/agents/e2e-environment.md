@@ -19,6 +19,6 @@
 - `PLUMIVOX_BROWSER_TEST_CHROME`：偽Chromeの場所。無ければ`BROWSER_UNAVAILABLE`で、本物のChromeを探さない。
 - `PLUMIVOX_FAKE_CHROME_SCENARIO`（偽Chromeの場面。並列の試験は`<user-data-dir>/fake-scenario.txt`を使う）、`PLUMIVOX_FAKE_CHROME_MAX_SECONDS`（偽Chromeの最長の生存時間。既定120秒）。
 - `PLUMIVOX_POST_GUARD_TEST`：冷却ガードの時間を縮める。整数は「1分の代わりにするms」、未設定・`off`は無効。
-- `PLUMIVOX_POST_RESPONSE_WAIT_MS`（クリック後の応答待ち）、`PLUMIVOX_READ_WAIT_MS`（読み取りの待ち）、`PLUMIVOX_BROWSER_LOCK_WAIT_MS`（プロファイルのロックの待ち）、`PLUMIVOX_BROWSER_SESSION_TTL_MS`（汎用操作の無操作期限）：いずれも既定の待ちを縮める。
+- `PLUMIVOX_POST_RESPONSE_WAIT_MS`（クリック後の応答待ち）、`PLUMIVOX_POST_UPLOAD_WAIT_MS`（画像の添付の待ち）、`PLUMIVOX_READ_WAIT_MS`（読み取りの待ち）、`PLUMIVOX_BROWSER_LOCK_WAIT_MS`（プロファイルのロックの待ち）、`PLUMIVOX_BROWSER_SESSION_TTL_MS`（汎用操作の無操作期限）：いずれも既定の待ちを縮める。
 
 追加したE2Eのケースと偽Chromeの場面の一覧は [検証の構成](../design/testing.md) を参照する。

@@ -20,7 +20,9 @@ use crate::browser::BrowserError;
 use crate::browser::cancel::CancelSignal;
 use crate::browser::cdp::DEFAULT_TIMEOUT;
 use crate::browser::host::{BrowserHost, Purpose};
-use crate::browser::network::{NetworkObserver, Observation, RequestKind};
+use crate::browser::network::{
+    NetworkObserver, Observation, RequestKind, UPLOAD_FINALIZE, UPLOAD_INIT,
+};
 use crate::browser::page::CdpPage;
 use crate::browser::script::{self, Candidate, PageView, Point, ScriptOptions};
 use crate::browser::select::{Query, clickable_point, find, select_one};
@@ -36,10 +38,34 @@ use crate::x::urls;
 pub const COMPOSER_TESTID: &str = "tweetTextarea_0";
 /// 投稿ボタンの testid（ホームのインライン欄 / 作成画面）
 pub const POST_BUTTON_TESTIDS: [&str; 2] = ["tweetButtonInline", "tweetButton"];
-/// 添付した画像の取り消しボタンの testid（添付枚数の数え方）
-pub const ATTACHMENT_TESTID: &str = "removeMedia";
-/// 画像の入力欄を返す式（要素そのもの。パスは CDP の引数で渡す）
-const FILE_INPUT_EXPRESSION: &str = "document.querySelector('input[data-testid=\"fileInput\"]')";
+/// 画像の入力欄を返す式（要素そのもの。パスは CDP の引数で渡す）。投稿欄（`page_script.js` の
+/// `findComposerRoots` と同じ範囲）の中の `fileInput` がちょうど 1 つのときだけ返し、それ以外は `null`
+/// （ファイルを選ばずに止まる）
+const FILE_INPUT_EXPRESSION: &str = r#"(function () {
+  var roots = [];
+  var areas = document.querySelectorAll('[data-testid^="tweetTextarea_"]');
+  for (var a = 0; a < areas.length; a++) {
+    var node = areas[a].parentElement;
+    while (node && node !== document.body) {
+      if (node.querySelector('[data-testid="tweetButton"],[data-testid="tweetButtonInline"]')) {
+        roots.push(node);
+        break;
+      }
+      node = node.parentElement;
+    }
+  }
+  var found = [];
+  var inputs = document.querySelectorAll('input[data-testid="fileInput"]');
+  for (var i = 0; i < inputs.length; i++) {
+    for (var r = 0; r < roots.length; r++) {
+      if (roots[r].contains(inputs[i])) {
+        found.push(inputs[i]);
+        break;
+      }
+    }
+  }
+  return found.length === 1 ? found[0] : null;
+})()"#;
 
 /// 投稿欄が現れるまで待つ上限
 const COMPOSER_WAIT: Duration = Duration::from_secs(15);
@@ -187,6 +213,18 @@ fn response_wait() -> Duration {
         return Duration::from_millis(ms);
     }
     RESPONSE_WAIT
+}
+
+/// 画像の添付を待つ上限。試験用ビルドだけが環境変数で短くできる（時間切れの場面を待たせないため）
+fn upload_wait() -> Duration {
+    #[cfg(feature = "test-fixture")]
+    if let Some(ms) = std::env::var("PLUMIVOX_POST_UPLOAD_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    UPLOAD_WAIT
 }
 
 /// 準備から送信までを、1回のブラウザ操作の中で行う
@@ -776,8 +814,14 @@ fn post_button(view: &PageView) -> Result<(usize, &Candidate), AppError> {
     }
 }
 
+/// 投稿欄の中の添付の数。添付の入れ物（`data-testid="attachments"`。`page_script.js` の `inAttachments`）の
+/// 中の画像 1 枚ごとに `role="group"` の枠が 1 つある（取り消しボタンには testid が無く、名前は表示言語で
+/// 変わるので使わない）。入れ物自身は role が無く、枠にならない。投稿欄の外（タイムラインの投稿など）は数えない
 fn attachment_count(view: &PageView) -> usize {
-    find(&view.candidates, &Query::new().testid(ATTACHMENT_TESTID)).len()
+    view.candidates
+        .iter()
+        .filter(|c| c.in_composer && c.in_attachments && c.role == "group")
+        .count()
 }
 
 /// 添付の枚数が、投稿する画像の数と等しいか（クリックの前に必ず確かめる）
@@ -814,12 +858,18 @@ fn attach_images(
         cancel,
         &mut seen,
     );
-    // 実際に upload.x.com へ送れた（応答を観測した、または通信中の）枚数だけを数える
+    // 実際に upload.x.com へ送れた枚数だけを数える。画像 1 枚は INIT・APPEND・FINALIZE の 3 要求なので、
+    // 終わった INIT と、通信中の INIT の数を画像の枚数とする
     *sent = match waited {
         Ok(()) => expected,
-        Err(_) => seen
-            .max(usize::from(!observer.in_flight().is_empty()))
-            .min(expected),
+        Err(_) => {
+            let running = observer
+                .in_flight()
+                .iter()
+                .filter(|operation| **operation == UPLOAD_INIT)
+                .count();
+            (seen + running).min(expected)
+        }
     };
     waited?;
     Ok(staged)
@@ -858,12 +908,13 @@ fn wait_for_uploads(
     cancel: &CancelSignal,
     seen: &mut usize,
 ) -> Result<(), AppError> {
-    let deadline = Instant::now() + UPLOAD_WAIT;
-    let mut succeeded = 0usize;
+    let deadline = Instant::now() + upload_wait();
+    // 成功で終わった FINALIZE の数（画像 1 枚につき 1 つ）
+    let mut finalized = 0usize;
     loop {
         observer.pump(page, POLL, cancel)?;
         for obs in observer.take_done() {
-            if obs.kind == RequestKind::Upload {
+            if obs.kind == RequestKind::Upload && obs.operation == UPLOAD_INIT {
                 *seen += 1;
             }
             match upload_state(&obs) {
@@ -881,7 +932,8 @@ fn wait_for_uploads(
                     }
                     return Err(error);
                 }
-                UploadState::Ok => succeeded += 1,
+                UploadState::Ok if obs.operation == UPLOAD_FINALIZE => finalized += 1,
+                UploadState::Ok => {}
                 UploadState::Other => {}
             }
         }
@@ -893,19 +945,30 @@ fn wait_for_uploads(
                 "More images are attached than expected. Nothing was sent.",
             ));
         }
-        // 完了: 枚数が合い、応答が成功で、通信が残っておらず、投稿ボタンが押せる（アップロードは
-        // 複数の要求に分かれるので、要求の合間だけでは完了にしない）
+        // 完了: 枚数が合い、画像ごとの FINALIZE が成功で、通信が残っておらず、投稿ボタンが押せる
+        // （アップロードは INIT・APPEND・FINALIZE に分かれ、添付の枠は選んだ直後に出るので、
+        // 要求の合間や INIT の成功だけでは完了にしない）
         if attached == expected
-            && succeeded > 0
+            && finalized >= expected
             && observer.in_flight().is_empty()
             && select_post_button(&view).is_ok()
         {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err(image_failed(
-                "The image upload did not complete in time. The post was not sent.",
-            ));
+            let mut error =
+                image_failed("The image upload did not complete in time. The post was not sent.");
+            // どの条件が満たされなかったかを切り分ける数だけ（URL・本文・応答の中身は入れない）
+            error.details = json!({
+                "uploadWait": {
+                    "expected": expected,
+                    "attached": attached,
+                    "finalizedUploads": finalized,
+                    "pendingRequests": observer.in_flight().len(),
+                    "postButtonReady": select_post_button(&view).is_ok(),
+                }
+            });
+            return Err(error);
         }
     }
 }
