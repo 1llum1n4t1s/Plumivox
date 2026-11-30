@@ -1046,6 +1046,66 @@ async fn posting(h: &mut Harness) -> Result<()> {
     );
     case!(
         h,
+        "The post button is scrolled with a margin so a bar fixed at the bottom does not cover it",
+        {
+            // 窓の下端に固定のバーがある。下端ぎりぎりに寄せると覆われるので、余白を空けてスクロールする
+            let env = one_account(h)?;
+            env.scene("alice", "post-ok,bottom-bar")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(
+                &c,
+                "post_tweet",
+                json!({"text":"fixed bar","images":[path_str(&env.png)]}),
+            )
+            .await?;
+            ensure!(v["tweetId"].is_string(), "No post ID: {v}");
+            ensure!(
+                post_clicks(&env.trace("alice")) == 1,
+                "Expected exactly one click"
+            );
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "A post button that stays covered is never clicked and the timeout names what covers it",
+        {
+            let env = one_account(h)?;
+            env.scene("alice", "upload-stall,bottom-bar,button-stuck")?;
+            let mut c = env
+                .spawn(&Opts {
+                    upload_wait_ms: Some("1500"),
+                    ..Opts::default()
+                })
+                .await?;
+            let e = call_err(
+                &c,
+                "post_tweet",
+                json!({"text":"covered","images":[path_str(&env.png)]}),
+            )
+            .await?;
+            ensure!(
+                e["code"] == "IMAGE_UPLOAD_FAILED" && e["postAttempted"] == false,
+                "Unexpected timeout: {e}"
+            );
+            let wait = &e["uploadWait"];
+            ensure!(
+                wait["postButton"] == "covered"
+                    && wait["postButtonReady"] == false
+                    && wait["postButtonCoveredBy"] == "BottomBar"
+                    && wait["postButtonBottom"] == 800.0
+                    && wait["windowHeight"] == 800,
+                "Unexpected uploadWait: {e}"
+            );
+            ensure!(
+                post_clicks(&env.trace("alice")) == 0,
+                "Clicked a covered button"
+            );
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
         "The post button is scrolled into view again right before the click",
         {
             // `button-rescroll`: スクロールは要求した呼び出しの間だけ。クリック直前の確認が自分でスクロールしなければ見つからない

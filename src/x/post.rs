@@ -871,6 +871,28 @@ fn post_button_state(view: &PageView) -> &'static str {
     }
 }
 
+/// 投稿ボタンを覆っている要素の識別（testid があれば testid、無ければ「tag role」）。覆われていなければ `None`。
+/// ページが付けた短い識別子だけで、本文・URL・テキストは入れない（長さも切る）
+fn post_button_covered_by(view: &PageView) -> Option<String> {
+    let mut buttons = view
+        .candidates
+        .iter()
+        .filter(|c| c.in_composer && POST_BUTTON_TESTIDS.contains(&c.testid.as_str()));
+    let (button, None) = (buttons.next()?, buttons.next()) else {
+        return None;
+    };
+    if post_button_state(view) != "covered" {
+        return None;
+    }
+    let by = button.covered_by.as_ref()?;
+    let name = if by.testid.is_empty() {
+        format!("{} {}", by.tag, by.role).trim().to_string()
+    } else {
+        by.testid.clone()
+    };
+    Some(name.chars().take(64).collect())
+}
+
 /// 投稿欄の中の添付の数。添付の入れ物（`data-testid="attachments"`。`page_script.js` の `inAttachments`）の
 /// 中の画像 1 枚ごとに `role="group"` の枠が 1 つある（取り消しボタンには testid が無く、名前は表示言語で
 /// 変わるので使わない）。入れ物自身は role が無く、枠にならない。投稿欄の外（タイムラインの投稿など）は数えない
@@ -1029,6 +1051,9 @@ fn wait_for_uploads(
                 }
             });
             // ボタンが 1 つだけ見つかったときは、窓に対する位置（スクロール後の上端・下端）の数も足す
+            if let Some(by) = post_button_covered_by(&view) {
+                error.details["uploadWait"]["postButtonCoveredBy"] = json!(by);
+            }
             if let [span] = view.post_buttons.as_slice() {
                 error.details["uploadWait"]["postButtonTop"] = json!(span.top);
                 error.details["uploadWait"]["postButtonBottom"] = json!(span.bottom);

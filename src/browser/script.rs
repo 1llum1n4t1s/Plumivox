@@ -19,6 +19,10 @@ type Result<T> = std::result::Result<T, BrowserError>;
 /// 埋め込んだページ内スクリプト（`function (opts) { ... }` の関数式）
 pub const PAGE_SCRIPT: &str = include_str!("page_script.js");
 
+/// 投稿ボタンをスクロールするときに、窓の端から空ける余白（px）の既定値。固定の下部バー・通知（高さ 100px 前後）に
+/// 覆われず、本文欄と添付の枠も窓に残る大きさとして 160 にしている
+pub const POST_BUTTON_MARGIN: u32 = 160;
+
 const OBJECT_GROUP: &str = "plumivox-page-script";
 
 /// 結果の JSON の版（スクリプトの `v`）
@@ -34,10 +38,14 @@ pub struct ScriptOptions {
     pub name_max: u32,
     /// 値の最大文字数（投稿欄の照合には大きめにする）
     pub value_max: u32,
-    /// 集める前に、投稿欄の投稿ボタン（ちょうど 1 つのとき）を窓の中へスクロールする（窓の外にあるときだけ最小限動かし、窓の中なら動かさない）。
+    /// 集める前に、投稿欄の投稿ボタン（ちょうど 1 つのとき）を、窓の端から `scroll_margin` 以上離れるよう最小限スクロールする
+    /// （下端が「窓の高さ − 余白」より下なら、その線に来るまで。窓の上に外れていれば、上端が余白分下に来るまで。余白の内側なら動かさない）。
     /// 長い本文と画像のプレビューで欄が縦に伸びても、ボタンが窓の外へ出て候補から消えないようにする。
     /// スクロールだけで、押しはしない。`post_tweet` の確認だけが使い、汎用操作は使わない
     pub scroll_post_button: bool,
+    /// `scroll_post_button` の余白（px）。ボタンを窓の下端ぎりぎりへ寄せると、下端に固定された要素に覆われて押せなくなる
+    /// （本物の X で `covered` になった）。余白を取れば、本文欄・添付の枠も窓に残りやすい
+    pub scroll_margin: u32,
 }
 
 impl Default for ScriptOptions {
@@ -47,6 +55,7 @@ impl Default for ScriptOptions {
             name_max: 1000,
             value_max: 600,
             scroll_post_button: false,
+            scroll_margin: POST_BUTTON_MARGIN,
         }
     }
 }

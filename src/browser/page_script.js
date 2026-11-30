@@ -2,7 +2,7 @@
 //
 // Embedded with include_str! and run through Runtime.callFunctionOn with `this` = document.
 // The single argument is an options object passed by CDP "arguments" (never spliced into this text):
-//   { limit, nameMax, valueMax, scrollPostButton }
+//   { limit, nameMax, valueMax, scrollPostButton, scrollMargin }
 // It only COLLECTS candidate elements and returns plain JSON. It never clicks, types or navigates,
 // and it never reads password values. The one page change it can make is scrolling the composer's post
 // button into view, and only when `scrollPostButton` is true (post_tweet's own checks). Selection, masking and decisions are made on the Rust side.
@@ -20,6 +20,8 @@ function (opts) {
   var limit = num(o.limit, 1, 1500, 700);
   var nameMax = num(o.nameMax, 20, 4000, 1000);
   var valueMax = num(o.valueMax, 20, 100000, 600);
+  // Room kept between the post button and the window edge when it is scrolled (see placePostButton)
+  var MARGIN = num(o.scrollMargin, 0, 400, 160);
 
   var SELECTOR =
     "a[href], button, input, textarea, select, [role], [data-testid], [contenteditable], h1, h2, h3, article, dialog";
@@ -131,8 +133,8 @@ function (opts) {
     return roots;
   }
 
-  // The post buttons inside the composer roots (de-duplicated). Scrolls (block: nearest: moves only when the button is outside the window, and as little as possible) only when there is exactly
-  // one, so an ambiguous screen is left alone. Returns [{ top, bottom }] measured after the scroll.
+  // The post buttons inside the composer roots (de-duplicated). Moves the page only when there is exactly one,
+  // so an ambiguous screen is left alone (see placePostButton). Returns [{ top, bottom }] measured after the scroll.
   function scrollPostButtonIntoView() {
     var found = [];
     for (var r = 0; r < composerRoots.length; r++) {
@@ -143,7 +145,7 @@ function (opts) {
     }
     if (found.length === 1) {
       try {
-        found[0].scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+        placePostButton(found[0]);
       } catch (e) {
         // a scroll that cannot run only leaves the button where it was; the Rust side then reports why
       }
@@ -152,6 +154,56 @@ function (opts) {
       var rect = button.getBoundingClientRect();
       return { top: Math.round(rect.top), bottom: Math.round(rect.bottom) };
     });
+  }
+
+  // Minimal scroll that keeps the button off the window edge. A button flush with the bottom edge is covered
+  // by what X pins there (bars, banners), and block:"center" pushes the text box out of the window, so:
+  //  - bottom edge lower than (window height - margin): scroll so the bottom edge sits at that line;
+  //  - button above the window: scroll so its top edge sits `margin` below the top;
+  //  - otherwise (inside, with margin to spare): do not move.
+  // Then, once only: if what covers the button's centre has a position:fixed/sticky ancestor lying below the
+  // button's top, scroll further so the button's bottom edge is above that element's top edge.
+  function placePostButton(button) {
+    var line = Math.max(height - MARGIN, height / 2);
+    var rect = button.getBoundingClientRect();
+    if (rect.bottom > line) {
+      scrollContentBy(button, rect.bottom - line);
+    } else if (rect.top < 0) {
+      scrollContentBy(button, rect.top - MARGIN);
+    }
+    var now = button.getBoundingClientRect();
+    var cx = Math.round(now.left + now.width / 2);
+    var cy = Math.round(now.top + now.height / 2);
+    if (cx < 0 || cx >= width || cy < 0 || cy >= height) return;
+    var over = document.elementFromPoint(cx, cy);
+    if (!over || over === button || button.contains(over)) return;
+    var pinned = pinnedAncestor(over);
+    if (!pinned) return;
+    var pinnedTop = pinned.getBoundingClientRect().top;
+    if (pinnedTop > now.top && now.bottom > pinnedTop) {
+      scrollContentBy(button, now.bottom - pinnedTop + 8);
+    }
+  }
+
+  // The nearest position:fixed / position:sticky element at or above `el`, or null.
+  function pinnedAncestor(el) {
+    for (var node = el; node && node !== document.documentElement; node = node.parentElement) {
+      var position = getComputedStyle(node).position;
+      if (position === "fixed" || position === "sticky") return node;
+    }
+    return null;
+  }
+
+  // Scroll the page content by dy px (positive = content moves up): the nearest scrollable ancestor, else the window.
+  function scrollContentBy(el, dy) {
+    for (var node = el.parentElement; node && node !== document.body && node !== document.documentElement; node = node.parentElement) {
+      var overflowY = getComputedStyle(node).overflowY;
+      if ((overflowY === "auto" || overflowY === "scroll") && node.scrollHeight > node.clientHeight) {
+        node.scrollTo({ top: node.scrollTop + dy, behavior: "instant" });
+        return;
+      }
+    }
+    window.scrollTo({ top: (window.scrollY || 0) + dy, left: window.scrollX || 0, behavior: "instant" });
   }
 
   function inComposer(el) {

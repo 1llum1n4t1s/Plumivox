@@ -20,6 +20,7 @@
 //   投稿ボタンの位置の場面: `button-offscreen`（投稿ボタンが窓の外にあって候補に出ない。`scrollPostButton` の要求で
 //   スクロールされると出る）、`button-stuck`（`button-offscreen` と一緒に使う。要求を受けてもスクロールされない）、
 //   `button-rescroll`（`button-offscreen` と一緒に使う。スクロールは要求した呼び出しの間だけで、求めない収集では戻る）。
+//   `bottom-bar`（窓の下端に固定のバー `BottomBar` があり、余白 100px 未満のスクロールだと投稿ボタンが覆われる）。
 //   `<user-data-dir>/fake-no-scroll.txt` ができた後に `scrollPostButton` を受けたら、その呼び出しを失敗にする
 // - S7 の場面: `post-hold`（クリックの後、`<user-data-dir>/fake-release.txt` ができるまで応答のイベントを保留する。
 //   送信中の別プロセス・プロセスの強制終了の試験用）、`slow-home[=ms]`（`Page.navigate` の応答を遅らせる。クリック前に
@@ -116,6 +117,8 @@ struct PageModel {
     posted: bool,
     /// `button-offscreen`: 投稿ボタンを窓の中へスクロールする要求（`scrollPostButton`）を受けたか
     scrolled: bool,
+    /// `bottom-bar`: 直近のスクロールの要求の余白（px。要求が無ければ 0）
+    scroll_margin: f64,
     /// `unexpected-dialog` の覆いを閉じたか（`Page.navigate` で元に戻る）
     dialog_dismissed: bool,
     next_request: u64,
@@ -725,7 +728,19 @@ fn handle_command(
                     state.page.scrolled = true;
                 }
             }
+            // `bottom-bar`: 窓（高さ 800）の下端 100px に固定のバー（`BottomBar`）があり、投稿ボタンが余白なしで下端へ
+            // 寄ると覆われる。`scrollMargin`（余白）が 100 以上のスクロールの要求を受けた後だけ覆われない
+            // （`button-stuck` なら要求を無視する）
+            if scroll && !state.has("button-stuck") {
+                state.page.scroll_margin = params["arguments"][0]["value"]["scrollMargin"]
+                    .as_f64()
+                    .unwrap_or(0.0);
+            }
             let mut view = page_view(&state);
+            if scroll && state.has("bottom-bar") && !state.has("button-offscreen") {
+                let bottom = 800.0 - state.page.scroll_margin;
+                view["postButtons"] = json!([{ "top": bottom - 40.0, "bottom": bottom }]);
+            }
             if scroll && state.has("button-offscreen") {
                 let (top, bottom) = if state.page.scrolled {
                     (
@@ -976,6 +991,10 @@ fn page_view(state: &State) -> Value {
         button["inComposer"] = json!(true);
         button["disabled"] = json!(page.composer.trim().is_empty());
         // `button-offscreen`: スクロールされるまで、投稿ボタンは窓の外にあって候補に出ない
+        if state.has("bottom-bar") && page.scroll_margin < 100.0 {
+            button["hit"] = json!(false);
+            button["coveredBy"] = json!({ "tag": "div", "testid": "BottomBar", "role": "" });
+        }
         if !state.has("button-offscreen") || page.scrolled {
             candidates.push(button);
         }
