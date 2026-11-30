@@ -44,7 +44,7 @@ Les appels de fil et de recherche renvoient jusqu'à `limit` publications (20 pa
 Une publication n'est jamais renvoyée automatiquement et chaque appel clique au plus une fois sur le bouton de publication. Un résultat non confirmé est `POST_UNCERTAIN` : vérifiez `get_my_posts` avant de publier à nouveau.
 
 - `SESSION_REQUIRED` (lancez `--login`), `ACCOUNT_MISMATCH` et `ACCOUNT_DUPLICATE` n'envoient rien.
-- **Pause de publication :** par nom d'utilisateur X, partagée sur tout le PC. `post_tweet` renvoie alors `POST_COOLDOWN` avec `retryAfter`. Vous seul pouvez la lever, avec `plumivox --post-guard status|clear`.
+- **Pause de publication :** par nom d'utilisateur X, partagée sur tout le PC. `post_tweet` renvoie alors `POST_COOLDOWN` avec `retryAfter`. Vous la levez avec `plumivox --post-guard clear` (tous les comptes, sans confirmation ; restreignez avec `--account <nom>` ou `--user <nom d'utilisateur X>`). Consultez-la avec `plumivox --post-guard status`. Une IA peut l'exécuter d'elle-même quand la pause bloque la publication ; il n'existe aucun outil MCP pour cela.
 - **Journal des rejets :** désactivé par défaut ; `--rejection-log on|off|status|show|clear` conserve localement, de 1 à 30 jours, le texte de rejet de X expurgé.
 
 ## Options de ligne de commande

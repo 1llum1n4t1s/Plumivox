@@ -35,4 +35,4 @@
 
 ## 投稿の冷却ガード
 
-`src/post_guard.rs`がXのユーザー名ごとに全プロセス共通のファイル＋ロックで冷却をかけ、冷却中の`post_tweet`はChromeを起動せずXへ何も送らず`POST_COOLDOWN`で断る。拒否の種類に応じて5分から24時間の冷却をかけ、状態が使えなければ送らず止め（fail-closed）、解除はMCPからはできず本人のCLI（`--post-guard`）だけで行う。順序・保存・設計判断は[冷却ガード](post-cooldown-guard.md)、規則の表は [post-cooldown-rules.md](../agents/post-cooldown-rules.md) を参照する。
+`src/post_guard.rs`がXのユーザー名ごとに全プロセス共通のファイル＋ロックで冷却をかけ、冷却中の`post_tweet`はChromeを起動せずXへ何も送らず`POST_COOLDOWN`で断る。Xが制限を返したとき（レート制限・自動化の疑い・1日の上限・ロック／凍結）だけ、15分から24時間の冷却をかけ、状態が使えなければ送らず止め（fail-closed）、解除はCLI（`--post-guard clear`）で行い、AIも自分の判断で実行してよい（MCPのツールからはできない）。順序・保存・設計判断は[冷却ガード](post-cooldown-guard.md)、規則の表は [post-cooldown-rules.md](../agents/post-cooldown-rules.md) を参照する。

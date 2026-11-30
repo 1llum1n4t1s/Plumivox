@@ -1,9 +1,10 @@
 //! `plumivox --post-guard <status|clear [--account 設定名 | --user Xユーザー名]>`。投稿の冷却（`post_guard`）の状態の確認と解除。
 //!
-//! 冷却は MCP からは解除できない。利用者本人がこの CLI で確認・解除する。表示は状態ファイルにある
+//! 冷却は MCP のツールからは解除できない。この CLI で確認・解除する（利用者本人のほか、AI がシェルから自分の判断で実行してもよい。
+//! `clear` は確認入力なしで引数どおりにすぐ解除する）。表示は状態ファイルにある
 //! 固定のコード・分類・時刻だけで、資格情報・投稿本文・提供元の文面は出さない。人が読む文言は辞書から引く。
-//! 終了コードは `--rejection-log` と同じく、成功 0、保存先の異常・送信中で解除できない 1、
-//! 引数の誤り・端末でない・確認の不一致 2。
+//! 終了コードは `--rejection-log` と同じく、成功 0、保存先の異常・1件でも解除できない（送信中・失敗）1、
+//! 引数の誤り・対象を引けない 2。
 use crate::{
     locale::{tr, tr_with},
     post_guard::{self, Entry, Status, Target},
@@ -11,7 +12,7 @@ use crate::{
 };
 use chrono::{DateTime, SecondsFormat};
 use std::{
-    io::{BufRead, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -34,16 +35,6 @@ enum Scope {
     Account(String),
     /// X のユーザー名。
     User(String),
-}
-
-impl Scope {
-    /// 確認で入力させる文字列（すべては `all`）。
-    fn label(&self) -> &str {
-        match self {
-            Scope::All => "all",
-            Scope::Account(name) | Scope::User(name) => name,
-        }
-    }
 }
 
 /// 設定名から、設定ファイルにある X のユーザー名を引く（引けなければ `None`）。
@@ -249,6 +240,7 @@ fn report_clear(report: &post_guard::ClearReport, out: &mut dyn Write, err: &mut
         };
         let _ = writeln!(out, "{text}");
     }
+    let mut code = 0;
     if !report.busy.is_empty() {
         let count = report.busy.len().to_string();
         let _ = writeln!(
@@ -256,7 +248,15 @@ fn report_clear(report: &post_guard::ClearReport, out: &mut dyn Write, err: &mut
             "{}",
             tr_with("cli.post_guard.clear_busy", &[("count", &count)])
         );
-        return 1;
+        code = 1;
+    }
+    // 1件の失敗で止めず、解除できた分は上で表示している。失敗が残れば保存先の異常として 1。
+    if !report.failed.is_empty() {
+        let _ = writeln!(err, "{}", tr("cli.post_guard.unavailable"));
+        code = 1;
+    }
+    if code != 0 {
+        return code;
     }
     if report.cleared.is_empty() {
         let _ = writeln!(out, "{}", tr("cli.post_guard.clear_none"));
@@ -268,7 +268,6 @@ fn cmd_clear(
     root: &Path,
     scope: &Scope,
     user_of: UserOf<'_>,
-    input: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
@@ -276,18 +275,6 @@ fn cmd_clear(
         let _ = writeln!(err, "{}", tr("cli.post_guard.account_unresolved"));
         return 2;
     };
-    let label = scope.label();
-    let _ = write!(
-        out,
-        "{}",
-        tr_with("cli.post_guard.clear_prompt", &[("target", label)])
-    );
-    let _ = out.flush();
-    let mut line = String::new();
-    if input.read_line(&mut line).is_err() || !line.trim().eq_ignore_ascii_case(label) {
-        let _ = writeln!(err, "{}", tr("cli.post_guard.clear_cancelled"));
-        return 2;
-    }
     match post_guard::clear(root, resolved.target()) {
         Ok(report) => report_clear(&report, out, err),
         Err(_) => {
@@ -301,8 +288,6 @@ fn cli(
     root: Option<PathBuf>,
     user_of: UserOf<'_>,
     args: &[String],
-    stdin_is_terminal: bool,
-    input: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
@@ -310,10 +295,6 @@ fn cli(
         let _ = writeln!(err, "{}", tr("cli.usage"));
         return 2;
     };
-    if matches!(command, Command::Clear(_)) && !stdin_is_terminal {
-        let _ = writeln!(err, "{}", tr("cli.post_guard.clear_needs_terminal"));
-        return 2;
-    }
     let Some(root) = root else {
         let _ = writeln!(err, "{}", tr("cli.post_guard.unavailable"));
         return 1;
@@ -326,7 +307,7 @@ fn cli(
                 1
             }
         },
-        Command::Clear(scope) => cmd_clear(&root, &scope, user_of, input, out, err),
+        Command::Clear(scope) => cmd_clear(&root, &scope, user_of, out, err),
     }
 }
 
@@ -346,13 +327,10 @@ fn user_of_account(name: &str) -> Option<String> {
 
 /// `plumivox --post-guard <status|clear [--account 設定名 | --user Xユーザー名]>`。標準出力を使ってよい（stdio MCP ではない）。
 pub fn run_cli(args: &[String]) -> i32 {
-    use std::io::IsTerminal;
     cli(
         storage::state_root(None),
         &user_of_account,
         args,
-        std::io::stdin().is_terminal(),
-        &mut std::io::stdin().lock(),
         &mut std::io::stdout().lock(),
         &mut std::io::stderr().lock(),
     )
@@ -401,9 +379,25 @@ mod tests {
         let report = post_guard::ClearReport {
             cleared: Vec::new(),
             busy: vec![PathBuf::from("x.json")],
+            failed: Vec::new(),
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(report_clear(&report, &mut out, &mut err), 1);
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn a_failed_state_makes_the_clear_exit_1_after_showing_the_cleared_ones() {
+        let report = post_guard::ClearReport {
+            cleared: vec![post_guard::Cleared {
+                account: Some("main".to_owned()),
+                was_paused: true,
+            }],
+            busy: Vec::new(),
+            failed: vec![PathBuf::from("y.json")],
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(report_clear(&report, &mut out, &mut err), 1);
+        assert!(!out.is_empty() && !err.is_empty());
     }
 }

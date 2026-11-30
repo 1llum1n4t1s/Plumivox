@@ -44,7 +44,7 @@ Windows x64 或 Apple Silicon Mac、Google Chrome，以及 Claude Code 或 Codex
 貼文絕不會自動重送，每次呼叫最多只點擊一次發佈按鈕。無法確認的結果是 `POST_UNCERTAIN`：再次發文之前請先檢查 `get_my_posts`。
 
 - `SESSION_REQUIRED`（請執行 `--login`）、`ACCOUNT_MISMATCH` 和 `ACCOUNT_DUPLICATE` 不會送出任何內容。
-- **發文暫停：** 依 X 使用者名稱計算，由整台電腦共享。此時 `post_tweet` 會回傳帶有 `retryAfter` 的 `POST_COOLDOWN`。只有你本人可以解除，使用 `plumivox --post-guard status|clear`。
+- **發文暫停：** 依 X 使用者名稱計算，由整台電腦共享。此時 `post_tweet` 會回傳帶有 `retryAfter` 的 `POST_COOLDOWN`。使用 `plumivox --post-guard clear` 解除（無需確認，解除所有帳號；可用 `--account 設定名` 或 `--user X使用者名稱` 縮小範圍）。用 `plumivox --post-guard status` 查看狀態。當暫停導致無法發文時，AI 可以自行執行；MCP 中沒有解除工具。
 - **拒絕記錄：** 預設關閉；`--rejection-log on|off|status|show|clear` 會把經過遮蔽的 X 拒絕文字在本機保留 1 到 30 天。
 
 ## 命令列選項

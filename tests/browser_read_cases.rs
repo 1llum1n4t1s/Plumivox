@@ -846,13 +846,14 @@ async fn guard_and_cancel(h: &mut Harness) -> Result<()> {
         h,
         "Reads work during a post cooldown and leave the guard untouched",
         {
-            let env = one_account(h, "post-ok")?;
+            let env = one_account(h, "post-429")?;
             let opts = Opts {
-                guard_minute_ms: Some("10000"),
+                // レート制限の冷却（15分）が、全読み取りが終わるまで続くよう長くする
+                guard_minute_ms: Some("60000"),
                 ..Opts::default()
             };
             let mut c = env.spawn(&opts).await?;
-            call_ok(&c, "post_tweet", text_args("a post before the reads")).await?;
+            call_err(&c, "post_tweet", text_args("a post before the reads")).await?;
             let mut files = vec![];
             super::browser_post_cases::collect_files(&env.state.join("post-guard"), &mut files)?;
             let snapshot = |files: &[PathBuf]| -> Result<Vec<Vec<u8>>> {

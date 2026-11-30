@@ -44,7 +44,7 @@ Feed- und Suchaufrufe liefern bis zu `limit` Posts (Standard 20, maximal 50) mit
 Ein Post wird nie automatisch erneut gesendet, und jeder Aufruf klickt die Schaltfläche zum Posten höchstens einmal. Ein unbestätigtes Ergebnis ist `POST_UNCERTAIN`: Prüfen Sie `get_my_posts`, bevor Sie erneut posten.
 
 - `SESSION_REQUIRED` (führen Sie `--login` aus), `ACCOUNT_MISMATCH` und `ACCOUNT_DUPLICATE` senden nichts.
-- **Post-Pause:** pro X-Benutzername, gemeinsam für den gesamten PC. `post_tweet` gibt dann `POST_COOLDOWN` mit `retryAfter` zurück. Nur Sie können sie aufheben, mit `plumivox --post-guard status|clear`.
+- **Post-Pause:** pro X-Benutzername, gemeinsam für den gesamten PC. `post_tweet` gibt dann `POST_COOLDOWN` mit `retryAfter` zurück. Sie heben sie mit `plumivox --post-guard clear` auf (alle Konten, ohne Bestätigung; mit `--account <Name>` oder `--user <X-Benutzername>` eingrenzbar). Den Stand zeigt `plumivox --post-guard status`. Eine KI darf den Befehl selbst ausführen, wenn die Pause das Posten stoppt; es gibt kein MCP-Tool dafür.
 - **Ablehnungsprotokoll:** standardmäßig aus; `--rejection-log on|off|status|show|clear` speichert geschwärzten X-Ablehnungstext 1 bis 30 Tage lokal.
 
 ## Befehlszeilenoptionen

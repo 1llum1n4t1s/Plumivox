@@ -4,7 +4,7 @@
 
 ## 分類名
 
-`automation_suspected`・`daily_limit`・`rate_limit`・`account_locked`・`account_suspended`・`authentication`・`session_mismatch`・`duplicate`・`text_too_long`・`media`・`unknown`。数字のコードの対応は慣例に基づく候補で、実際のXがその形で返す保証は未確認である。投稿IDが確認できない結果は、分類ではなく`POST_UNCERTAIN`で表し、投稿が作成された可能性があるため再送せず、利用者が照合する（冷却ガードと`nextStep`は旧来の名前`post_id_missing`も`POST_UNCERTAIN`と同じに扱うが、今のコードは付けない）。
+`automation_suspected`・`daily_limit`・`rate_limit`・`account_locked`・`account_suspended`・`authentication`・`session_mismatch`・`duplicate`・`text_too_long`・`media`・`unknown`。数字のコードの対応は慣例に基づく候補で、実際のXがその形で返す保証は未確認である。投稿IDが確認できない結果は、分類ではなく`POST_UNCERTAIN`で表し、投稿が作成された可能性があるため再送せず、利用者が照合する（冷却は付けない。冷却ガードと`nextStep`は旧来の名前`post_id_missing`も`POST_UNCERTAIN`と同じに扱うが、今のコードは付けない）。
 
 ## Xのコードの読み取り
 
@@ -14,7 +14,7 @@ X自身の応答の本文（`CreateTweet`は2xxで`errors[]`があるものと4x
 | --- | --- |
 | 226 | `automation_suspected` |
 | 344・185 | `daily_limit` |
-| 187 | `duplicate` |
+| 187 | `duplicate`（冷却ガードでは冷却もstrikeも付けない） |
 | 186 | `text_too_long` |
 | 326 | `account_locked` |
 | 64 | `account_suspended` |

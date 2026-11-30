@@ -7,6 +7,8 @@ use super::*;
 const MINUTE_MS: &str = "1000";
 const DIALOG: &str = "unexpected-dialog,post-ok";
 const DIALOG_ONCE: &str = "dialog-once,post-ok";
+/// 2回目の投稿を X が 429 で拒否する場面（レート制限の冷却が付く）
+const DIALOG_ONCE_LIMITED: &str = "dialog-once,post-429";
 const STUCK: &str = "BROWSER_UNEXPECTED_SCREEN";
 
 fn dialog_env(h: &mut Harness, scene: &str) -> Result<Env> {
@@ -696,20 +698,21 @@ async fn resuming(h: &mut Harness) -> Result<()> {
         h,
         "The post pause stops resuming and the browser tools without touching Chrome",
         {
-            let env = dialog_env(h, DIALOG_ONCE)?;
+            let env = dialog_env(h, DIALOG_ONCE_LIMITED)?;
             let mut c = env.spawn(&guard_opts()).await?;
             let e = stuck_post(&c, "resume text").await?;
             let session = session_of(&e)?;
             let submit = e["submitRef"].as_u64().unwrap_or(0);
-            // 覆いの無い2回目の投稿は成功し、間隔の冷却が始まる。
-            call_ok(&c, "post_tweet", text_args("resume text")).await?;
+            // 覆いの無い2回目の投稿は X に 429 で拒否され、レート制限の冷却が始まる。
+            let limited = call_err(&c, "post_tweet", text_args("resume text")).await?;
+            ensure!(limited["cooldownReason"] == "rate_limit", "{limited}");
             ensure!(post_clicks(&env.trace("alice")) == 1);
             let before = settled(&env).await;
             let resume =
                 json!({"text": "resume text", "browserSession": session, "submitRef": submit});
             let cooling = call_err(&c, "post_tweet", resume.clone()).await?;
             ensure!(
-                cooling["code"] == "POST_COOLDOWN" && cooling["cooldownReason"] == "min_interval",
+                cooling["code"] == "POST_COOLDOWN" && cooling["cooldownReason"] == "rate_limit",
                 "{cooling}"
             );
             for (tool, args) in [
@@ -729,8 +732,10 @@ async fn resuming(h: &mut Harness) -> Result<()> {
             let wait = (at - chrono::Utc::now()).to_std().unwrap_or_default();
             ensure!(wait < Duration::from_secs(30), "Pause too long: {wait:?}");
             tokio::time::sleep(wait + Duration::from_millis(200)).await;
-            let v = call_ok(&c, "post_tweet", resume).await?;
-            ensure!(v["tweetId"].is_string(), "{v}");
+            // 場面は偽Chromeの起動時に決まるので、再開した投稿も 429 で拒否される。
+            // 冷却ではなく X への送信まで進んだこと（クリックが増えること）を確かめる。
+            let v = call_err(&c, "post_tweet", resume).await?;
+            ensure!(v["code"] == "API_HTTP_ERROR", "{v}");
             ensure!(
                 post_clicks(&env.trace("alice")) == 2,
                 "Not one click per call"
@@ -742,10 +747,10 @@ async fn resuming(h: &mut Harness) -> Result<()> {
         h,
         "During the post pause only close works, and it only closes the tab",
         {
-            let env = dialog_env(h, DIALOG_ONCE)?;
+            let env = dialog_env(h, DIALOG_ONCE_LIMITED)?;
             let mut c = env.spawn(&guard_opts()).await?;
             let session = session_of(&stuck_post(&c, "pause close").await?)?;
-            call_ok(&c, "post_tweet", text_args("pause close")).await?;
+            call_err(&c, "post_tweet", text_args("pause close")).await?;
             let before = settled(&env).await;
             let e = call_err(&c, "browser_action", action(&session, "scroll", json!({}))).await?;
             ensure!(e["code"] == "POST_COOLDOWN", "{e}");
@@ -850,19 +855,18 @@ async fn resuming(h: &mut Harness) -> Result<()> {
                 "The tab was left open"
             );
             ensure!(post_clicks(&trace) == 0, "The post was clicked");
-            // 画像は X へ送られた後なので、最短の間隔の冷却がかかる（strike なし）。次の呼び出しは Chrome へ何も送らない
+            // 画像は X へ送られていても、クリック前に止まっただけなので冷却は付かない（次の呼び出しは冷却で止まらず、Chrome へ届く）
             let sent = trace.len();
             let args = json!({"text": "after upload", "images": [path_str(&env.png)]});
-            let again = call_err(&c, "post_tweet", args).await?;
+            let again = call(&c, "post_tweet", args).await?;
             ensure!(
-                again["code"] == "POST_COOLDOWN"
-                    && again["cooldownReason"] == "min_interval"
-                    && again["postAttempted"] == false,
-                "No cooldown after the images were sent: {again}"
+                again.v["error"]["code"] != "POST_COOLDOWN",
+                "A cooldown was set before the click: {}",
+                again.v
             );
             ensure!(
-                settled(&env).await == sent,
-                "The cooled-down call reached Chrome"
+                settled(&env).await > sent,
+                "The second call did not reach Chrome"
             );
             let mut files = vec![];
             collect_files(&env.state, &mut files)?;
@@ -873,8 +877,7 @@ async fn resuming(h: &mut Harness) -> Result<()> {
             }) {
                 let state: Value = serde_json::from_slice(&std::fs::read(file)?)?;
                 ensure!(
-                    state["strikes"].as_u64().unwrap_or(0) == 0
-                        && state["cooldown"]["reason"] == "min_interval",
+                    state["strikes"].as_u64().unwrap_or(0) == 0 && state["cooldown"].is_null(),
                     "Unexpected guard state: {state}"
                 );
                 states += 1;

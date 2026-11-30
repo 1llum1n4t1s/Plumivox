@@ -7,7 +7,7 @@
 - 投稿の成否は、画面の見た目ではなく、Chromeが受け取った`CreateTweet`の応答（`Network.getResponseBody`）で判定する。画面は、ログイン状態・想定外の画面の検出と、本文が取れないときのID確認に使うだけ。
 - **成功**：HTTP 2xxで`data.create_tweet.tweet_results.result.rest_id`が数字のとき（`confirmedBy:"response"`）。本文が読めない2xxだけは、クリックの後に、自分のユーザー名の`/status/<数字>`を含むトーストが出たら成功にする（`confirmedBy:"toast"`）。結果は`tweetId`・`url`・`weightedLength`・`confirmedBy`で、`account`・`userName`が付く。応答の投稿者が設定のユーザー名と違えば成功にせず`ACCOUNT_MISMATCH`（`postAttempted:true`、`tweetId`・`url`付き）。
 - **拒否**：2xxで`errors[]`があれば`API_REJECTED`、4xxは`API_HTTP_ERROR`。どちらもXの拒否として`xRejected:true`・`xHttpStatus`・分類（`rejectionReasons`）を付ける。
-- **成否不明（`POST_UNCERTAIN`）**：5xx、通信の失敗（`loadingFailed`）、クリックの後30秒応答がない、2xxで`rest_id`も`errors`もない、`CreateTweet`の要求自体が見えない、の場合。投稿IDが確認できない結果は成功にしない。
+- **成否不明（`POST_UNCERTAIN`）**：5xx、通信の失敗（`loadingFailed`）、クリックの後30秒応答がない、2xxで`rest_id`も`errors`もない、`CreateTweet`の要求自体が見えない、の場合。投稿IDが確認できない結果は成功にしない（冷却は付けないが、自動再送もしない）。
 
 ## 送信と再試行
 

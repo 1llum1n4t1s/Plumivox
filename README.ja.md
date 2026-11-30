@@ -44,7 +44,7 @@ Windows x64またはApple Silicon Mac、Google Chrome、そしてClaude Codeま�
 投稿は自動で再送されず、1回の呼び出しで投稿ボタンを押すのは最大1回です。結果が確認できないときは`POST_UNCERTAIN`です。再投稿の前に`get_my_posts`で確認してください。
 
 - `SESSION_REQUIRED`（`--login`を実行してください）・`ACCOUNT_MISMATCH`・`ACCOUNT_DUPLICATE`のときは、何も送りません。
-- **投稿の一時停止：** Xのユーザー名ごとに、PC全体で共通です。その間の`post_tweet`は、`retryAfter`付きの`POST_COOLDOWN`を返します。解除できるのは本人だけで、`plumivox --post-guard status|clear`で行います。
+- **投稿の一時停止：** Xのユーザー名ごとに、PC全体で共通です。その間の`post_tweet`は、`retryAfter`付きの`POST_COOLDOWN`を返します。解除は`plumivox --post-guard clear`で行います（確認なしで全アカウントを解除。`--account 設定名`か`--user Xユーザー名`で絞れます）。状態は`plumivox --post-guard status`で確認できます。AIは、一時停止で投稿が止まったとき自分の判断で実行してかまいません。MCPには解除のツールがありません。
 - **拒否ログ：** 既定では無効です。`--rejection-log on|off|status|show|clear`で、伏字処理したXの拒否文面を1〜30日間、ローカルに保存します。
 
 ## コマンドラインの指定

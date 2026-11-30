@@ -44,7 +44,7 @@ Windows x64 或 Apple Silicon Mac、Google Chrome，以及 Claude Code 或 Codex
 帖子绝不会自动重发，每次调用最多只点击一次发布按钮。无法确认的结果是 `POST_UNCERTAIN`：再次发帖之前请先检查 `get_my_posts`。
 
 - `SESSION_REQUIRED`（请运行 `--login`）、`ACCOUNT_MISMATCH` 和 `ACCOUNT_DUPLICATE` 不会发送任何内容。
-- **发帖暂停：** 按 X 用户名计算，由整台电脑共享。此时 `post_tweet` 会返回带有 `retryAfter` 的 `POST_COOLDOWN`。只有你本人可以解除，使用 `plumivox --post-guard status|clear`。
+- **发帖暂停：** 按 X 用户名计算，由整台电脑共享。此时 `post_tweet` 会返回带有 `retryAfter` 的 `POST_COOLDOWN`。使用 `plumivox --post-guard clear` 解除（无需确认，解除所有账号；可用 `--account 设置名` 或 `--user X用户名` 缩小范围）。用 `plumivox --post-guard status` 查看状态。当暂停导致无法发帖时，AI 可以自行运行它；MCP 中没有解除工具。
 - **拒绝日志：** 默认关闭；`--rejection-log on|off|status|show|clear` 会把经过脱敏的 X 拒绝文本在本地保留 1 到 30 天。
 
 ## 命令行选项

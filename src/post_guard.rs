@@ -1,17 +1,18 @@
 //! X のユーザー名ごとの投稿の一時停止（冷却）。全プロセス共通の状態ファイルで管理する。
 //!
-//! 同じ X アカウントへ別々のセッションから短い間隔で投稿すると、X に自動化を疑われて拒否される。
-//! 拒否の直後の再送はさらに悪化させる。そこで、冷却中の `post_tweet` は X へ何も送らず（提供元の課金も
-//! 発生させず）断る。状態は `<状態ルート>/post-guard/<hash>.json`、排他は同じフォルダーの `<hash>.lock`。
+//! 冷却をかけるのは、X 自身が制限を返し、次の投稿ができないと分かり切っているときだけ
+//! （レート制限・自動化の疑い・1日の上限・ロック／凍結）。拒否の直後の再送はさらに悪化させる。
+//! そこで、冷却中の `post_tweet` は X へ何も送らず断る。送信中の別プロセスの排他
+//! （`post_in_progress`）は冷却ではなく同時送信の防止。状態は `<状態ルート>/post-guard/<hash>.json`、排他は同じフォルダーの `<hash>.lock`。
 //! `hash` は `post-guard\n` + 小文字のユーザー名（設定名ではなく X のユーザー名）の SHA-256。
 //!
 //! 状態には固定のコードと分類だけを入れる。本文・提供元の文面・ユーザー名・資格情報は入れない。
 //! 投稿の自動再試行はしない。`finish` を呼ばずに終わると `inFlight` が残り、次の `acquire` が
-//! `interrupted`（成否不明）として冷却をかける。保存先が使えないときは送信せず止める（fail-closed）。
+//! `interrupted`（成否不明）として履歴に記録して消し、冷却は付けない。保存先が使えないときは
+//! 送信せず止める（fail-closed）。
 //!
 //! 画面・CLI へ出す文言はここでは作らない。一覧（[`list`]）と解除（[`clear`]）はデータだけを返す。
 use crate::{
-    api_rejection,
     error::{AppError, Result},
     storage,
 };
@@ -36,8 +37,8 @@ const MAX_COOLDOWN_MINUTES: u64 = 24 * 60;
 const STRIKE_RESET_MINUTES: u64 = 48 * 60;
 /// 保存した時刻が今よりこれ以上未来なら、時計が戻ったとみなす。
 const CLOCK_SKEW_SECS: u64 = 120;
-const MIN_INTERVAL_MINUTES: u64 = 5;
-const UNCERTAIN_MINUTES: u64 = 15;
+/// 新しい版の状態を見つけたときの拒否の長さ（分）。
+const NEWER_SCHEMA_MINUTES: u64 = 15;
 /// 排他を取る試行の間隔と回数（合計約500ms）。
 const LOCK_STEP: Duration = Duration::from_millis(20);
 const LOCK_ATTEMPTS: u32 = 25;
@@ -77,7 +78,15 @@ impl Rules {
 
     /// `minutes` 分の秒数（切り上げ、最低1秒）。
     fn secs(self, minutes: u64) -> u64 {
-        minutes.saturating_mul(self.minute_ms).div_ceil(1000).max(1)
+        self.scale_secs(minutes.saturating_mul(60))
+    }
+
+    /// `seconds` 秒の秒数（試験用の縮め方を反映。切り上げ、最低1秒）。
+    fn scale_secs(self, seconds: u64) -> u64 {
+        seconds
+            .saturating_mul(self.minute_ms)
+            .div_ceil(60_000)
+            .max(1)
     }
 }
 
@@ -186,6 +195,14 @@ impl State {
             })
     }
 
+    /// 今効いている冷却。X 自身が次の投稿をできないと示した理由だけを効かせる（保存済みの
+    /// `min_interval` などの撤去した理由は、期限が残っていても無視する）。
+    fn active_cooldown(&self, now: u64) -> Option<&Cooldown> {
+        self.cooldown
+            .as_ref()
+            .filter(|cooldown| cooldown.until > now && is_enforced(&cooldown.reason))
+    }
+
     fn push_event(&mut self, event: Event) {
         self.history.push(event);
         if self.history.len() > MAX_HISTORY {
@@ -206,14 +223,18 @@ fn guard_event(now: u64, code: &str) -> Event {
     }
 }
 
+/// 冷却を付ける理由か（X 自身が次の投稿をできないと示した拒否だけ）。
+fn is_enforced(reason: &str) -> bool {
+    STRIKE_RULES.iter().any(|(_, name, _)| *name == reason)
+}
+
 /// 新しい冷却を既存と合わせる。新しい期限が既存の期限より前（同じを含む）なら既存を残す。
 fn merge_cooldown(state: &mut State, reason: &str, secs: u64, now: u64, rules: Rules) {
     let secs = secs.min(rules.secs(MAX_COOLDOWN_MINUTES));
     let until = now.saturating_add(secs);
     if state
-        .cooldown
-        .as_ref()
-        .is_some_and(|cooldown| cooldown.until > now && cooldown.until >= until)
+        .active_cooldown(now)
+        .is_some_and(|cooldown| cooldown.until >= until)
     {
         return;
     }
@@ -226,7 +247,7 @@ fn merge_cooldown(state: &mut State, reason: &str, secs: u64, now: u64, rules: R
 
 /// 保存した時刻が今より120秒以上未来なら時計が戻ったとみなし、安全側に置き直す。
 /// 冷却は `from` を今に、`until` を今＋元の長さ（上限24時間）にする。
-/// 最後の投稿の試行が未来なら、最小間隔の冷却を今からかける。
+/// 最後の投稿の試行が未来なら、今に置き直す（冷却は付けない）。
 fn fix_clock(state: &mut State, now: u64, rules: Rules) {
     let limit = now.saturating_add(CLOCK_SKEW_SECS);
     let cap = rules.secs(MAX_COOLDOWN_MINUTES);
@@ -258,13 +279,6 @@ fn fix_clock(state: &mut State, now: u64, rules: Rules) {
     }
     if state.last_attempt_at.is_some_and(|at| at > limit) {
         state.last_attempt_at = Some(now);
-        merge_cooldown(
-            state,
-            "min_interval",
-            rules.secs(MIN_INTERVAL_MINUTES),
-            now,
-            rules,
-        );
     }
 }
 
@@ -284,20 +298,14 @@ fn decay_strikes(state: &mut State, now: u64, rules: Rules) {
 #[derive(Clone, Debug, PartialEq)]
 struct Candidate {
     reason: &'static str,
-    minutes: u64,
-    strike: bool,
+    seconds: u64,
 }
 
-const MIN_INTERVAL: Candidate = Candidate {
-    reason: "min_interval",
-    minutes: MIN_INTERVAL_MINUTES,
-    strike: false,
-};
-
-/// 投稿の結果から決まる、冷却の候補と履歴の1件。候補が空なら記録しない（X まで届いていない・取り消し）。
+/// 投稿の結果から決まる、冷却の候補と履歴の1件。`record` が偽なら記録しない（X まで届いていない・取り消し）。
 #[derive(Debug)]
 struct Verdict {
     success: bool,
+    record: bool,
     candidates: Vec<Candidate>,
     event: Event,
 }
@@ -339,7 +347,8 @@ fn judge(result: &Result<Value>) -> Verdict {
     let Err(error) = result else {
         return Verdict {
             success: true,
-            candidates: vec![MIN_INTERVAL],
+            record: true,
+            candidates: Vec::new(),
             event,
         };
     };
@@ -359,62 +368,34 @@ fn judge(result: &Result<Value>) -> Verdict {
         .and_then(|status| u16::try_from(status).ok());
     let has = |name: &str| event.reasons.iter().any(|reason| reason == name);
     let attempted = details["postAttempted"] == true || error.code == "POST_UNCERTAIN";
-    let x_rejected = api_rejection::is_x_rejected(details);
 
-    let mut candidates = Vec::new();
-    if error.code == "POST_UNCERTAIN" || has("post_id_missing") {
-        candidates.push(Candidate {
-            reason: "previous_uncertain",
-            minutes: UNCERTAIN_MINUTES,
-            strike: false,
-        });
-    }
-    for (name, reason, minutes) in STRIKE_RULES {
-        if has(name) {
-            candidates.push(Candidate {
-                reason,
-                minutes,
-                strike: true,
-            });
-        }
-    }
-    if attempted && candidates.is_empty() && x_rejected {
-        candidates.push(Candidate {
-            reason: "unclassified_rejection",
-            minutes: UNCERTAIN_MINUTES,
-            strike: false,
-        });
-    }
-    // クリックした後（成否不明を含む）は、結果によらず最小の間隔を空ける。
-    if attempted {
-        candidates.push(MIN_INTERVAL);
-    }
-    // 画像を X へ送った後にクリック前で止まった場合: 呼び直すたびに画像が X へ再送されないよう、最短の間隔を空ける（strike なし）
-    let uploaded = details["uploadAttempts"].as_u64().unwrap_or(0) > 0;
-    if stage == "image_upload" && uploaded && candidates.is_empty() {
-        candidates.push(MIN_INTERVAL);
-    }
+    // 冷却を付けるのは、X 自身が次の投稿をできないと示した拒否だけ（成否不明・分類できない拒否・
+    // 重複（187）・クリック前に止まった試みには付けない）。
+    let candidates: Vec<Candidate> = STRIKE_RULES
+        .iter()
+        .filter(|(name, _, _)| has(name))
+        .map(|(_, reason, minutes)| Candidate {
+            reason,
+            seconds: minutes * 60,
+        })
+        .collect();
+    // 履歴には、クリックした後と、画像を X へ送った後の失敗を残す（冷却は candidates だけが決める）。
+    let uploaded = stage == "image_upload" && details["uploadAttempts"].as_u64().unwrap_or(0) > 0;
+    let record = attempted || uploaded || !candidates.is_empty();
     Verdict {
         success: false,
+        record,
         candidates,
         event,
     }
 }
 
-/// 冷却の長さ（秒）と理由。strike を数える規則は基本の長さ × 2^(strikes-1)。複数なら最大を採る。
-fn longest(candidates: &[Candidate], strikes: u32, rules: Rules) -> Option<(&'static str, u64)> {
+/// 冷却の長さ（秒）と理由。各理由の基本の長さに固定する（strikes では延ばさない）。複数なら最大を採る。
+fn longest(candidates: &[Candidate], rules: Rules) -> Option<(&'static str, u64)> {
     let mut best: Option<(&'static str, u64)> = None;
     for candidate in candidates {
-        let factor = if candidate.strike {
-            1u64 << strikes.saturating_sub(1).min(12)
-        } else {
-            1
-        };
-        let minutes = candidate
-            .minutes
-            .saturating_mul(factor)
-            .min(MAX_COOLDOWN_MINUTES);
-        let secs = rules.secs(minutes);
+        let seconds = candidate.seconds.min(MAX_COOLDOWN_MINUTES * 60);
+        let secs = rules.scale_secs(seconds);
         if best.is_none_or(|(_, longest)| secs > longest) {
             best = Some((candidate.reason, secs));
         }
@@ -432,8 +413,9 @@ pub(crate) struct Pause {
     pub(crate) now: u64,
 }
 
-const NEXT_STEP_INTERVAL: &str = "Nothing was sent. This is not an X rejection; Plumivox is only keeping the normal gap between posts. If the user still wants this post, call post_tweet once with the same content after retryAfter. Leave at least 5 minutes between posts, send multiple posts one at a time, and do not call post_tweet for this account before retryAfter.";
-const NEXT_STEP_PAUSED: &str = "Tell the user the retryAfter time and that Plumivox paused posting from this account to avoid X limits. Do not call post_tweet for this account again until that time, and do not try to work around the pause.";
+const NEXT_STEP_IN_PROGRESS: &str = "Nothing was sent. Another post for this account is being sent right now and this is not an X rejection. Send posts one at a time: if the user still wants this post, call post_tweet once with the same content after retryAfter.";
+const NEXT_STEP_STATE: &str = "Nothing was sent. The pause state for this account was written by a newer Plumivox and was left untouched. Update Plumivox, or run `plumivox --post-guard clear` in a shell to reset it, then call post_tweet again as a new call (Plumivox never resends by itself).";
+const NEXT_STEP_X_LIMITED: &str = "Nothing was sent. X itself limited or rejected posts from this account, and Plumivox paused posting. Tell the user the retryAfter time. You may lift the pause by running `plumivox --post-guard clear` in a shell and then calling post_tweet again as a new call (Plumivox never resends by itself), but sending again right after an X rejection can make X's limit longer.";
 
 impl Pause {
     fn retry_after_seconds(&self) -> u64 {
@@ -451,10 +433,10 @@ impl Pause {
     }
 
     fn into_error(self) -> AppError {
-        let next_step = if matches!(self.reason.as_str(), "min_interval" | "post_in_progress") {
-            NEXT_STEP_INTERVAL
-        } else {
-            NEXT_STEP_PAUSED
+        let next_step = match self.reason.as_str() {
+            "post_in_progress" => NEXT_STEP_IN_PROGRESS,
+            "guard_state_reset" => NEXT_STEP_STATE,
+            _ => NEXT_STEP_X_LIMITED,
         };
         let mut error = AppError::new(
             "POST_COOLDOWN",
@@ -710,7 +692,7 @@ fn acquire_at(
             // 新しい版が書いた状態は読み解けないので、上書きせず、書き込まずに拒否だけ返す。
             return Err(Refusal::Pause(Pause {
                 reason: "guard_state_reset".to_owned(),
-                until: now.saturating_add(rules.secs(UNCERTAIN_MINUTES)),
+                until: now.saturating_add(rules.secs(NEWER_SCHEMA_MINUTES)),
                 now,
             }));
         }
@@ -731,20 +713,15 @@ fn acquire_at(
     label.clone_into(&mut state.account);
     fix_clock(&mut state, now, rules);
     decay_strikes(&mut state, now, rules);
-    let uncertain = rules.secs(UNCERTAIN_MINUTES);
+    // 読めない状態の作り直しと前回の中断は、履歴に残すだけで冷却にしない。
     if corrupt {
-        merge_cooldown(&mut state, "guard_state_reset", uncertain, now, rules);
         state.push_event(guard_event(now, "guard_state_reset"));
     }
     if state.in_flight.take().is_some() {
-        merge_cooldown(&mut state, "interrupted", uncertain, now, rules);
         state.push_event(guard_event(now, "interrupted"));
     }
     state.updated_at = now;
-    let paused = state
-        .cooldown
-        .clone()
-        .filter(|cooldown| cooldown.until > now);
+    let paused = state.active_cooldown(now).cloned();
     if paused.is_none() {
         state.cooldown = None;
         state.in_flight = Some(InFlight { started_at: now });
@@ -775,36 +752,33 @@ impl Guard {
         let _ = write_state(&self.dir, &self.hash, &self.state);
     }
 
-    /// 結果を記録して `inFlight` を消す。候補が空（X まで届いていない・取り消し）なら記録しない。
-    /// 冷却が始まった・延びたエラーのときは、その冷却を返す。
+    /// 結果を記録して `inFlight` を消す。記録しない結果（X まで届いていない・取り消し）は履歴も残さない。
+    /// 冷却は X の制限の拒否だけで始まる・延びる。そのときだけ、その冷却を返す。
     fn finish_at(mut self, verdict: &Verdict, now: u64) -> Option<Pause> {
         self.state.in_flight = None;
         let rules = self.rules;
         let state = &mut self.state;
         decay_strikes(state, now, rules);
-        let Some((reason, secs)) = ({
-            let counted = verdict.candidates.iter().any(|candidate| candidate.strike);
-            if counted {
-                state.strikes = state.strikes.saturating_add(1).min(MAX_STRIKES);
-                state.last_strike_at = Some(now);
-            }
-            longest(&verdict.candidates, state.strikes, rules)
-        }) else {
+        if !verdict.record {
             self.save(now);
             return None;
-        };
+        }
+        state.last_attempt_at = Some(now);
+        if !verdict.candidates.is_empty() {
+            state.strikes = state.strikes.saturating_add(1).min(MAX_STRIKES);
+            state.last_strike_at = Some(now);
+        }
         if verdict.success {
             state.strikes = 0;
             state.last_strike_at = None;
         }
-        if verdict.candidates.contains(&MIN_INTERVAL) {
-            state.last_attempt_at = Some(now);
+        if let Some((reason, secs)) = longest(&verdict.candidates, rules) {
+            merge_cooldown(state, reason, secs, now, rules);
         }
-        merge_cooldown(state, reason, secs, now, rules);
         let mut event = verdict.event.clone();
         event.at = now;
         state.push_event(event);
-        let pause = state.cooldown.as_ref().map(|cooldown| Pause {
+        let pause = state.active_cooldown(now).map(|cooldown| Pause {
             reason: cooldown.reason.clone(),
             until: cooldown.until,
             now,
@@ -845,9 +819,9 @@ pub(crate) async fn acquire(
     }
 }
 
-/// 読み取り専用の確認（AI の汎用操作が、冷却中・送信中・中断の後は Chrome に触れないための検査）。
-/// 状態を書かず、排他も取らない。冷却中・送信中・中断の後・状態が読めない／新しい版なら `POST_COOLDOWN`
-/// （保存先が使えなければ `POST_GUARD_UNAVAILABLE`）。ガードが無効（試験用ビルドの既定）なら常に通す。
+/// 読み取り専用の確認（AI の汎用操作が、冷却中・送信中は Chrome に触れないための検査）。
+/// 状態を書かず、排他も取らない。X の制限による冷却中・送信中・新しい版の状態なら `POST_COOLDOWN`
+/// （保存先が使えなければ `POST_GUARD_UNAVAILABLE`）。中断の後・読めない状態は止めない。ガードが無効（試験用ビルドの既定）なら常に通す。
 pub(crate) async fn check_open(root: Option<&Path>, user_name: &str) -> Result<()> {
     let Some(rules) = active_rules() else {
         return Ok(());
@@ -877,32 +851,29 @@ fn check_open_at(
         Err(_) => return Err(unavailable()),
     };
     let hash = key_hash(user_name.trim());
-    let pause = |reason: &str, minutes: u64| {
+    let pause = |reason: &str, seconds: u64| {
         Refusal::Pause(Pause {
             reason: reason.to_owned(),
-            until: now.saturating_add(rules.secs(minutes)),
+            until: now.saturating_add(rules.scale_secs(seconds)),
             now,
         })
     };
     if is_locked(&dir, &hash) {
-        return Err(pause("post_in_progress", 1));
+        return Err(pause("post_in_progress", 60));
     }
     match load(&dir, &hash) {
         Ok(Loaded::Fresh) => Ok(()),
-        Ok(Loaded::Newer | Loaded::Corrupt) => Err(pause("guard_state_reset", UNCERTAIN_MINUTES)),
-        Ok(Loaded::State(state)) => {
-            if state.in_flight.is_some() {
-                return Err(pause("interrupted", UNCERTAIN_MINUTES));
-            }
-            match state.cooldown.as_ref().filter(|c| c.until > now) {
-                Some(cooldown) => Err(Refusal::Pause(Pause {
-                    reason: cooldown.reason.clone(),
-                    until: cooldown.until,
-                    now,
-                })),
-                None => Ok(()),
-            }
-        }
+        // 読めない状態は作り直して進める（冷却にしない）。新しい版の状態は、上書きしないために拒否のままにする。
+        Ok(Loaded::Corrupt) => Ok(()),
+        Ok(Loaded::Newer) => Err(pause("guard_state_reset", NEWER_SCHEMA_MINUTES * 60)),
+        Ok(Loaded::State(state)) => match state.active_cooldown(now) {
+            Some(cooldown) => Err(Refusal::Pause(Pause {
+                reason: cooldown.reason.clone(),
+                until: cooldown.until,
+                now,
+            })),
+            None => Ok(()),
+        },
         Err(_) => Err(unavailable()),
     }
 }
@@ -944,9 +915,9 @@ pub(crate) enum Status {
     Paused,
     /// 別のプロセスが送信中（排他を保持している）。
     Sending,
-    /// 前回が `finish` なしで終わった（次の投稿の取得で interrupted の冷却になる）。
+    /// 前回が `finish` なしで終わった（次の投稿の取得で履歴に残して消す。冷却は付かない）。
     Interrupted,
-    /// 読めない・形式が不正（次の投稿の取得で状態を作り直し15分の冷却になる）。
+    /// 読めない・形式が不正（次の投稿の取得で状態を作り直す。冷却は付かない）。
     Unreadable,
 }
 
@@ -1006,10 +977,7 @@ fn entry_of(path: PathBuf, loaded: Result<Loaded>, locked: bool, now: u64) -> En
     let Ok(Loaded::State(state)) = loaded else {
         return empty(Status::Unreadable);
     };
-    let paused = state
-        .cooldown
-        .as_ref()
-        .filter(|cooldown| cooldown.until > now);
+    let paused = state.active_cooldown(now);
     let (status, reason) = match (locked, paused, state.in_flight.is_some()) {
         (true, _, _) => (Status::Sending, None),
         (false, _, true) => (Status::Interrupted, Some("interrupted".to_owned())),
@@ -1068,6 +1036,8 @@ pub(crate) struct ClearReport {
     pub(crate) cleared: Vec<Cleared>,
     /// 送信中（ロックが取れない）で解除できなかった状態ファイル。
     pub(crate) busy: Vec<PathBuf>,
+    /// ロック・読み込み・書込みの失敗で解除できなかった状態ファイル（残りは続けて解除する）。
+    pub(crate) failed: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -1091,8 +1061,7 @@ fn clear_one(dir: &Path, hash: &str, now: u64) -> Result<ClearOne> {
     remove_temporaries(dir, hash);
     let (mut state, was_paused, account) = match load(dir, hash)? {
         Loaded::State(state) => {
-            let paused =
-                state.cooldown.as_ref().is_some_and(|c| c.until > now) || state.in_flight.is_some();
+            let paused = state.active_cooldown(now).is_some() || state.in_flight.is_some();
             let account = Some(state.account.clone());
             (*state, paused, account)
         }
@@ -1126,17 +1095,18 @@ fn clear_at(root: &Path, target: Target, now: u64) -> Result<ClearReport> {
         if wanted.as_ref().is_some_and(|wanted| *wanted != hash) {
             continue;
         }
-        match clear_one(&dir, &hash, now)? {
-            ClearOne::Cleared(cleared) => report.cleared.push(cleared),
-            ClearOne::Busy => report.busy.push(path),
-            ClearOne::Skipped => {}
+        match clear_one(&dir, &hash, now) {
+            Ok(ClearOne::Cleared(cleared)) => report.cleared.push(cleared),
+            Ok(ClearOne::Busy) => report.busy.push(path),
+            Ok(ClearOne::Skipped) => {}
+            Err(_) => report.failed.push(path),
         }
     }
     Ok(report)
 }
 
 /// 冷却・strikes・`inFlight` を解除する（履歴と最後の試行は残す）。送信中でロックが取れない状態は
-/// `busy` に入れて解除しない。保存先が使えないときは Err。
+/// `busy` に入れて解除しない。1件の失敗は `failed` に入れて残りを続ける。状態フォルダー自体が使えないときは Err。
 pub(crate) fn clear(root: &Path, target: Target) -> Result<ClearReport> {
     clear_at(root, target, now_secs())
 }
@@ -1148,6 +1118,8 @@ mod tests {
     const R: Rules = Rules::PRODUCTION;
     const NOW: u64 = 1_800_000_000;
     const MIN: u64 = 60;
+    /// 冷却の結合の試験で使う短い長さ（秒）。
+    const GAP: u64 = 30;
     const HOUR: u64 = 3600;
 
     struct Temp(PathBuf);
@@ -1180,23 +1152,19 @@ mod tests {
         api_error(code, details)
     }
 
-    fn outcome(result: &Result<Value>, strikes: u32) -> Option<(&'static str, u64)> {
-        let verdict = judge(result);
-        let strikes = strikes + u32::from(verdict.candidates.iter().any(|c| c.strike));
-        longest(&verdict.candidates, strikes, R)
+    fn outcome(result: &Result<Value>) -> Option<(&'static str, u64)> {
+        longest(&judge(result).candidates, R)
     }
 
     #[test]
     fn rules_table_picks_the_expected_cooldown() {
         let cases: Vec<(Result<Value>, Option<(&str, u64)>)> = vec![
-            (Ok(json!({})), Some(("min_interval", 5 * MIN))),
-            (
-                post_error("POST_UNCERTAIN", &[], json!({})),
-                Some(("previous_uncertain", 15 * MIN)),
-            ),
+            // 成功・成否不明には冷却を付けない。
+            (Ok(json!({})), None),
+            (post_error("POST_UNCERTAIN", &[], json!({})), None),
             (
                 post_error("API_REJECTED", &["post_id_missing"], json!({})),
-                Some(("previous_uncertain", 15 * MIN)),
+                None,
             ),
             (
                 post_error("API_REJECTED", &["rate_limit"], json!({})),
@@ -1222,27 +1190,28 @@ mod tests {
                 post_error("API_REJECTED", &["account_suspended"], json!({})),
                 Some(("account_locked", 24 * HOUR)),
             ),
+            // 重複（187）・分類できない拒否には冷却を付けない。
             (
                 post_error("API_REJECTED", &["duplicate"], json!({"xRejected":true})),
-                Some(("unclassified_rejection", 15 * MIN)),
+                None,
             ),
             (
-                post_error("API_REJECTED", &["unknown"], json!({})),
-                Some(("min_interval", 5 * MIN)),
+                post_error("API_REJECTED", &["unknown"], json!({"xRejected":true})),
+                None,
             ),
             // クリックも画像の送信もしていない失敗（`postAttempted: false`）は冷却に入れない。
             (
                 post_error("API_REJECTED", &["unknown"], json!({"postAttempted":false})),
                 None,
             ),
-            // X の 401 は、分類（authentication）があっても冷却の規則には当たらないので、X の拒否として最小の冷却。
+            // X の 401（authentication）は冷却の規則に当たらないので冷却しない。
             (
                 post_error(
                     "API_HTTP_ERROR",
                     &["authentication"],
                     json!({"httpStatus":401,"xRejected":true}),
                 ),
-                Some(("unclassified_rejection", 15 * MIN)),
+                None,
             ),
             (
                 post_error("API_HTTP_ERROR", &["rate_limit"], json!({"httpStatus":429})),
@@ -1285,30 +1254,43 @@ mod tests {
                 ),
                 None,
             ),
-            // 画像を送ってから止まったら、最小間隔だけ（strike なし）。
+            // 画像を送ってからクリック前に止まっても、冷却は付けない。
             (
                 api_error(
                     "BROWSER_UNEXPECTED_SCREEN",
                     json!({"stage":"image_upload","postAttempted":false,"uploadAttempts":1}),
                 ),
-                Some(("min_interval", 5 * MIN)),
+                None,
             ),
         ];
         for (index, (result, expected)) in cases.iter().enumerate() {
-            assert_eq!(outcome(result, 0), *expected, "case {index}");
+            assert_eq!(outcome(result), *expected, "case {index}");
         }
     }
 
     #[test]
-    fn strikes_double_the_cooldown_up_to_the_cap() {
+    fn a_stop_after_the_images_were_sent_is_recorded_without_a_cooldown() {
+        let sent = api_error(
+            "BROWSER_UNEXPECTED_SCREEN",
+            json!({"stage":"image_upload","postAttempted":false,"uploadAttempts":1}),
+        );
+        let verdict = judge(&sent);
+        assert!(verdict.record && verdict.candidates.is_empty());
+        let not_sent = api_error(
+            "BROWSER_UNEXPECTED_SCREEN",
+            json!({"stage":"image_upload","postAttempted":false,"uploadAttempts":0}),
+        );
+        assert!(!judge(&not_sent).record);
+    }
+
+    #[test]
+    fn cooldown_length_is_fixed_per_reason_and_capped() {
         let result = post_error("API_REJECTED", &["automation_suspected"], json!({}));
-        assert_eq!(outcome(&result, 0).unwrap().1, 3 * HOUR);
-        assert_eq!(outcome(&result, 1).unwrap().1, 6 * HOUR);
-        assert_eq!(outcome(&result, 2).unwrap().1, 12 * HOUR);
-        assert_eq!(outcome(&result, 3).unwrap().1, 24 * HOUR);
-        assert_eq!(outcome(&result, 40).unwrap().1, 24 * HOUR);
+        assert_eq!(outcome(&result).unwrap().1, 3 * HOUR);
         let limit = post_error("API_REJECTED", &["rate_limit"], json!({"xRejected":true}));
-        assert_eq!(outcome(&limit, 2).unwrap().1, 60 * MIN);
+        assert_eq!(outcome(&limit).unwrap().1, 15 * MIN);
+        let locked = post_error("API_REJECTED", &["account_locked"], json!({}));
+        assert_eq!(outcome(&locked).unwrap().1, 24 * HOUR);
     }
 
     #[test]
@@ -1319,8 +1301,8 @@ mod tests {
             &["rate_limit"],
             json!({"httpStatus":429,"xRejected":true,"xHttpStatus":429}),
         );
-        assert!(judge(&from_x).candidates.iter().any(|c| c.strike));
-        assert_eq!(outcome(&from_x, 2), Some(("rate_limit", 60 * MIN)));
+        assert!(!judge(&from_x).candidates.is_empty());
+        assert_eq!(outcome(&from_x), Some(("rate_limit", 15 * MIN)));
     }
 
     #[test]
@@ -1342,13 +1324,13 @@ mod tests {
     fn merge_keeps_the_later_deadline() {
         let mut state = State::new("a", NOW);
         merge_cooldown(&mut state, "daily_limit", 6 * HOUR, NOW, R);
-        merge_cooldown(&mut state, "min_interval", 5 * MIN, NOW + MIN, R);
+        merge_cooldown(&mut state, "rate_limit", GAP, NOW + MIN, R);
         let cooldown = state.cooldown.clone().unwrap();
         assert_eq!(cooldown.reason, "daily_limit");
         assert_eq!(cooldown.until, NOW + 6 * HOUR);
         // 期限が切れた後は新しい冷却に置き換える。
-        merge_cooldown(&mut state, "min_interval", 5 * MIN, NOW + 7 * HOUR, R);
-        assert_eq!(state.cooldown.unwrap().reason, "min_interval");
+        merge_cooldown(&mut state, "rate_limit", GAP, NOW + 7 * HOUR, R);
+        assert_eq!(state.cooldown.unwrap().reason, "rate_limit");
     }
 
     #[test]
@@ -1367,7 +1349,7 @@ mod tests {
         // 未来が120秒未満なら時計の誤差として扱う。
         let mut near = State::new("a", NOW + 100);
         near.cooldown = Some(Cooldown {
-            reason: "min_interval".into(),
+            reason: "rate_limit".into(),
             from: NOW + 100,
             until: NOW + 400,
         });
@@ -1451,27 +1433,45 @@ mod tests {
     }
 
     #[test]
-    fn success_starts_the_minimum_interval_and_expires() {
+    fn success_is_recorded_without_a_cooldown() {
         let temp = Temp::new();
         let guard = acquire_user(&temp.0, NOW).ok().unwrap();
         assert!(read_state(&temp.0).in_flight.is_some());
         let verdict = judge(&Ok(json!({})));
         assert!(guard.finish_at(&verdict, NOW + 2).is_none());
         let state = read_state(&temp.0);
-        assert!(state.in_flight.is_none());
+        assert!(state.in_flight.is_none() && state.cooldown.is_none());
         assert_eq!(state.last_attempt_at, Some(NOW + 2));
         assert_eq!(state.history.len(), 1);
-        let pause = pause_of(acquire_user(&temp.0, NOW + 3 * MIN));
-        assert_eq!(pause.reason, "min_interval");
-        assert_eq!(pause.retry_after_seconds(), 5 * MIN - (3 * MIN - 2));
-        assert!(acquire_user(&temp.0, NOW + 2 + 5 * MIN).is_ok());
+        assert!(acquire_user(&temp.0, NOW + 3).is_ok());
+    }
+
+    #[test]
+    fn a_saved_cooldown_of_a_removed_reason_is_ignored() {
+        let temp = Temp::new();
+        drop(acquire_user(&temp.0, NOW).ok().unwrap());
+        let mut state = read_state(&temp.0);
+        state.in_flight = None;
+        for reason in ["min_interval", "previous_uncertain", "interrupted"] {
+            state.cooldown = Some(Cooldown {
+                reason: reason.to_owned(),
+                from: NOW,
+                until: NOW + 5 * MIN,
+            });
+            write_state(&temp.0.join(DIRECTORY), &key_hash("some_user"), &state).unwrap();
+            assert!(acquire_user(&temp.0, NOW + 1).is_ok(), "{reason}");
+        }
     }
 
     #[test]
     fn clearing_one_user_leaves_the_other_users_cooldown() {
         // どちらの状態も設定名は `<user>`（伏せられている）。ユーザー名で選んだほうだけが解除される。
         let temp = Temp::new();
-        let verdict = judge(&Ok(json!({})));
+        let verdict = judge(&post_error(
+            "API_REJECTED",
+            &["automation_suspected"],
+            json!({}),
+        ));
         for user in ["first_user", "second_user"] {
             let guard = acquire_at(&temp.0, user, "<user>", NOW, R).ok().unwrap();
             guard.finish_at(&verdict, NOW + 1);
@@ -1512,20 +1512,19 @@ mod tests {
     }
 
     #[test]
-    fn leftover_in_flight_becomes_interrupted() {
+    fn leftover_in_flight_is_recorded_and_cleared_without_a_cooldown() {
         let temp = Temp::new();
         drop(acquire_user(&temp.0, NOW).ok().unwrap());
-        let pause = pause_of(acquire_user(&temp.0, NOW + 10 * MIN));
-        assert_eq!(pause.reason, "interrupted");
-        assert_eq!(pause.until, NOW + 10 * MIN + 15 * MIN);
+        let guard = acquire_user(&temp.0, NOW + 10 * MIN).ok().unwrap();
         let state = read_state(&temp.0);
-        assert!(state.in_flight.is_none());
+        assert!(state.cooldown.is_none());
         assert_eq!(state.history.last().unwrap().code, "interrupted");
-        assert!(acquire_user(&temp.0, NOW + 25 * MIN).is_ok());
+        guard.release_at(NOW + 10 * MIN + 1);
+        assert!(read_state(&temp.0).in_flight.is_none());
     }
 
     #[test]
-    fn rejections_count_strikes_and_double() {
+    fn rejections_count_strikes_but_keep_the_same_length() {
         let temp = Temp::new();
         let rejection = post_error("API_REJECTED", &["automation_suspected"], json!({}));
         let first = acquire_user(&temp.0, NOW).ok().unwrap();
@@ -1537,10 +1536,10 @@ mod tests {
         let second_time = NOW + 3 * HOUR;
         let second = acquire_user(&temp.0, second_time).ok().unwrap();
         let pause = second.finish_at(&judge(&rejection), second_time).unwrap();
-        assert_eq!(pause.until, second_time + 6 * HOUR);
+        assert_eq!(pause.until, second_time + 3 * HOUR);
         assert_eq!(read_state(&temp.0).strikes, 2);
         // 成功すると strikes が戻る。
-        let third_time = second_time + 6 * HOUR;
+        let third_time = second_time + 3 * HOUR;
         let third = acquire_user(&temp.0, third_time).ok().unwrap();
         assert!(
             third
@@ -1562,7 +1561,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_oversized_or_unknown_state_is_reset_with_a_cooldown() {
+    fn corrupt_oversized_or_unknown_state_is_reset_without_a_cooldown() {
         let bodies: Vec<Vec<u8>> = vec![
             b"not json".to_vec(),
             serde_json::to_vec(&json!({"schema":0})).unwrap(),
@@ -1573,10 +1572,11 @@ mod tests {
             drop(acquire_user(&temp.0, NOW).ok().unwrap());
             let dir = temp.0.join(DIRECTORY);
             fs::write(state_path(&dir, &key_hash("some_user")), &body).unwrap();
-            let pause = pause_of(acquire_user(&temp.0, NOW + 1));
-            assert_eq!(pause.reason, "guard_state_reset");
-            assert_eq!(pause.until, NOW + 1 + 15 * MIN);
-            assert!(read_state(&temp.0).in_flight.is_none());
+            let guard = acquire_user(&temp.0, NOW + 1).ok().unwrap();
+            let state = read_state(&temp.0);
+            assert!(state.cooldown.is_none());
+            assert_eq!(state.history.last().unwrap().code, "guard_state_reset");
+            drop(guard);
         }
     }
 
@@ -1632,11 +1632,12 @@ mod tests {
         assert_eq!(sending[0].status, Status::Sending);
         let report = clear_at(&temp.0, Target::All, NOW + 1).unwrap();
         assert_eq!((report.cleared.len(), report.busy.len()), (0, 1));
-        guard.finish_at(&judge(&Ok(json!({}))), NOW + 2);
+        let rejection = post_error("API_REJECTED", &["automation_suspected"], json!({}));
+        guard.finish_at(&judge(&rejection), NOW + 2);
         let paused = list_at(&temp.0, NOW + 3).unwrap();
         assert_eq!(paused[0].status, Status::Paused);
-        assert_eq!(paused[0].reason.as_deref(), Some("min_interval"));
-        assert_eq!(paused[0].remaining_secs, 5 * MIN - 1);
+        assert_eq!(paused[0].reason.as_deref(), Some("automation_suspected"));
+        assert_eq!(paused[0].remaining_secs, 3 * HOUR - 1);
         assert_eq!(paused[0].account.as_deref(), Some("main"));
         let wrong = clear_at(&temp.0, Target::UserName("someone_else"), NOW + 3).unwrap();
         assert!(wrong.cleared.is_empty() && wrong.busy.is_empty());
@@ -1646,5 +1647,24 @@ mod tests {
         assert!(by_user.cleared[0].was_paused);
         assert_eq!(list_at(&temp.0, NOW + 4).unwrap()[0].status, Status::Clear);
         assert!(acquire_user(&temp.0, NOW + 4).is_ok());
+    }
+
+    #[test]
+    fn one_failing_state_does_not_stop_clearing_the_others() {
+        let temp = Temp::new();
+        let rejection = post_error("API_REJECTED", &["automation_suspected"], json!({}));
+        for user in ["Some_User", "Other_User"] {
+            let guard = acquire_at(&temp.0, user, "main", NOW, R).ok().unwrap();
+            guard.finish_at(&judge(&rejection), NOW + 1);
+        }
+        // 片方の状態ファイルを、読めないもの（フォルダー）に差し替える。
+        let dir = temp.0.join(DIRECTORY);
+        let broken = state_path(&dir, &key_hash("other_user"));
+        fs::remove_file(&broken).unwrap();
+        fs::create_dir(&broken).unwrap();
+        let report = clear_at(&temp.0, Target::All, NOW + 2).unwrap();
+        assert_eq!(report.cleared.len() + report.failed.len(), 2, "{report:?}");
+        assert_eq!(report.cleared.len(), 1, "{report:?}");
+        assert_eq!(report.failed, vec![broken]);
     }
 }

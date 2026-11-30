@@ -124,6 +124,14 @@ fn check_cooldown(e: &Value, reason: &str, max_seconds: u64) -> Result<String> {
         "Unexpected cooldown response ({reason}): {e}"
     );
     check_retry(e, max_seconds)?;
+    // 解除のコマンドを示すのは、送信中以外の冷却の nextStep だけ。
+    let shows_clear = e["nextStep"]
+        .as_str()
+        .is_some_and(|s| s.contains("plumivox --post-guard clear"));
+    ensure!(
+        shows_clear == (reason != "post_in_progress"),
+        "Unexpected clear hint in nextStep ({reason}): {e}"
+    );
     // 応答にはアカウントの設定名とユーザー名が付く。それ以外には、ユーザー名が出ない。
     ensure!(
         e["userName"] == "alice",
@@ -759,7 +767,7 @@ async fn posting(h: &mut Harness) -> Result<()> {
     );
     case!(
         h,
-        "Results without a confirmed post ID are POST_UNCERTAIN and cool down",
+        "Results without a confirmed post ID are POST_UNCERTAIN and do not cool down",
         {
             for scene in [
                 "post-no-id",
@@ -784,18 +792,20 @@ async fn posting(h: &mut Harness) -> Result<()> {
                 no_fakes(&e.to_string())?;
                 let trace = env.trace("alice");
                 ensure!(post_clicks(&trace) == 1, "Expected one click for {scene}");
-                let before = trace.len();
+                // 成否不明には冷却を付けない。呼び直すと（新しい呼び出しとして）そのまま送れる。
                 env.scene("alice", "post-ok")?;
-                let e = call_err(&c, "post_tweet", text_args("uncertain again")).await?;
-                check_cooldown(&e, "previous_uncertain", 150)?;
-                unchanged(&env, "alice", before)?;
+                call_ok(&c, "post_tweet", text_args("uncertain again")).await?;
+                ensure!(
+                    post_clicks(&env.trace("alice")) == 2,
+                    "No second click for {scene}"
+                );
                 close(&mut c).await?;
             }
         }
     );
     case!(
         h,
-        "A post created by another account is ACCOUNT_MISMATCH with the ID, and cools down",
+        "A post created by another account is ACCOUNT_MISMATCH with the ID, and does not cool down",
         {
             let env = one_account(h)?;
             env.scene("alice", "post-other-author")?;
@@ -814,11 +824,9 @@ async fn posting(h: &mut Harness) -> Result<()> {
             );
             no_fakes(&e.to_string())?;
             ensure!(post_clicks(&env.trace("alice")) == 1, "Expected one click");
-            let before = env.trace("alice").len();
             env.scene("alice", "post-ok")?;
-            let e = call_err(&c, "post_tweet", text_args("wrong author again")).await?;
-            check_cooldown(&e, "min_interval", 60)?;
-            unchanged(&env, "alice", before)?;
+            call_ok(&c, "post_tweet", text_args("wrong author again")).await?;
+            ensure!(post_clicks(&env.trace("alice")) == 2, "No second click");
             close(&mut c).await?;
         }
     );
@@ -1498,7 +1506,7 @@ async fn cancellation(h: &mut Harness) -> Result<()> {
     );
     case!(
         h,
-        "Cancelling after the click is uncertain and cools down",
+        "Cancelling after the click is uncertain and does not cool down",
         {
             let env = one_account(h)?;
             env.scene("alice", "post-hold")?;
@@ -1523,14 +1531,10 @@ async fn cancellation(h: &mut Harness) -> Result<()> {
             ensure!(code["code"] == "POST_UNCERTAIN", "Unexpected: {code}");
             drop(pending);
             env.release("alice")?;
-            let before = settled_len(&env, "alice").await;
-            let e = call_err(&c, "post_tweet", text_args("after the held post")).await?;
-            check_cooldown(&e, "previous_uncertain", 150)?;
-            unchanged(&env, "alice", before)?;
-            ensure!(
-                post_clicks(&env.trace("alice")) == 1,
-                "A second click was made"
-            );
+            // 成否不明には冷却を付けない。呼び直しは新しい呼び出しとして通る。
+            env.scene("alice", "post-ok")?;
+            call_ok(&c, "post_tweet", text_args("after the held post")).await?;
+            ensure!(post_clicks(&env.trace("alice")) == 2, "No second click");
             close(&mut c).await?;
         }
     );
@@ -1551,13 +1555,20 @@ async fn guard_cases(h: &mut Harness) -> Result<()> {
         "Post cooldown is shared by MCP processes and ends on schedule",
         {
             let env = one_account(h)?;
+            env.scene("alice", "post-429")?;
+            // 1分を0.2秒に縮める（レート制限の15分は3秒）
+            let quick = Opts {
+                guard_minute_ms: Some("200"),
+                ..Opts::default()
+            };
+            let mut a = env.spawn(&quick).await?;
+            let mut b = env.spawn(&quick).await?;
+            let rejected = call_err(&a, "post_tweet", text_args("guard shared one")).await?;
+            ensure!(rejected["cooldownReason"] == "rate_limit", "{rejected}");
             env.scene("alice", "post-ok")?;
-            let mut a = env.spawn(&guard).await?;
-            let mut b = env.spawn(&guard).await?;
-            call_ok(&a, "post_tweet", text_args("guard shared one")).await?;
             let before = env.trace("alice").len();
             let e = call_err(&b, "post_tweet", text_args("guard shared two")).await?;
-            let retry_after = check_cooldown(&e, "min_interval", 5)?;
+            let retry_after = check_cooldown(&e, "rate_limit", 5)?;
             unchanged(&env, "alice", before)?;
             guard_files(&env, &["guard shared", "alice"])?;
             wait_until(&retry_after).await?;
@@ -1595,57 +1606,52 @@ async fn guard_cases(h: &mut Harness) -> Result<()> {
             env.release("alice")?;
             let done = parse(&pending.wait_timeout(Duration::from_secs(30)).await?)?;
             ensure!(!done.is_error, "The held post failed: {}", done.v);
-            // 送信が終わると排他は放され、送信後の間隔の冷却に変わる。
-            let e = call_err(&b, "post_tweet", text_args("guard busy three")).await?;
-            check_cooldown(&e, "min_interval", 5)?;
-            ensure!(post_clicks(&env.trace("alice")) == 1);
+            // 送信が終わると排他は放され、冷却は付かず次の投稿が通る。
+            env.scene("alice", "post-ok")?;
+            call_ok(&b, "post_tweet", text_args("guard busy three")).await?;
+            ensure!(post_clicks(&env.trace("alice")) == 2);
             guard_files(&env, &["guard busy", "alice"])?;
             close(&mut a).await?;
             close(&mut b).await?;
         }
     );
-    case!(
-        h,
-        "Process killed during a send leaves an interrupted cooldown",
-        {
-            let env = one_account(h)?;
-            env.scene("alice", "post-hold")?;
-            let held = Opts {
-                guard_minute_ms: Some(MINUTE_MS),
-                response_wait_ms: Some("60000"),
-                ..Opts::default()
-            };
-            let mut a = env.spawn(&held).await?;
-            let pending = a
-                .start_request(
-                    "tools/call",
-                    json!({"name":"post_tweet","arguments":text_args("guard killed one")}),
-                )
-                .await?;
-            eventually("the click", || post_clicks(&env.trace("alice")) == 1).await?;
-            a.kill().await?;
-            drop(pending);
-            let _ = a.close().await;
-            // 取り残された偽 Chrome も終わらせる。
-            let trace = env.trace("alice");
-            for pid in trace.iter().filter(|e| e["event"] == "launch") {
-                if let Some(pid) = pid["pid"].as_u64() {
-                    kill_pid(pid as u32);
-                }
+    case!(h, "Process killed during a send leaves no cooldown", {
+        let env = one_account(h)?;
+        env.scene("alice", "post-hold")?;
+        let held = Opts {
+            guard_minute_ms: Some(MINUTE_MS),
+            response_wait_ms: Some("60000"),
+            ..Opts::default()
+        };
+        let mut a = env.spawn(&held).await?;
+        let pending = a
+            .start_request(
+                "tools/call",
+                json!({"name":"post_tweet","arguments":text_args("guard killed one")}),
+            )
+            .await?;
+        eventually("the click", || post_clicks(&env.trace("alice")) == 1).await?;
+        a.kill().await?;
+        drop(pending);
+        let _ = a.close().await;
+        // 取り残された偽 Chrome も終わらせる。
+        let trace = env.trace("alice");
+        for pid in trace.iter().filter(|e| e["event"] == "launch") {
+            if let Some(pid) = pid["pid"].as_u64() {
+                kill_pid(pid as u32);
             }
-            let states = guard_files(&env, &["guard killed", "alice"])?;
-            ensure!(
-                states.iter().any(|s| s.contains("\"inFlight\":{")),
-                "inFlight was not left behind: {states:?}"
-            );
-            let before = env.trace("alice").len();
-            let mut b = env.spawn(&guard).await?;
-            let e = call_err(&b, "post_tweet", text_args("guard killed two")).await?;
-            check_cooldown(&e, "interrupted", 15)?;
-            unchanged(&env, "alice", before)?;
-            close(&mut b).await?;
         }
-    );
+        let states = guard_files(&env, &["guard killed", "alice"])?;
+        ensure!(
+            states.iter().any(|s| s.contains("\"inFlight\":{")),
+            "inFlight was not left behind: {states:?}"
+        );
+        // 取り残された送信中の印は冷却にならず、消えて次の投稿が通る。
+        env.scene("alice", "post-ok")?;
+        let mut b = env.spawn(&guard).await?;
+        call_ok(&b, "post_tweet", text_args("guard killed two")).await?;
+        close(&mut b).await?;
+    });
     case!(
         h,
         "An automation rejection starts a cooldown and the next post is not sent",
@@ -1680,24 +1686,29 @@ async fn guard_cases(h: &mut Harness) -> Result<()> {
         "Guard state and CLI status never show secrets or provider text",
         {
             let env = one_account(h)?;
-            env.scene("alice", "post-no-id")?;
+            env.scene("alice", "post-226")?;
             let mut a = env.spawn(&long).await?;
             let e = call_err(&a, "post_tweet", text_args("guard files one")).await?;
-            ensure!(e["code"] == "POST_UNCERTAIN");
+            ensure!(e["cooldownReason"] == "automation_suspected");
             env.scene("alice", "post-ok")?;
             let e = call_err(&a, "post_tweet", text_args("guard files two")).await?;
-            check_cooldown(&e, "previous_uncertain", 150)?;
+            check_cooldown(&e, "automation_suspected", 1800)?;
             guard_files(&env, &["guard files", "alice"])?;
             close(&mut a).await?;
-            // CLI は隔離した状態ルートの冷却を表示する。解除は端末が要るので、端末でなければ2で終わる。
+            // CLI は隔離した状態ルートの冷却を表示する。解除は確認入力なしで、端末でなくてもすぐ終わる（終了コード0）。
             let (code, out, err) = guard_cli(&env.state, &["status"]).await?;
             ensure!(code == 0, "status failed: {code}: {err}");
             ensure!(
-                out.contains("cooling down") && out.contains("previous_uncertain"),
+                out.contains("cooling down") && out.contains("automation_suspected"),
                 "status does not show the cooldown: {out}"
             );
             let (code, out_clear, err) = guard_cli(&env.state, &["clear"]).await?;
-            ensure!(code == 2, "clear without a terminal: {code}");
+            ensure!(code == 0, "clear failed: {code}: {err}");
+            let (code, status_after, err_after) = guard_cli(&env.state, &["status"]).await?;
+            ensure!(
+                code == 0 && !status_after.contains("cooling down"),
+                "The cooldown was not cleared: {code}: {status_after}: {err_after}"
+            );
             let root = env.state.display().to_string();
             for text in [&out, &out_clear, &err] {
                 let shown = text.replace(&root, "");

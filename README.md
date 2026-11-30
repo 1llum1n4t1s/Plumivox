@@ -44,7 +44,7 @@ Feed and search calls return up to `limit` posts (default 20, max 50) with `cove
 A post is never resent automatically and each call clicks the post button at most once. An unconfirmed result is `POST_UNCERTAIN`: check `get_my_posts` before posting again.
 
 - `SESSION_REQUIRED` (run `--login`), `ACCOUNT_MISMATCH`, and `ACCOUNT_DUPLICATE` send nothing.
-- **Posting pause:** per X user name, shared across the PC. `post_tweet` then returns `POST_COOLDOWN` with `retryAfter`. Only you can clear it, with `plumivox --post-guard status|clear`.
+- **Posting pause:** per X user name, shared across the PC. `post_tweet` then returns `POST_COOLDOWN` with `retryAfter`. You clear it with `plumivox --post-guard clear` (all accounts, no confirmation; add `--account <name>` or `--user <X user name>` to narrow it). Check it with `plumivox --post-guard status`. An AI may run it itself when posting is stopped by the pause; there is no MCP tool for it.
 - **Rejection log:** off by default; `--rejection-log on|off|status|show|clear` keeps redacted X rejection text locally for 1 to 30 days.
 
 ## Command-line options

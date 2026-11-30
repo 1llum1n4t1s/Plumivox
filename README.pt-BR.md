@@ -44,7 +44,7 @@ As chamadas de feed e de pesquisa retornam até `limit` publicações (padrão 2
 Uma publicação nunca é reenviada automaticamente e cada chamada clica no botão de publicar no máximo uma vez. Um resultado não confirmado é `POST_UNCERTAIN`: verifique `get_my_posts` antes de publicar de novo.
 
 - `SESSION_REQUIRED` (execute `--login`), `ACCOUNT_MISMATCH` e `ACCOUNT_DUPLICATE` não enviam nada.
-- **Pausa de publicação:** por nome de usuário do X, compartilhada em todo o PC. Então `post_tweet` retorna `POST_COOLDOWN` com `retryAfter`. Somente você pode removê-la, com `plumivox --post-guard status|clear`.
+- **Pausa de publicação:** por nome de usuário do X, compartilhada em todo o PC. Então `post_tweet` retorna `POST_COOLDOWN` com `retryAfter`. Você a remove com `plumivox --post-guard clear` (todas as contas, sem confirmação; restrinja com `--account <nome>` ou `--user <usuário do X>`). Consulte com `plumivox --post-guard status`. Uma IA pode executá-lo por conta própria quando a pausa impedir a publicação; não há ferramenta MCP para isso.
 - **Registro de rejeições:** desativado por padrão; `--rejection-log on|off|status|show|clear` mantém localmente, por 1 a 30 dias, o texto de rejeição do X com dados ocultados.
 
 ## Opções de linha de comando

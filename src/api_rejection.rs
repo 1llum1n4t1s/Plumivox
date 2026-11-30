@@ -93,13 +93,7 @@ pub(crate) fn x_details(http_status: u16, body: Option<&Value>) -> Value {
     out
 }
 
-/// 分類はできなくても、X が拒否したと分かる応答か（`x_details` の `xRejected`）。
-/// 分類（`rejectionReasons`）で足りない冷却の判定に使う。
-pub(crate) fn is_x_rejected(details: &Value) -> bool {
-    details["xRejected"] == true
-}
-
-const NEXT_STEP_UNCERTAIN: &str = "The post may have been created. Do not call post_tweet again yet. Wait several minutes, then call get_my_posts for this account and look for this text. Resend only if it is still absent and the user still wants it, and if the response has retryAfter, only after that time (you may call get_my_posts before it); immediate resends have been rejected again.";
+const NEXT_STEP_UNCERTAIN: &str = "The post may have been created. Do not call post_tweet again yet. Wait several minutes, then call get_my_posts for this account and look for this text. Resend only if it is still absent and the user still wants it; immediate resends have been rejected again.";
 const NEXT_STEP_THROTTLED: &str = "X appears to be limiting posts from this account. Do not resend right away. If the response has retryAfter, do not call post_tweet again until that time and tell the user. Tell the user, wait several minutes or longer, and call get_my_posts to check whether the post exists before any resend.";
 const NEXT_STEP_OTHER: &str = "Call get_my_posts for this account to check whether the post exists before calling post_tweet again. Do not resend repeatedly.";
 
@@ -583,7 +577,7 @@ mod tests {
                 .or_else(|| code.as_str().and_then(|s| s.parse().ok()))
                 .unwrap();
             assert_eq!(v["xErrorCode"], json!(n));
-            assert!(is_x_rejected(&v));
+            assert_eq!(v["xRejected"], true);
         }
         // errors[].code も読む。重複なしの和集合。
         let v = d(json!({"errors":[{"code":226},{"code":"88"},{"code":226}]}));
@@ -608,7 +602,6 @@ mod tests {
             assert_eq!(v["rejectionReasons"], json!(["unknown"]), "{code}");
             assert!(v.get("xErrorCode").is_none(), "{code}");
         }
-        assert!(!is_x_rejected(&json!({})));
     }
 
     fn first_text(body: &Value, known: &[&str], post: Option<&str>) -> String {

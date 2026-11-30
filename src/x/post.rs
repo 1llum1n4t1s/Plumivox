@@ -461,7 +461,8 @@ fn view_is_allowed(view: &PageView) -> Result<(), AppError> {
         .map_err(|_| unexpected("The tab is not on an allowed X page. Nothing was sent."))
 }
 
-/// 冷却ガードへ記録するか（クリックした・画像を送った後の失敗と、成功）。準備段階の失敗は記録しない
+/// 冷却ガードへ記録するか（クリックした・画像を送った後の失敗と、成功）。準備段階の失敗は記録しない。
+/// 画像を送った後でクリック前に止まっただけなら、履歴だけ残して冷却は付けない（Xの制限の拒否だけが冷却になる）
 pub fn should_record(result: &Result<Value, AppError>) -> bool {
     match result {
         Ok(_) => true,

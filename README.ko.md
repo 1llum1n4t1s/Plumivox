@@ -44,7 +44,7 @@ Windows x64 또는 Apple Silicon Mac, Google Chrome, 그리고 Claude Code 또�
 게시물은 자동으로 다시 전송되지 않으며, 호출 한 번에 게시 버튼은 최대 한 번만 누릅니다. 확인되지 않은 결과는 `POST_UNCERTAIN`입니다. 다시 게시하기 전에 `get_my_posts`를 확인하세요.
 
 - `SESSION_REQUIRED`(`--login` 실행), `ACCOUNT_MISMATCH`, `ACCOUNT_DUPLICATE`일 때는 아무것도 전송하지 않습니다.
-- **게시 일시 중지:** X 사용자 이름별이며 PC 전체가 공유합니다. 이때 `post_tweet`은 `retryAfter`와 함께 `POST_COOLDOWN`을 반환합니다. 해제할 수 있는 것은 본인뿐이며 `plumivox --post-guard status|clear`로 합니다.
+- **게시 일시 중지:** X 사용자 이름별이며 PC 전체가 공유합니다. 이때 `post_tweet`은 `retryAfter`와 함께 `POST_COOLDOWN`을 반환합니다. `plumivox --post-guard clear`로 해제합니다(확인 없이 모든 계정을 해제하며 `--account 설정명` 또는 `--user X사용자이름`으로 좁힐 수 있음). 상태는 `plumivox --post-guard status`로 확인합니다. AI는 일시 중지로 게시가 멈추면 스스로 실행해도 되며, MCP에는 해제 도구가 없습니다.
 - **거부 로그:** 기본값은 꺼짐입니다. `--rejection-log on|off|status|show|clear`는 가려 처리한 X의 거부 메시지를 1~30일 동안 로컬에 보관합니다.
 
 ## 명령줄 옵션

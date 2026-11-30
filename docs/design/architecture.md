@@ -16,7 +16,7 @@
 | `src/x/interactive.rs` | AIの汎用操作と、止まったタブのセッション（[interactive-recovery.md](interactive-recovery.md)） |
 | `src/login_cli.rs` | `plumivox --login`。CDPなしの普通のChromeで利用者のログインを待ち、閉じた後に1回だけ本人確認する |
 | `src/api_rejection.rs` / `src/rejection_log.rs` | Xの拒否の固定分類と拒否文面の伏字（[分類](rejection-classification.md)）、既定で無効の拒否文面のローカル記録。`--rejection-log`で期限付きに有効化し、閲覧はCLIだけ |
-| `src/post_guard.rs` / `src/post_guard_cli.rs` | ユーザー名ごとの投稿の冷却ガード。ファイルロック、冷却の規則・時計のずれ・fail-closed（`POST_COOLDOWN`・`POST_GUARD_UNAVAILABLE`）。`--post-guard`（status・clear）は本人が端末で確認・解除し、MCPからは解除できない |
+| `src/post_guard.rs` / `src/post_guard_cli.rs` | ユーザー名ごとの投稿の冷却ガード。ファイルロック、冷却の規則・時計のずれ・fail-closed（`POST_COOLDOWN`・`POST_GUARD_UNAVAILABLE`）。`--post-guard`（status・clear）で確認・解除する（AIも自分の判断で実行してよい）。MCPのツールは無い |
 | `src/setup.rs` / `src/setup_windows.rs` / `src/setup_windows_acl.rs` / `src/windows_identity.rs` | Windows・macOSの設定ウィザードと`--check`、Windowsの保存先・ACL・排他制御。通常の投稿処理から独立する |
 | `skills/setup-plumivox/SKILL.md` | 同梱資材を使う初期設定の案内。通常の投稿前条件を増やさない |
 | `Cargo.toml` / `rust-toolchain.toml` / `.cargo/config.toml` / `xtask/` | 依存・toolchain固定、Windows x64とmacOS ARM64のビルド、ライセンス生成、検査・E2E。Node.jsを使わない |

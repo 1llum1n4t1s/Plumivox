@@ -29,7 +29,7 @@
 
 ## 検証項目
 
-- **冷却ガード**（`browser_post_cases.rs`の`guard_cases`）：複数のMCPプロセスで冷却を共有して期限で終わる。別プロセスの送信中は`post_in_progress`で止まり、送信中の終了は`interrupted`の冷却を残す。拒否で冷却が始まり次の投稿が送られない。状態ファイルとCLIの`status`に秘密・Xの文面・設定名中のユーザー名が出ない（`<user>`）。X自身のHTTP 429と画像段階のXの拒否は`xRejected`のstrikeに数え、ローカルの失敗は数えない。新しいschemaの状態は投稿を断り（`guard_state_reset`）ファイルを変えない。**冷却中は偽ChromeへのCDP要求が0件**。
+- **冷却ガード**（`browser_post_cases.rs`の`guard_cases`）：複数のMCPプロセスで冷却を共有して期限で終わる。別プロセスの送信中は`post_in_progress`で止まり、送信中の終了は履歴（`interrupted`）に残すだけで冷却は付けない（次の投稿は送れる）。成功・成否不明・重複・投稿前の停止にも冷却は付かない。Xの拒否（429・226・344・326）だけが冷却を始め、次の投稿が送られない。状態ファイルとCLIの`status`に秘密・Xの文面・設定名中のユーザー名が出ない（`<user>`）。X自身のHTTP 429と画像段階のXの拒否は`xRejected`のstrikeに数え、ローカルの失敗は数えない。新しいschemaの状態は投稿を断り（`guard_state_reset`）ファイルを変えない。**冷却中は偽ChromeへのCDP要求が0件**。
 - **投稿の結果**：クリックは1回、投稿IDが確認できない結果は成功にならず、クリックの後にタブを移動しない。応答・状態ファイル・標準エラーにCookie・要求ヘッダーが出ない。
 - **汎用操作**：禁止リストがすべて拒否される。`browser_snapshot`に投稿本文・passwordの値・クエリ文字列が出ない。セッションの寿命と`submitRef`の再開条件。
 - **複数アカウント**（`browser_account_cases.rs`）：同じユーザー名の設定名の拒否（`ACCOUNT_DUPLICATE`と`list_accounts`の`warnings`）、応答の`account`・`userName`、設定が書き換わった後のセッションの拒否、アカウント省略時の接続先。

@@ -120,5 +120,5 @@ macOSでは`"$pluginRoot/dist/plumivox" --setup --check`を使います。確認
 | `BROWSER_BUSY` | 同じアカウントの別の操作が使用中。少し待ってやり直す |
 | `BROWSER_UNEXPECTED_SCREEN` | Xの画面が想定と違う。AIが`browser_snapshot`・`browser_action`で邪魔なものを閉じて、続行できる（[想定外の画面で止まったとき](configuration.md#想定外の画面で止まったときbrowser_snapshotbrowser_action)） |
 | `RATE_LIMITED` | Xのレート制限。自動では再試行しない。時間をおく |
-| `POST_COOLDOWN` | 投稿の一時停止中。`retryAfter`まで待つ。本人は`plumivox --post-guard status`で確認でき、`clear`で解除できる（[設定](configuration.md#投稿の一時停止冷却ガード)） |
+| `POST_COOLDOWN` | 投稿の一時停止中。`retryAfter`まで待つ。`plumivox --post-guard status`で確認でき、`clear`で解除できる（AIも自分の判断で実行してよい。MCPのツールは無い）（[設定](configuration.md#投稿の一時停止冷却ガード)） |
 | `ACCOUNT_DUPLICATE` | 同じXユーザー名を持つ設定が複数ある。設定ファイルで、1アカウント1ユーザー名にする |
