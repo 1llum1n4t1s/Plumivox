@@ -1,6 +1,6 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "plumivox",
-  "version": "1.0.25",
+  "version": "1.0.26",
   "description": "専用プロファイルのChromeを操作して、Xへ投稿し、検索・フォロー中の投稿・自分の投稿を読み込むローカルMCPプラグイン"
 }
