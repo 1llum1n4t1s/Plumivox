@@ -39,4 +39,13 @@ cargo xtask test-setup-velopack-e2e
 - アカウント選択を変えるときは [configuration.md](docs/agents/configuration.md) を読む。
 - MCPサーバーの登録を変えるときは [mcp-registration.md](docs/agents/mcp-registration.md) を読む。
 - フィード・検索を変えるときは [api-reference.md](docs/agents/api-reference.md) を読む。
+- 複数アカウントの取り違え防止を変えるときは [account-mismatch-prevention.md](docs/agents/account-mismatch-prevention.md) を読む。
+- 秘密・保存先・通信の境界を変えるときは [secret-and-storage-boundary.md](docs/agents/secret-and-storage-boundary.md) を読む。
+- 冷却の規則・解除を変えるときは [post-cooldown-rules.md](docs/agents/post-cooldown-rules.md) を読む。
+- 投稿結果の追加欄・`post_tweet`の説明を変えるときは [post-result-fields.md](docs/agents/post-result-fields.md) を読む。
+- Chromeの起動・プロファイル・タブの寿命を変えるときは [chrome-profile-tabs.md](docs/agents/chrome-profile-tabs.md) を読む。
+- ログインCLI・本人確認を変えるときは [login-and-identity.md](docs/agents/login-and-identity.md) を読む。
+- 通信の観測・読み取りの手順を変えるときは [read-and-network.md](docs/agents/read-and-network.md) を読む。
+- 汎用操作の禁止リスト・伏字・投稿の再開条件を変えるときは [interactive-action-limits.md](docs/agents/interactive-action-limits.md) を読む。
+- 偽Chrome・テスト部品・検証項目を変えるときは [fake-chrome-scenarios.md](docs/agents/fake-chrome-scenarios.md) を読む。
 - ローカライズ・READMEの多言語同期は [conventions.md](docs/agents/conventions.md) を読む（[設計](DESIGN.md#ローカライズ)）。
