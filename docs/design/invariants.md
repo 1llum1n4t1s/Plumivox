@@ -1,0 +1,7 @@
+# 不変条件と採用した設計判断
+
+- Xの資格情報・TOTP・Cookieを持たず、専用プロファイルは秘密と同等に扱って読まず・写さず・返さない。CDPの要求ヘッダー・Cookieも読まず、残さない。保存先はXのユーザー名のハッシュと結び付け、応答は10MiBで打ち切る。Xの生エラーは既定では保存せず、例外は2つだけ。利用者がCLIで期限付きに有効にしたときだけ、伏字処理した拒否文面を本人限定のローカルファイルへ記録する（MCPへは出さない）ことと、固定手順が止まった後に`browser_snapshot`が伏字・切り詰め・投稿本文の折り畳みをした画面構造を返すこと（[security.md](security.md)、記録の仕様は [rejection-log.md](rejection-log.md)）。
+- 投稿・ログインは自動再送せず、画像のアップロードも再試行しない。投稿ボタンのクリックは1回の呼び出しで1回で、AIの汎用操作から投稿・返信・削除・課金・設定の操作はさせず、押すのは冷却ガードの下の`post_tweet`だけにする。成否不明は成功・未投稿と断定せず、投稿IDが確認できない結果は成功にしない。本文の重複では止めず、止めるのは時刻に基づく冷却ガードだけで、解除は本人のCLI（`--post-guard`）に限る（[workflow.md](workflow.md)）。読み取りは網羅を保証せず、cursorは署名ではなく、条件の照合で別のツール・アカウント・条件への流用を拒否する（[api-reference.md](api-reference.md)）。冷却の規則は [post-cooldown-guard.md](post-cooldown-guard.md)、投稿エラーの追加欄は [post-error-fields.md](post-error-fields.md)、拒否理由の分類は [rejection-classification.md](rejection-classification.md)。
+- `--login`は、ポートもCDPも付けない普通のChromeを開き、ログイン中は一切接続せず、利用者が窓を閉じた後に1回だけ画面なしで本人確認する。XがCDP付きのブラウザでは電話番号・パスワードの本人確認を通さなかったため（実機で確認。[browser.md](browser.md#ログインcli)）。
+- 既定アカウントは設定名を指すメタデータで、不正なら省略呼出しを拒否する（[configuration.md](configuration.md)）。複数アカウントの取り違えは、ユーザー名の比較規則（`user_key`）・重複の拒否（`ACCOUNT_DUPLICATE`）・全応答の`account`と`userName`・ツール実行時の本人確認・投稿者の照合・`browserSession`のユーザー名照合・アカウント切り替えUIの禁止で重ねて防ぐ（[security.md](security.md#複数アカウントの取り違え防止)）。
+- ネイティブ同梱によりNode.jsを不要にし、ページ内スクリプトは手書きJSでビルド工程を持たない。E2Eは偽Chromeだけを使い、本物のXへ副作用を出さないため、実サービスでの成功は証明しない（[testing.md](testing.md)）。
