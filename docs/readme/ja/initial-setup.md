@@ -1,9 +1,34 @@
 # 初期設定
 
-初めて使う場合は[セットアップ手順](../../setup.md)に進んでください。Windows・macOSのネイティブ設定ウィザードと、Linux x86_64・aarch64向けの静的Rust VPSインストーラーを同梱します。他CPUにはBash互換経路を残しています。Codexへ「Plumivoxをセットアップして」と依頼すると、同梱の`setup-plumivox`スキルでも案内できます。
+Plumivoxは、アカウントごとの専用プロファイルを持つChromeで、読み取りと投稿を行います。セットアップは、アカウントの登録と、そのChromeでの利用者自身によるXへのログインの2つです。秘密情報が会話を通ることはありません。詳しい手順は[セットアップガイド](../../setup.md)を参照してください。
 
-設定ファイルはリポジトリ外へ置きます。新規利用者はWindowsでは`%LOCALAPPDATA%\Kagayoi\Plumivox\settings.json`、macOSでは`~/Library/Application Support/Kagayoi/Plumivox/settings.json`を使います。既存の`~/dev/Secret/secrets.json`がある利用者は、そのファイルの`twitterapi_io`を読みます。vava／blblの`release_posting`と`blog_posting`も維持します。別の場所を使う場合は`PLUMIVOX_SECRETS_FILE`を指定します。秘密値を会話やMCPの引数へ渡す必要はありません。
+## 1. アカウントを登録する
 
-選択された設定ファイルを読み込めない場合は、別の設定へ切り替えずエラーになります。保存先を変更した場合はCodexを再起動してください。初回セットアップは既存の鍵・同名アカウント・共有中継設定を上書きしません。既存設定の変更方法は[セットアップ手順](../../setup.md)を参照してください。
+`plumivox.exe --setup`を実行します（Setup版は`"%LOCALAPPDATA%\PlumivoxApp\current\plumivox.exe" --setup`、プラグイン版は同梱の`dist/plumivox.exe`または`dist/plumivox`）。Claude CodeやCodexに「Plumivoxをセットアップして」と頼むと、同梱の`setup-plumivox`スキルが案内します。質問は次の順です。
 
-[初めてのセットアップ](../../setup.md) · [アカウントとCookieの設定](../../configuration.md) · [Plumivoxでプロキシを管理する](../../managed-proxy.md)
+1. アカウント設定名（既定は`main`）。Xのユーザー名ではなく、設定の名前です。
+2. 既定のアカウント。すでに設定があり、既定が決まっていないときだけ。最初の1件は自動で既定になります。
+3. Xのユーザー名（`@`なし、英数字と`_`の1～15文字）。
+4. Chromeを開いて、すぐログインするか（`--login`で質問せず始め、`--no-login`で案内だけにします）。
+
+同じXユーザー名を別の設定名で登録しようとすると拒否され（`USER_DUPLICATE`）、既存の設定は上書きされません。既定だけをあとで変えるには、`--setup --set-default-account <名前>`を実行します。
+
+## 2. Xにログインする
+
+`plumivox --login [--account 名前]`は、そのアカウント専用のプロファイルでChromeの画面を開き、Xのログイン画面を表示します。ユーザー名・パスワード・2段階認証のコードは、その画面で利用者が自分で入力します。Plumivoxはその間、ブラウザに接続せず、利用者がChromeの窓を閉じるまで時間制限なしで待ち、閉じた後に画面なしで1回だけ、ログイン中のアカウントが設定のユーザーかを確かめます。このChromeはデバッグポートを付けずに起動します。Xがデバッグポート付きのブラウザでは電話番号・パスワードの本人確認を通さなかったためです。macOSでは、最後の窓を閉じてもChromeは終わらないので、Cmd+QでChromeを終了してください。同じプロファイルを別のChromeが使っているときは、閉じてから実行し直してください。ログイン状態は、専用プロファイルに残ります。
+
+別のアカウントでログインしていると、`--login`は終了コード3で終わります。そのプロファイルのChromeでログアウトしてから、`--login`をやり直してください。終了コードは、0が設定のユーザーでログインできた、1が失敗または未ログイン、2が引数の誤り、3が別のアカウントまたは照合できなかった、です。あとでセッションが切れたときも、`--login`をやり直します。
+
+## 3. 投稿せずに確認する
+
+`plumivox --setup --check`は、設定ファイル、アカウントとユーザー名、プロファイルのフォルダー、Google Chromeの場所、ファイルの権限を確認します。Chromeの起動、ネットワークへの接続、投稿、ログインは行いません。ログインそのものを確かめるには、MCPクライアントを再起動してAIに`list_accounts`（`browserProfile`が`present`になります）と`check_session`（`signedIn: true`・`userMatches: true`が返ります）を呼ばせます。`check_session`は画面なしのChromeでXのホームを開いて閉じるだけで、何も投稿しません。
+
+## 設定の保存先
+
+保存するのは`user_name`と既定のアカウントだけです。設定ファイルは、Windowsでは`%LOCALAPPDATA%\Kagayoi\Plumivox\settings.json`、macOSでは`~/Library/Application Support/Kagayoi/Plumivox/settings.json`です。既存の`~/dev/Secret/secrets.json`があればそれを使い、`PLUMIVOX_SECRETS_FILE`で別のファイルを指定できます。優先順位は[設定](../../configuration.md)を参照してください。
+
+以前の版の`twitterapi_io`節があり、`x_accounts`が無い場合は、そこから設定名・ユーザー名・既定だけを写します。Plumivoxはこの節をもう使わず、秘密の値は読まず、節も旧ファイルも消しません。不要になったものは利用者が自分で消してください。
+
+## 複数のアカウント
+
+アカウントごとに別のXユーザー名と別のChromeプロファイル（ユーザー名から名前を作ります）を持つため、ログインが混ざることはありません。同じXユーザー名を持つ設定が2つあると`ACCOUNT_DUPLICATE`で止まり、何も送りません。プロファイルが別のXアカウントでログインしていると、読み取りも投稿も`ACCOUNT_MISMATCH`で止まります。Chromeでログアウトし、`--login`で設定のユーザーとしてログインし直してください。

@@ -4,8 +4,6 @@ use crate::error::Result;
 use sha2::{Digest, Sha256};
 #[path = "setup_windows_acl.rs"]
 mod acl;
-#[path = "setup_windows_console.rs"]
-mod console;
 use std::{
     fs, io,
     os::windows::{ffi::OsStrExt, fs::MetadataExt},
@@ -30,16 +28,6 @@ fn home() -> PathBuf {
         .map(PathBuf::from)
         .or_else(dirs::home_dir)
         .unwrap_or_default()
-}
-pub(super) fn default_key() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join("AppData/Local"))
-        .join("Kagayoi/Plumivox/keys/plumivox_ed25519")
-}
-pub(super) fn secret(prompt: &str) -> Result<String> {
-    console::secret(prompt)
 }
 fn canonical_with_missing_tail(path: &Path) -> Result<PathBuf> {
     // `.`を除去し、既存部分の8.3名も実際の長い名前へ解決する。
@@ -115,25 +103,12 @@ pub(super) fn path_ok(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn private(path: &Path, directory: bool) -> Result<()> {
-    path_ok(path)?;
-    let meta = fs::symlink_metadata(path).map_err(|_| fail("ACL_UNSAFE"))?;
-    if meta.is_dir() != directory || (!directory && !meta.is_file()) {
-        return Err(fail("ACL_UNSAFE"));
-    }
-    let _parents = acl::guard_parent(path, false)?;
-    acl::open(path, directory, false, true).map(|_| ())
-}
 #[cfg(test)]
 fn directory(path: &Path) -> Result<()> {
     acl::guard_parent(&path.join(".plumivox-parent-probe"), true).map(|_| ())
 }
 pub(super) fn guard_parent(path: &Path, create: bool) -> Result<Vec<File>> {
     acl::guard_parent(path, create)
-}
-pub(super) fn protect(path: &Path) -> Result<()> {
-    let _parents = acl::guard_parent(path, false)?;
-    acl::open(path, false, true, false).map(|_| ())
 }
 pub(super) fn read_file(path: &Path, private: bool) -> Result<File> {
     path_ok(path)?;

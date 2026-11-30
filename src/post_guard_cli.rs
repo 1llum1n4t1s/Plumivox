@@ -7,7 +7,7 @@
 use crate::{
     locale::{tr, tr_with},
     post_guard::{self, Entry, Status, Target},
-    session,
+    storage,
 };
 use chrono::{DateTime, SecondsFormat};
 use std::{
@@ -44,12 +44,31 @@ impl Scope {
             Scope::Account(name) | Scope::User(name) => name,
         }
     }
+}
 
+/// 設定名から、設定ファイルにある X のユーザー名を引く（引けなければ `None`）。
+type UserOf<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// 設定名を、設定ファイルから引いたユーザー名に置き換えた解除の対象。状態に残る設定名は `<user>` に
+/// 伏せられうるので、設定名では照合しない（別のアカウントの冷却を解除しないため）。
+fn resolve_target(scope: &Scope, user_of: UserOf<'_>) -> Option<ResolvedTarget> {
+    match scope {
+        Scope::All => Some(ResolvedTarget::All),
+        Scope::User(name) => Some(ResolvedTarget::User(name.clone())),
+        Scope::Account(name) => user_of(name).map(ResolvedTarget::User),
+    }
+}
+
+enum ResolvedTarget {
+    All,
+    User(String),
+}
+
+impl ResolvedTarget {
     fn target(&self) -> Target<'_> {
         match self {
-            Scope::All => Target::All,
-            Scope::Account(name) => Target::Account(name),
-            Scope::User(name) => Target::UserName(name),
+            ResolvedTarget::All => Target::All,
+            ResolvedTarget::User(name) => Target::UserName(name),
         }
     }
 }
@@ -62,8 +81,9 @@ fn parse_command(args: &[String]) -> Option<Command> {
         ["clear", "--account", name] if !name.trim().is_empty() => {
             Some(Command::Clear(Scope::Account(name.trim().to_owned())))
         }
-        ["clear", "--user", name] if !name.trim().is_empty() => {
-            Some(Command::Clear(Scope::User(name.trim().to_owned())))
+        // 先頭の `@` は1個だけ外す（設定の比較と同じ規則）。
+        ["clear", "--user", name] if !crate::config::user_key(name).is_empty() => {
+            Some(Command::Clear(Scope::User(crate::config::user_key(name))))
         }
         _ => None,
     }
@@ -247,10 +267,15 @@ fn report_clear(report: &post_guard::ClearReport, out: &mut dyn Write, err: &mut
 fn cmd_clear(
     root: &Path,
     scope: &Scope,
+    user_of: UserOf<'_>,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
+    let Some(resolved) = resolve_target(scope, user_of) else {
+        let _ = writeln!(err, "{}", tr("cli.post_guard.account_unresolved"));
+        return 2;
+    };
     let label = scope.label();
     let _ = write!(
         out,
@@ -263,15 +288,8 @@ fn cmd_clear(
         let _ = writeln!(err, "{}", tr("cli.post_guard.clear_cancelled"));
         return 2;
     }
-    match post_guard::clear(root, scope.target()) {
-        Ok(report) => {
-            let code = report_clear(&report, out, err);
-            // 状態には設定名がユーザー名と関わるとき `<user>` で残るので、設定名では選べない。
-            if code == 0 && report.cleared.is_empty() && matches!(scope, Scope::Account(_)) {
-                let _ = writeln!(out, "{}", tr("cli.post_guard.clear_account_hint"));
-            }
-            code
-        }
+    match post_guard::clear(root, resolved.target()) {
+        Ok(report) => report_clear(&report, out, err),
         Err(_) => {
             let _ = writeln!(err, "{}", tr("cli.post_guard.unavailable"));
             1
@@ -281,6 +299,7 @@ fn cmd_clear(
 
 fn cli(
     root: Option<PathBuf>,
+    user_of: UserOf<'_>,
     args: &[String],
     stdin_is_terminal: bool,
     input: &mut dyn BufRead,
@@ -307,15 +326,30 @@ fn cli(
                 1
             }
         },
-        Command::Clear(scope) => cmd_clear(&root, &scope, input, out, err),
+        Command::Clear(scope) => cmd_clear(&root, &scope, user_of, input, out, err),
     }
+}
+
+/// `--account` の設定名から、設定ファイルのユーザー名を引く。設定が読めない・重複している・
+/// 設定名が無いときは `None`（誤った対象を解除しない。`--user` で指定する）。
+fn user_of_account(name: &str) -> Option<String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let store = crate::config::AccountStore::new(None, None, None);
+    runtime
+        .block_on(store.get_x_account(Some(name)))
+        .ok()
+        .map(|account| account.user_name)
 }
 
 /// `plumivox --post-guard <status|clear [--account 設定名 | --user Xユーザー名]>`。標準出力を使ってよい（stdio MCP ではない）。
 pub fn run_cli(args: &[String]) -> i32 {
     use std::io::IsTerminal;
     cli(
-        session::state_root(None),
+        storage::state_root(None),
+        &user_of_account,
         args,
         std::io::stdin().is_terminal(),
         &mut std::io::stdin().lock(),

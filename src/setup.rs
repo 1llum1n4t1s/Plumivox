@@ -1,4 +1,6 @@
-//! 対話式セットアップ。秘密値は端末から読み、コマンド引数には受け取らない。
+//! 対話式セットアップ。X のアカウントの設定名・ユーザー名・既定のアカウントを `x_accounts` へ保存し、
+//! アカウントごとのブラウザ用プロファイルのフォルダーを作って、最後に `--login` へ進める。
+//! X の資格情報・確認コード・Cookie は聞かず、保存もしない（ログインは利用者が Chrome の画面で行う）。
 use crate::error::{AppError, Result};
 use crate::locale::tr;
 use std::path::PathBuf;
@@ -7,19 +9,17 @@ use std::path::PathBuf;
 /// 整合テストがキーを拾えるよう、キーは match の各腕に文字列リテラルで書く。
 fn fail(code: &str) -> AppError {
     let message = match code {
-        "SETTINGS_EXISTS" => tr("setup.error.settings_exists"),
         "SETTINGS_CHANGED" => tr("setup.error.settings_changed"),
         "SETTINGS_SAVE_UNCERTAIN" => tr("setup.error.settings_save_uncertain"),
         "SETTINGS_TEMP_RETAINED" => tr("setup.error.settings_temp_retained"),
         "SETUP_BUSY" => tr("setup.error.setup_busy"),
-        "KEY_EXISTS" => tr("setup.error.key_exists"),
-        "KEY_GENERATION_INCOMPLETE" => tr("setup.error.key_generation_incomplete"),
         "ACL_UNSAFE" => tr("setup.error.acl_unsafe"),
         "DEFAULT_ACCOUNT_INVALID" => tr("setup.error.default_account_invalid"),
         "PATH_INVALID" => tr("setup.error.path_invalid"),
-        "SSH_KEYGEN_REQUIRED" => tr("setup.error.ssh_keygen_required"),
         "INPUT_REQUIRED" => tr("setup.error.input_required"),
         "MODE_INVALID" => tr("setup.error.mode_invalid"),
+        "BROWSER_PROFILE_MISSING" => tr("setup.check.profile_missing"),
+        "BROWSER_UNAVAILABLE" => tr("setup.check.chrome_missing"),
         _ => tr("setup.error.generic"),
     };
     AppError::new(code, message)
@@ -35,10 +35,8 @@ fn localize_check_error(error: AppError) -> AppError {
         "CONFIG_UNAVAILABLE" => tr("setup.check.config_unavailable"),
         "ACCOUNT_DEFAULT_INVALID" => tr("setup.check.account_default_invalid"),
         "ACCOUNT_REQUIRED" => tr("setup.check.account_required"),
+        "ACCOUNT_DUPLICATE" => tr("setup.check.account_duplicate"),
         "ACCOUNT_UNKNOWN" => tr("setup.check.account_unknown"),
-        "LOGIN_CREDENTIALS_INVALID" => tr("setup.check.login_credentials_invalid"),
-        "LOGIN_UNAVAILABLE" => tr("setup.check.login_unavailable"),
-        "PROXY_CONFIG" => tr("setup.check.proxy_config"),
         _ => return error,
     };
     AppError {
@@ -47,38 +45,42 @@ fn localize_check_error(error: AppError) -> AppError {
     }
 }
 
-/// アカウント設定名とプロキシ利用者名の書式（セットアップだけが使う）。
+/// アカウント設定名の書式（セットアップだけが使う）。
 static NAME: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"\A[A-Za-z0-9_-]{1,64}\z").unwrap());
 
+/// アカウント設定名として使えるか。
+fn valid_account_name(name: &str) -> bool {
+    NAME.is_match(name) && !name.eq_ignore_ascii_case("default_account")
+}
+
 #[derive(Default)]
 struct Options {
-    prepare: bool,
     check: bool,
     settings: Option<PathBuf>,
-    key: Option<PathBuf>,
-    account: String,
+    /// `--account`（無ければ質問する。既定の答えは `main`）。
+    account: Option<String>,
     default: Option<String>,
     set_default: Option<String>,
+    /// `--login` は質問せずに最後に `--login` を行い、`--no-login` は行わずに案内だけを出す。無ければ質問する。
+    login: Option<bool>,
 }
 impl Options {
     fn parse(args: &[String]) -> Result<Self> {
-        let mut o = Self {
-            account: "main".into(),
-            ..Self::default()
-        };
+        let mut o = Self::default();
         let mut i = 0;
         while i < args.len() {
             let flag = args[i].as_str();
             match flag {
                 "--setup" => {}
-                "--prepare-key" => o.prepare = true,
                 "--check" => o.check = true,
-                "--settings-path"
-                | "--private-key-path"
-                | "--account"
-                | "--default-account"
-                | "--set-default-account" => {
+                "--login" | "--no-login" => {
+                    if o.login.is_some() {
+                        return Err(fail("MODE_INVALID"));
+                    }
+                    o.login = Some(flag == "--login");
+                }
+                "--settings-path" | "--account" | "--default-account" | "--set-default-account" => {
                     i += 1;
                     let value = args
                         .get(i)
@@ -87,8 +89,7 @@ impl Options {
                         .clone();
                     match flag {
                         "--settings-path" => o.settings = Some(value.into()),
-                        "--private-key-path" => o.key = Some(value.into()),
-                        "--account" => o.account = value,
+                        "--account" => o.account = Some(value),
                         "--default-account" => o.default = Some(value),
                         _ => o.set_default = Some(value),
                     }
@@ -97,13 +98,12 @@ impl Options {
             }
             i += 1;
         }
-        if (o.prepare && o.check)
-            || (o.set_default.is_some() && (o.prepare || o.check || o.default.is_some()))
-            || (o.default.is_some() && (o.prepare || o.check))
+        if (o.set_default.is_some() && (o.check || o.default.is_some() || o.login.is_some()))
+            || (o.check && (o.default.is_some() || o.login.is_some()))
         {
             return Err(fail("MODE_INVALID"));
         }
-        if !NAME.is_match(&o.account) || o.account.eq_ignore_ascii_case("default_account") {
+        if o.account.as_deref().is_some_and(|a| !valid_account_name(a)) {
             return Err(fail("ACCOUNT_INVALID"));
         }
         Ok(o)
@@ -130,25 +130,26 @@ mod windows;
 #[cfg(any(windows, target_os = "macos"))]
 mod native {
     #[cfg(windows)]
-    use super::windows::{lock, path_ok, private};
+    use super::windows::{lock, path_ok};
     use super::*;
     use crate::locale::tr_with;
     #[cfg(target_os = "macos")]
     use fs2::FileExt;
-    use serde_json::{Value, json};
+    use serde_json::{Map, Value, json};
     #[cfg(target_os = "macos")]
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::fs;
+    #[cfg(target_os = "macos")]
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     #[cfg(target_os = "macos")]
     use std::path::Component;
-    use std::{
-        fs,
-        io::{self, Write},
-        path::Path,
-    };
     #[cfg(target_os = "macos")]
     use std::{
         fs::{File, OpenOptions},
         io::Read,
+    };
+    use std::{
+        io::{self, Write},
+        path::Path,
     };
 
     #[cfg(target_os = "macos")]
@@ -393,142 +394,16 @@ mod native {
             value.into()
         })
     }
-    fn secret(prompt: &str, optional: bool) -> Result<String> {
-        #[cfg(windows)]
-        let value = super::windows::secret(prompt)?;
-        #[cfg(target_os = "macos")]
-        let value = rpassword::prompt_password(format!("{prompt}: "))
-            .map_err(|_| fail("INPUT_REQUIRED"))?;
-        if !optional && value.trim().is_empty() {
-            return Err(fail("INPUT_REQUIRED"));
+    /// 実効のアカウント節。`x_accounts` があればそれだけを、無いときだけ旧 `twitterapi_io` の節を
+    /// 読み取りに使う（設定の読込み側 `config.rs` と同じ規則）。旧節は書き換えない。
+    fn section(doc: &Value) -> Option<&Map<String, Value>> {
+        match doc.get("x_accounts") {
+            Some(section) => section.as_object(),
+            None => doc.get("twitterapi_io").and_then(Value::as_object),
         }
-        Ok(value)
-    }
-    fn port(prompt: &str, default: u16, min: u16) -> Result<u16> {
-        ask(prompt, &default.to_string())?
-            .parse::<u16>()
-            .ok()
-            .filter(|p| *p >= min)
-            .ok_or_else(|| fail("PORT_INVALID"))
-    }
-    async fn keygen(args: &[&str]) -> Result<()> {
-        // 呼び出し側の引数は `-N ""`（パスフレーズ空）・`-P ""`・`-f` 指定で、入力を求めない非対話の形。
-        // 念のため stdin も閉じ、Windows ではコンソール窓を出さない（CREATE_NO_WINDOW）。
-        let mut command = tokio::process::Command::new(keygen_executable());
-        command
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000);
-        let result = tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
-            .await
-            .map_err(|_| fail("SSH_KEYGEN_REQUIRED"))?
-            .map_err(|_| fail("SSH_KEYGEN_REQUIRED"))?;
-        if !result.status.success() {
-            return Err(fail("SSH_KEYGEN_REQUIRED"));
-        }
-        Ok(())
-    }
-    fn keygen_executable() -> PathBuf {
-        #[cfg(windows)]
-        for (variable, suffix) in [
-            ("WINDIR", "System32/OpenSSH/ssh-keygen.exe"),
-            ("ProgramFiles", "Git/usr/bin/ssh-keygen.exe"),
-        ] {
-            if let Some(root) = std::env::var_os(variable) {
-                let path = PathBuf::from(root).join(suffix);
-                if path.is_file() {
-                    return path;
-                }
-            }
-        }
-        PathBuf::from("ssh-keygen")
-    }
-    async fn validate_key(key: &Path) -> Result<()> {
-        #[cfg(target_os = "macos")]
-        private(key.parent().ok_or_else(|| fail("PATH_INVALID"))?, true)?;
-        #[cfg(target_os = "macos")]
-        private(key, false)?;
-        #[cfg(windows)]
-        let _parents = super::windows::guard_parent(key, false)?;
-        #[cfg(windows)]
-        let _key = super::windows::read_file(key, true)?;
-        keygen(&[
-            "-y",
-            "-P",
-            "",
-            "-f",
-            key.to_str().ok_or_else(|| fail("PATH_INVALID"))?,
-        ])
-        .await
-    }
-    async fn prepare_key(key: &Path) -> Result<()> {
-        path_ok(key)?;
-        let public = PathBuf::from(format!(
-            "{}.pub",
-            key.to_str().ok_or_else(|| fail("PATH_INVALID"))?
-        ));
-        path_ok(&public)?;
-        #[cfg(windows)]
-        if let Some(parent) = key.parent().filter(|p| p.exists()) {
-            private(parent, true)?;
-        }
-        let _lock = lock(key)?;
-        #[cfg(windows)]
-        let _parents = super::windows::guard_parent(key, true)?;
-        if key.exists() || public.exists() {
-            return Err(fail("KEY_EXISTS"));
-        }
-        let generated = async {
-            keygen(&[
-                "-q",
-                "-t",
-                "ed25519",
-                "-N",
-                "",
-                "-C",
-                "plumivox",
-                "-f",
-                key.to_str().unwrap(),
-            ])
-            .await?;
-            #[cfg(windows)]
-            super::windows::protect(key)?;
-            private(key, false)?;
-            // ssh-keygenの公開鍵は秘密を含まないが、保存先と合わせて制限する。
-            #[cfg(target_os = "macos")]
-            let metadata =
-                fs::symlink_metadata(&public).map_err(|_| fail("SSH_KEYGEN_REQUIRED"))?;
-            #[cfg(target_os = "macos")]
-            if metadata.uid() != unsafe { libc::geteuid() } || !metadata.is_file() {
-                return Err(fail("ACL_UNSAFE"));
-            }
-            #[cfg(target_os = "macos")]
-            fs::set_permissions(&public, fs::Permissions::from_mode(0o600))
-                .map_err(|_| fail("ACL_UNSAFE"))?;
-            #[cfg(windows)]
-            super::windows::protect(&public)?;
-            private(&public, false)?;
-            let public_key =
-                fs::read_to_string(&public).map_err(|_| fail("SSH_KEYGEN_REQUIRED"))?;
-            println!(
-                "{}",
-                tr_with("setup.public_key", &[("key", public_key.trim())])
-            );
-            Ok(())
-        }
-        .await;
-        if generated.is_err()
-            && (fs::symlink_metadata(key).is_ok() || fs::symlink_metadata(&public).is_ok())
-        {
-            return Err(fail("KEY_GENERATION_INCOMPLETE"));
-        }
-        generated
     }
     fn names(doc: &Value) -> Vec<String> {
-        doc["twitterapi_io"]
-            .as_object()
+        section(doc)
             .map(|m| {
                 m.iter()
                     .filter(|(k, v)| k.as_str() != "default_account" && v.is_object())
@@ -537,22 +412,99 @@ mod native {
             })
             .unwrap_or_default()
     }
+    /// 書き込む `x_accounts` の中身。既にあればそのまま、無ければ旧節の設定名・ユーザー名・既定のアカウントだけを
+    /// 写した新しい表（API キーなどの秘密は写さない）。`x_accounts` ができると旧節は読まれなくなるため、
+    /// 旧節のアカウントが選べなくならないよう、最初の書き込みで引き継ぐ。
+    fn accounts_to_write(doc: &Value) -> Map<String, Value> {
+        if let Some(existing) = doc.get("x_accounts").and_then(Value::as_object) {
+            return existing.clone();
+        }
+        let mut accounts = Map::new();
+        let Some(legacy) = doc.get("twitterapi_io").and_then(Value::as_object) else {
+            return accounts;
+        };
+        for (name, value) in legacy {
+            if name == "default_account" {
+                if value.is_string() {
+                    accounts.insert(name.clone(), value.clone());
+                }
+            } else if value.is_object() {
+                let copied = match value.get("user_name").filter(|u| u.is_string()) {
+                    Some(user) => json!({"user_name": user}),
+                    None => json!({}),
+                };
+                accounts.insert(name.clone(), copied);
+            }
+        }
+        accounts
+    }
+
+    /// 再ログインの案内に設定名（`--account`）を入れる失敗。キーは辞書の整合テストが拾えるよう文字列リテラルで書く。
+    fn fail_for(code: &str, account: &str) -> AppError {
+        let message = match code {
+            "SETTINGS_EXISTS" => tr_with("setup.error.settings_exists", &[("account", account)]),
+            "PROFILE_UNAVAILABLE" => {
+                tr_with("setup.error.profile_unavailable", &[("account", account)])
+            }
+            _ => tr_with("setup.error.login_incomplete", &[("account", account)]),
+        };
+        AppError::new(code, message)
+    }
+
+    /// 実効の節で、`user` と同じ X ユーザー名を持つアカウントの設定名（設定名の順）。
+    fn accounts_with_user(doc: &Value, user: &str) -> Vec<String> {
+        let key = crate::config::user_key(user);
+        section(doc)
+            .map(|m| {
+                m.iter()
+                    .filter(|(k, v)| k.as_str() != "default_account" && v.is_object())
+                    .filter(|(_, v)| {
+                        v.get("user_name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|u| crate::config::user_key(u) == key)
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 実効の節で、同じ X ユーザー名を複数のアカウントが持っているとき、そのユーザー名と設定名を返す。
+    fn duplicate_user(doc: &Value) -> Option<(String, Vec<String>)> {
+        let section = section(doc)?;
+        section
+            .values()
+            .filter_map(|v| v.get("user_name").and_then(Value::as_str))
+            .find_map(|user| {
+                let names = accounts_with_user(doc, user);
+                (names.len() > 1).then(|| (crate::config::user_key(user), names))
+            })
+    }
+
+    /// `--check`。アカウントの選択とユーザー名、プロファイルのフォルダー、Chrome の場所を確かめる。
+    /// ネットワークには出ず、Chrome も起動せず、何も作らない。
+    async fn check(settings: PathBuf, account: Option<&str>) -> Result<()> {
+        let store = crate::config::AccountStore::new(Some(settings), None, None);
+        let selected = store
+            .get_x_account(account)
+            .await
+            .map_err(localize_check_error)?;
+        if !crate::browser::host::BrowserHost::new(None).profile_exists(&selected.user_name) {
+            return Err(fail("BROWSER_PROFILE_MISSING"));
+        }
+        crate::browser::chrome::find_chrome().map_err(|_| fail("BROWSER_UNAVAILABLE"))?;
+        Ok(())
+    }
+
+    /// 利用者の答えが「はい」か（`y`・`yes`、大文字小文字は問わない）。
+    fn yes(answer: &str) -> bool {
+        matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    }
 
     pub async fn run(o: Options) -> Result<()> {
-        let settings = crate::config::resolve_secrets_path(o.settings);
-        #[cfg(target_os = "macos")]
-        let home = dirs::home_dir().ok_or_else(|| fail("PATH_INVALID"))?;
-        #[cfg(windows)]
-        let key = o.key.unwrap_or_else(super::windows::default_key);
-        #[cfg(target_os = "macos")]
-        let key = o.key.unwrap_or_else(|| {
-            home.join("Library/Application Support/Kagayoi/Plumivox/keys/plumivox_ed25519")
-        });
-        if o.prepare {
-            return prepare_key(&key).await;
-        }
+        let settings = crate::config::resolve_secrets_path(o.settings.clone());
         path_ok(&settings)?;
-        let _lock = lock(&settings)?;
+        let setup_lock = lock(&settings)?;
         #[cfg(windows)]
         let original = if o.check {
             snapshot(&settings)?
@@ -565,15 +517,16 @@ mod native {
             Some(b) => serde_json::from_slice(b).map_err(|_| fail("SETTINGS_INVALID"))?,
             None => json!({}),
         };
-        if !doc.is_object() || doc.get("twitterapi_io").is_some_and(|v| !v.is_object()) {
+        if !doc.is_object() || doc.get("x_accounts").is_some_and(|v| !v.is_object()) {
             return Err(fail("SETTINGS_INVALID"));
         }
-        let mut accounts = names(&doc);
-        let existing_default = doc["twitterapi_io"]["default_account"]
-            .as_str()
+        let accounts = names(&doc);
+        let existing_default = section(&doc)
+            .and_then(|s| s.get("default_account"))
+            .and_then(Value::as_str)
             .filter(|n| accounts.iter().any(|a| a == n))
             .map(str::to_owned);
-        if doc["twitterapi_io"].get("default_account").is_some()
+        if section(&doc).is_some_and(|s| s.contains_key("default_account"))
             && existing_default.is_none()
             && o.set_default.is_none()
             && o.default.is_none()
@@ -581,118 +534,145 @@ mod native {
             return Err(fail("DEFAULT_ACCOUNT_INVALID"));
         }
         if o.check {
-            let store = crate::config::AccountStore::new(Some(settings), None, None);
-            store
-                .get_login_credentials(Some(&o.account))
-                .await
-                .map_err(localize_check_error)?;
-            if store
-                .get_proxy_configuration(Some(&o.account), None)
-                .await
-                .map_err(localize_check_error)?
-                .is_null()
-            {
-                return Err(fail("SETTINGS_INVALID"));
+            if let Some((user, names)) = duplicate_user(&doc) {
+                return Err(AppError::new(
+                    "USER_DUPLICATE_IN_SETTINGS",
+                    tr_with(
+                        "setup.check.user_duplicate",
+                        &[("user", &user), ("accounts", &names.join(", "))],
+                    ),
+                ));
             }
-            let key = doc["plumivox"]["managed_proxy"]["private_key_file"]
-                .as_str()
-                .ok_or_else(|| fail("SETTINGS_INVALID"))?;
-            validate_key(Path::new(key)).await?;
+            check(settings, o.account.as_deref()).await?;
             println!("{}", tr("setup.check_ok"));
             return Ok(());
+        }
+        // 書き込む `x_accounts` の中にオブジェクトでない項目があると、同名の追加で黙って上書きしてしまう。
+        if doc
+            .get("x_accounts")
+            .and_then(Value::as_object)
+            .is_some_and(|s| {
+                s.iter()
+                    .any(|(k, v)| k.as_str() != "default_account" && !v.is_object())
+            })
+        {
+            return Err(fail("SETTINGS_INVALID"));
         }
         if let Some(default) = o.set_default {
             if !accounts.contains(&default) {
                 return Err(fail("DEFAULT_ACCOUNT_INVALID"));
             }
-            doc["twitterapi_io"]["default_account"] = json!(default);
-        } else {
-            if doc["twitterapi_io"].get(&o.account).is_some()
-                || doc["plumivox"].get("managed_proxy").is_some()
-            {
-                return Err(fail("SETTINGS_EXISTS"));
-            }
-            if doc.get("plumivox").is_some_and(|v| !v.is_object()) {
-                return Err(fail("SETTINGS_INVALID"));
-            }
-            accounts.push(o.account.clone());
-            let default = match o.default.or(existing_default) {
-                Some(d) => d,
-                None if accounts.len() == 1 => o.account.clone(),
-                None => {
-                    println!(
-                        "{}",
-                        tr_with("setup.account_names", &[("names", &accounts.join(", "))])
-                    );
-                    ask(tr("setup.prompt.default_account"), "")?
-                }
-            };
-            if !accounts.contains(&default) {
-                return Err(fail("DEFAULT_ACCOUNT_INVALID"));
-            }
-            let user = ask(tr("setup.prompt.x_user"), "")?;
-            if !crate::config::USER_NAME.is_match(&user) {
-                return Err(fail("USER_INVALID"));
-            }
-            let host = ask(tr("setup.prompt.vps_host"), "")?.to_ascii_lowercase();
-            let ssh_user = ask(tr("setup.prompt.ssh_user"), "plumivox")?;
-            let ssh_port = port(tr("setup.prompt.ssh_port"), 22, 1)?;
-            let local_port = port(tr("setup.prompt.local_port"), 43128, 1024)?;
-            let remote_port = port(tr("setup.prompt.remote_port"), 43129, 1024)?;
-            println!("{}", tr("setup.fingerprint_hint"));
-            let fingerprint = ask(tr("setup.prompt.fingerprint"), "")?;
-            if !crate::config::SSH_HOST.is_match(&host)
-                || !crate::config::SSH_USER.is_match(&ssh_user)
-                || !crate::config::HOST_KEY.is_match(&fingerprint)
-            {
-                return Err(fail("SETTINGS_INVALID"));
-            }
-            validate_key(&key).await?;
-            let public_port = port(tr("setup.prompt.public_port"), 3128, 1024)?;
-            let proxy_user = ask(tr("setup.prompt.proxy_user"), "plumivox")?;
-            if !super::NAME.is_match(&proxy_user) {
-                return Err(fail("PROXY_USER_INVALID"));
-            }
-            let mut profile = json!({"user_name":user,"api_key":secret(tr("setup.prompt.api_key"),false)?,
-                "email":secret(tr("setup.prompt.email"),false)?,"password":secret(tr("setup.prompt.password"),false)?,"proxy_mode":"managed"});
-            let totp = secret(tr("setup.prompt.totp"), true)?;
-            if !totp.is_empty() {
-                if !crate::config::TOTP_SECRET.is_match(&totp)
-                    || crate::config::TOTP_CODE.is_match(&totp)
-                {
-                    return Err(fail("TOTP_INVALID"));
-                }
-                profile["totp_secret"] = json!(totp);
-            }
-            let proxy_password = secret(tr("setup.prompt.proxy_password"), false)?;
-            let mut proxy = url::Url::parse(&format!("http://{host}:{public_port}"))
-                .map_err(|_| fail("PROXY_INVALID"))?;
-            proxy
-                .set_username(&proxy_user)
-                .map_err(|_| fail("PROXY_INVALID"))?;
-            proxy
-                .set_password(Some(&proxy_password))
-                .map_err(|_| fail("PROXY_INVALID"))?;
-            profile["proxy"] = json!(proxy.as_str());
-            if doc.get("twitterapi_io").is_none() {
-                doc["twitterapi_io"] = json!({});
-            }
-            if doc.get("plumivox").is_none() {
-                doc["plumivox"] = json!({});
-            }
-            doc["twitterapi_io"][&o.account] = profile;
-            doc["twitterapi_io"]["default_account"] = json!(default);
-            doc["plumivox"]["managed_proxy"] = json!({"ssh_host":host,"ssh_user":ssh_user,"ssh_port":ssh_port,
-                "local_port":local_port,"remote_port":remote_port,"private_key_file":key,"host_key_sha256":fingerprint});
+            let mut written = accounts_to_write(&doc);
+            written.insert("default_account".into(), json!(default));
+            doc["x_accounts"] = Value::Object(written);
+            save(&settings, &original, &doc)?;
+            println!("{}", tr("setup.saved"));
+            return Ok(());
         }
+        let account = match o.account {
+            Some(account) => account,
+            None => {
+                // 既に main があるときは、答えを省いて同名で拒否されないよう、既定の答えにしない。
+                let suggested = if accounts.iter().any(|a| a.eq_ignore_ascii_case("main")) {
+                    ""
+                } else {
+                    "main"
+                };
+                let answer = ask(tr("setup.prompt.account_name"), suggested)?;
+                if !valid_account_name(&answer) {
+                    return Err(fail("ACCOUNT_INVALID"));
+                }
+                answer
+            }
+        };
+        if accounts.iter().any(|a| a.eq_ignore_ascii_case(&account)) {
+            return Err(fail_for("SETTINGS_EXISTS", &account));
+        }
+        let mut all = accounts;
+        all.push(account.clone());
+        let default = match o.default.or(existing_default) {
+            Some(d) => d,
+            None if all.len() == 1 => account.clone(),
+            None => {
+                println!(
+                    "{}",
+                    tr_with("setup.account_names", &[("names", &all.join(", "))])
+                );
+                ask(tr("setup.prompt.default_account"), "")?
+            }
+        };
+        if !all.contains(&default) {
+            return Err(fail("DEFAULT_ACCOUNT_INVALID"));
+        }
+        let answer = ask(tr("setup.prompt.x_user"), "")?;
+        // 先頭の `@` は1個だけ外す（`config::user_key` と同じ規則。保存する値は大文字小文字を保つ）。
+        let typed = answer.trim();
+        let user = typed.strip_prefix('@').unwrap_or(typed).to_owned();
+        if !crate::config::USER_NAME.is_match(&user) {
+            return Err(fail("USER_INVALID"));
+        }
+        let taken = accounts_with_user(&doc, &user);
+        if !taken.is_empty() {
+            return Err(AppError::new(
+                "USER_DUPLICATE",
+                tr_with(
+                    "setup.error.user_duplicate",
+                    &[("user", &user), ("accounts", &taken.join(", "))],
+                ),
+            ));
+        }
+        let mut written = accounts_to_write(&doc);
+        written.insert(account.clone(), json!({"user_name": user}));
+        written.insert("default_account".into(), json!(default));
+        doc["x_accounts"] = Value::Object(written);
         save(&settings, &original, &doc)?;
         println!("{}", tr("setup.saved"));
-        Ok(())
+        // ログインは時間がかかるため、設定の排他を先に手放す。
+        drop(setup_lock);
+        // アカウントごとのプロファイル用フォルダーを作る（`--login` と投稿・読み取りが使う場所と同じ）。
+        crate::browser::host::BrowserHost::new(None)
+            .profile_dir(&user)
+            .map_err(|_| fail_for("PROFILE_UNAVAILABLE", &account))?;
+        let login_now = match o.login {
+            Some(choice) => choice,
+            None => yes(&ask(tr("setup.prompt.login_now"), "y")?),
+        };
+        if !login_now {
+            println!(
+                "{}",
+                tr_with(
+                    "setup.login_next",
+                    &[("account", &account), ("user", &user)]
+                )
+            );
+            return Ok(());
+        }
+        let result = crate::login_cli::run_account(Some(account.clone()), Some(settings)).await;
+        if result.code == 0 {
+            return Ok(());
+        }
+        // 別のアカウントでログインしていたときは「ログイン済み」にせず、どのプロファイルに誰でログインしたかを伝える。
+        // プロファイルは消さない（利用者が X の画面でログアウトするか、別のアカウントとして登録し直す）。
+        match result.actual {
+            Some(actual) => Err(AppError::new(
+                "LOGIN_MISMATCH",
+                tr_with(
+                    "setup.error.login_mismatch",
+                    &[
+                        ("account", &account),
+                        ("expected", &user),
+                        ("actual", &actual),
+                    ],
+                ),
+            )),
+            None => Err(fail_for("LOGIN_INCOMPLETE", &account)),
+        }
     }
 
     #[cfg(all(test, target_os = "macos"))]
     mod tests {
         use super::*;
+        use std::os::unix::fs::PermissionsExt;
 
         struct Area(PathBuf);
         impl Area {
@@ -801,9 +781,14 @@ mod tests {
     #[test]
     fn conflicting_setup_modes_and_secret_arguments_are_rejected() {
         for args in [
-            vec!["--prepare-key", "--check"],
+            vec!["--check", "--login"],
+            vec!["--login", "--no-login"],
             vec!["--set-default-account", "main", "--default-account", "main"],
+            vec!["--set-default-account", "main", "--no-login"],
             vec!["--api-key", "secret"],
+            vec!["--prepare-key"],
+            vec!["--private-key-path", "key"],
+            vec!["--account", "default_account"],
         ] {
             assert!(
                 Options::parse(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).is_err()
@@ -811,5 +796,9 @@ mod tests {
         }
         let options = Options::parse(&["--set-default-account".into(), "main".into()]).unwrap();
         assert_eq!(options.set_default.as_deref(), Some("main"));
+        let options =
+            Options::parse(&["--account".into(), "work".into(), "--no-login".into()]).unwrap();
+        assert_eq!(options.account.as_deref(), Some("work"));
+        assert_eq!(options.login, Some(false));
     }
 }

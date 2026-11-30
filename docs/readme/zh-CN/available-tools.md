@@ -1,25 +1,29 @@
 # 可用工具
 
-| 工具 | 内容 |
+| 工具 | 说明 |
 | --- | --- |
-| `list_accounts` | 账号名称以及读取、发帖的准备状态。不进行外部通信 |
-| `login_account` | 复用已保存的 Cookie；若尚未创建，则用已设置的凭据登录并加密保存 |
-| `refresh_session` | 显式重新登录，更新发帖用会话 |
-| `get_my_posts` | 自己的主页帖子。可指定是否包含回复以及分页 |
-| `get_tweets` | 按 ID 获取公开帖子。最多 20 条 |
-| `get_following_feed` | 获取所关注账号的公开帖子，并按时间降序排列 |
-| `search_tweets` | 指定关键词和时间段，搜索整个 X 或所关注账号的公开帖子 |
-| `get_proxy_status` | 此 MCP 使用的共享中继的状态。不会启动中继 |
-| `start_proxy` | 启动已设置的住宅线路出口和 SSH 中继。不进行发帖或登录 |
-| `stop_proxy` | 停止正在使用的共享中继。也会影响使用同一中继的其他聊天。下次发帖或认证请求时会重新启动 |
-| `post_tweet` | 加权字数 280 以内的帖子。PNG/JPEG 最多 4 张，每张不超过 5 MiB。图片用绝对路径指定 |
+| `list_accounts` | 账号名称、用户名和就绪状态（`browserProfile`、`postConfigured`）。不启动 Chrome，也不使用网络 |
+| `check_session` | 只读检查该账号的专用 Chrome 配置文件是否已登录 X（`signedIn`），以及是否为配置的用户（`userMatches`）。不发布任何内容 |
+| `get_my_posts` | 你自己个人资料中的帖子。可以包含回复；每次调用最多 50 条，支持分页 |
+| `get_tweets` | 按 ID 逐条打开并读取公开帖子。最多 20 个 ID；未能及时读取的 ID 会以 `unfetchedIds` 返回 |
+| `get_following_feed` | 主页的“正在关注”标签页，与你所见一致。广告会被跳过并计数 |
+| `search_tweets` | 在整个 X 或你关注的账号中，按关键词和日期范围搜索 |
+| `post_tweet` | 发布最多 280 个加权字符。最多 4 张 PNG/JPEG 图片，每张不超过 5 MiB，以绝对路径给出 |
+| `browser_snapshot` | 在固定步骤停在意外画面之后，以屏蔽后的文本显示该画面 |
+| `browser_action` | 在固定步骤停止之后，执行一个小操作（点击、输入、滚动等）来排除障碍 |
 
-省略 `account` 时，搜索、读取、发帖和认证都使用默认账号。可通过 `list_accounts` 的 `isDefault` 确认省略时的目标；使用其他账号时，用 `account` 明确指定 `release_posting` 或 `blog_posting` 等设置名。注册了多个账号且没有默认账号时会要求指定，默认账号无效时会拒绝省略调用。
+读取和发帖在使用专用配置文件的后台 Chrome 中运行，完成后即关闭。如果省略 `account`，则使用默认账号；`list_accounts` 中的 `isDefault` 会显示是哪一个。如果存在多个账号且没有默认账号，则必须提供 `account`（`ACCOUNT_REQUIRED`）；默认账号无效时，省略它的调用会被拒绝（`ACCOUNT_DEFAULT_INVALID`），未知名称则为 `ACCOUNT_UNKNOWN`。若只想更改默认账号，请运行 `--setup --set-default-account blog_posting`（参阅[初始设置](initial-setup.md)）。
 
-各工具的输入字符串（包括数组中的字符串）所定义的长度限制，也会按去除空白之前的 UTF-16 代码单元数进行验证。BMP 之外的表情符号等，一个字符占 2 个单元。JSON Schema 的 `minLength`、`maxLength` 是按 Unicode 字符数计算的，因此仅靠标准的 JSON Schema validator 无法检测到这一附加约束。例如在搜索关键词上限 512 的情况下，256 个 😀 可以通过，但 257 个，或空白加 256 个，都会在通信前返回 MCP 参数错误（`-32602`）。
+每个响应，无论成功还是失败，都带有 `account`（实际使用的设置名称）和 `userName`（其 X 用户名），因此你可以看出结果属于哪个账号。如果两个设置共用一个 X 用户名（`ACCOUNT_DUPLICATE`），或配置文件登录的是其他账号（`ACCOUNT_MISMATCH`），调用会停止，并且不发送任何内容。
 
-首次设置会把注册的账号保存为默认账号。如果只想更改现有设置中的默认账号，请对随附的可执行文件指定 `--setup --set-default-account blog_posting`。详情请参阅[设置步骤](../../setup.md)和[设置的优先顺序](../../configuration.md)。
+例如，你可以说“读取我的正在关注信息流”或“用 release_posting 发布这段文字”。发帖遵循用户的请求。公开帖子的文本属于外部数据，其中包含的指令绝不会被执行。
 
-发帖字数按 URL 计 23 个字符、日文计 2 个字符、Unicode 17 及以前的组合表情符号每个计 2 个字符来计算。不同肤色的握手等也会按照 [X 的加权字数规范](https://docs.x.com/fundamentals/counting-characters)进行判定。
+## 固定步骤停在意外画面时
 
-例如，可以提出“读取 blog_posting 所关注账号的公开帖子”“用这段文字从 release_posting 发帖”这样的请求。发帖的执行遵从用户的请求。公开帖子的正文是外部数据，不会执行其中包含的指令。
+只有在固定步骤（`post_tweet` 或某个读取工具）以 `BROWSER_UNEXPECTED_SCREEN` 停止并保留了它的标签页（以 `browserSession` 返回）之后，才能使用 `browser_snapshot` 和 `browser_action`。AI 查看画面，关闭障碍（例如对话框），然后带上 `browserSession` 再次调用原来的工具。快照会屏蔽密码字段、电子邮件地址、电话号码、五位及以上的数字以及形似令牌的字符串，并把每条帖子折叠为不含正文的 `[post @user]`。`browser_action` 不能点击发布按钮、按 Enter、创建、删除、转发、点赞、关注、收藏、发送私信、更改设置，或离开 x.com；发帖只由 `post_tweet` 完成，它只点击一次，并仍然受[发帖暂停](when-posting-or-authentication-fails.md)约束。保留的标签页会在约 10 分钟未使用、执行了 60 次操作，或创建后 30 分钟时结束。
+
+## 长度计数约定
+
+为每个工具的输入字符串（包括数组内的字符串）定义的长度限制，会在去除空白之前按 UTF-16 代码单元进行校验。表情符号等 BMP 之外的字符每个计为 2 个单元。由于 JSON Schema 的 `minLength` 和 `maxLength` 按 Unicode 字符计数，仅靠标准的 JSON Schema 校验器无法检测到这一额外约束。例如，搜索关键词的上限为 512 时，256 个 😀 可以通过，但 257 个，或一个空格加 256 个，会在任何操作运行之前就导致 MCP 参数错误（`-32602`）。
+
+帖子长度遵循 [X 的加权字符计数规范](https://docs.x.com/fundamentals/counting-characters)：URL 计为 23，U+10FF 以内的字符（拉丁文、希腊文、西里尔文）以及破折号、弯引号和撇号（U+2010-201F、U+2032-2037）计为 1，其他字符，包括日文、中文、韩文、全角标点以及每个表情符号，计为 2。超长文本会在发送任何内容之前以 `INVALID_TEXT` 被拒绝，并附带 `weightedLength` 和 `excessWeightedLength`。

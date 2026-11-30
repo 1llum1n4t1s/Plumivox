@@ -1,10 +1,10 @@
 # Keyword and date-range search
 
-You can ask "search all of X for posts about speech recognition from October 1 to 7" or "search the accounts blog_posting follows with the same conditions". Search is filtered on the API side and returns each post's text, author, date and time, and URL. Semantic search is not performed.
+You can ask "search all of X for posts about speech recognition from October 1 to 7" or "search the accounts I follow with the same conditions". `search_tweets` uses the X search page (latest tab) in the dedicated, signed-in Chrome profile and returns each post's text, author, date and time, and URL. Semantic search is not performed.
 
-The `scope` of `search_tweets` is `all` (default, public search across all of X) or `following` (accounts followed by the specified account). `keyword` is required, and the phrase with leading and trailing whitespace removed is searched as a phrase. Including `OR` or `from:` does not make them search operators. Phrases containing quotation marks, backslashes, or control characters are rejected.
+`scope` is `all` (default, posts across X) or `following` (the "people you follow" filter of X search). `keyword` is required and is searched as a quoted phrase; including `OR` or `from:` does not make them search operators.
 
-`startTime` and `endTime` are optional ISO 8601 date-times with a time zone, at second precision. The search covers a period that includes the start and excludes the end. Do not specify dates alone; Codex converts the requested dates and time zone into date-times. For example, October 1 to 7 in Japan time is the following condition.
+`startTime` and `endTime` are optional ISO 8601 date-times with a time zone, at second precision. The period includes the start and excludes the end. Do not specify dates alone; convert the requested dates and time zone into date-times. For example, October 1 to 7 in Japan time is:
 
 ```json
 {
@@ -16,8 +16,6 @@ The `scope` of `search_tweets` is `all` (default, public search across all of X)
 }
 ```
 
-Search fetches from the newest posts. Passing `nextCursor` to the `cursor` of the next call fetches the continuation with the same conditions. To change the account, scope, keyword, period, or following limit, drop the cursor and start a new search. Existing search cursors also cannot be used after the API key changes.
+One call scrolls the results a few times and returns up to `limit` posts (default 20, at most 50) with `coverage`, as described in [reading the Following feed](following-feed-coverage.md). To continue, pass the same `scope`, `keyword`, and period together with `nextCursor` as `cursor`; the search is reopened for the earlier part of the period. To change the account, scope, keyword, or period, drop the cursor and start a new search. Coverage of every post in the period is not guaranteed.
 
-`following` can use `maxAccounts` (20 to 200, default 100) and `followingCursor`. Passing `coverage.followingNextCursor` searches the next page of the following list with the same conditions. It cannot be specified together with the post search `cursor`. Do not specify these two arguments with `all`. Cursors from the existing `get_following_feed` and from search cannot be used interchangeably. Following search cursors from older versions that embed old unsigned feed cursors also cannot be used, so drop the cursor and search again.
-
-A search across all of X makes 1 API request per page, and a following search makes the same number as the existing feed: up to 6 (100 accounts) / 11 (200 accounts). Protected posts and complete coverage of all posts within the search period are not guaranteed, and the fetched range is returned in `coverage`. The period operators are converted to UTC according to [TwitterAPI.io's description](https://twitterapi.io/blog/search-a-tweet).
+The `maxAccounts` and `followingCursor` arguments no longer exist. The errors are the same as for reading: `SESSION_REQUIRED`, `ACCOUNT_MISMATCH`, `RATE_LIMITED`, and `BROWSER_UNEXPECTED_SCREEN`.

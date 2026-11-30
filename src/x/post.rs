@@ -1,0 +1,950 @@
+//! 投稿の手順（設計 §3）。1回の `BrowserHost::with_page(.., Purpose::Post, ..)` の中で完結する。
+//!
+//! 流れ: ネットワーク観測を始める → ホームへ移動 → 本人確認 → 投稿欄へ入力して照合 → 画像を添付して完了を確認
+//! → 想定外の覆いが無いことを確認（ここまでが [`prepare`]。クリック前なので `postAttempted: false`）
+//! → 投稿ボタンを1つに絞って、`mousePressed` の直前に印を立ててクリックを1回だけ送る
+//! → `CreateTweet` の応答で判定する（[`submit`]。クリック後はタブを移動・再読込しない）。
+//!
+//! 呼び方（S7 の `server.rs`）: 冷却ガードの `acquire` の後、`spawn_blocking` の中で [`publish`] を呼び、
+//! 戻り値の [`PostRun::record`] が真なら `finish(guard, result)`、偽なら `release(guard)`（記録しない）。
+//! 投稿を自動再試行しない。画像のアップロードも再試行しない。
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use unicode_normalization::UnicodeNormalization;
+
+use crate::browser::BrowserError;
+use crate::browser::cancel::CancelSignal;
+use crate::browser::cdp::DEFAULT_TIMEOUT;
+use crate::browser::host::{BrowserHost, Purpose};
+use crate::browser::network::{NetworkObserver, Observation, RequestKind};
+use crate::browser::page::CdpPage;
+use crate::browser::script::{self, Candidate, PageView, Point, ScriptOptions};
+use crate::browser::select::{Query, clickable_point, find, select_one};
+use crate::error::AppError;
+use crate::storage::{new_private_file, private_directory};
+use crate::x::account_check::{self, SETTLE_WAIT};
+use crate::x::compose::{Image, ValidatedPost};
+use crate::x::interactive::{self, Claimed, KeptTab};
+use crate::x::outcome;
+use crate::x::urls;
+
+/// 投稿欄の testid
+pub const COMPOSER_TESTID: &str = "tweetTextarea_0";
+/// 投稿ボタンの testid（ホームのインライン欄 / 作成画面）
+pub const POST_BUTTON_TESTIDS: [&str; 2] = ["tweetButtonInline", "tweetButton"];
+/// 添付した画像の取り消しボタンの testid（添付枚数の数え方）
+pub const ATTACHMENT_TESTID: &str = "removeMedia";
+/// 画像の入力欄を返す式（要素そのもの。パスは CDP の引数で渡す）
+const FILE_INPUT_EXPRESSION: &str = "document.querySelector('input[data-testid=\"fileInput\"]')";
+
+/// 投稿欄が現れるまで待つ上限
+const COMPOSER_WAIT: Duration = Duration::from_secs(15);
+/// 画像の添付が終わるまで待つ上限
+const UPLOAD_WAIT: Duration = Duration::from_secs(90);
+/// クリックの後、`CreateTweet` の応答を待つ上限
+const RESPONSE_WAIT: Duration = Duration::from_secs(30);
+/// 本文が読めないときに、トーストを探す上限
+const TOAST_WAIT: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(400);
+/// クリック前の確認（本文の一致・投稿ボタンが押せる）が整うまで待つ上限
+const SETTLE_BEFORE_CLICK: Duration = Duration::from_secs(8);
+/// 画面の候補の上限（スクリプト側の最大）。超えたら覆いを見落とすので止める
+const CANDIDATE_LIMIT: u32 = 1500;
+/// 投稿欄の値を読む上限（文字数）
+const VALUE_MAX: u32 = crate::x::compose::MAX_TEXT_UNITS as u32;
+
+const STAGE_PREPARE: &str = "browser_prepare";
+const STAGE_IMAGE: &str = "image_upload";
+
+/// 拒否文面の記録用に、X の拒否応答の伏字済みの欄を集める入れ物。
+///
+/// 利用者が CLI で期限付きに有効にしているときだけ、呼び出し側（`server.rs`）が作って渡す。
+/// 元はブラウザが受け取った `CreateTweet`・upload の応答の本文（`errors[].message` など）だけで、
+/// 要求ヘッダー・Cookie・投稿の本文そのものは入れない。伏字は [`crate::api_rejection::capture`]。
+#[derive(Clone)]
+pub struct RejectionSink(Arc<SinkInner>);
+
+struct SinkInner {
+    /// 既知の値（本人のユーザー名など。伏字で完全一致を伏せる）
+    known: Vec<String>,
+    /// 投稿の本文（完全一致と共通の断片を伏せる）
+    post_text: String,
+    captured: Mutex<Vec<CapturedRejection>>,
+}
+
+/// 集めた 1 件（どの要求の応答か・HTTP 状態・伏字済みの欄）
+#[derive(Clone)]
+pub(crate) struct CapturedRejection {
+    /// `post_creation`（CreateTweet）か `image_upload`（upload.x.com）
+    pub(crate) stage: &'static str,
+    pub(crate) http_status: u16,
+    pub(crate) capture: crate::api_rejection::RejectionCapture,
+}
+
+impl RejectionSink {
+    pub(crate) fn new(known: Vec<String>, post_text: String) -> Self {
+        Self(Arc::new(SinkInner {
+            known,
+            post_text,
+            captured: Mutex::new(Vec::new()),
+        }))
+    }
+
+    /// X の拒否応答の本文から伏字済みの欄を作って保持する。読める欄が無ければ何もしない
+    fn record(&self, stage: &'static str, http_status: u16, body: Option<&Value>) {
+        let Some(body) = body.filter(|b| b.is_object()) else {
+            return;
+        };
+        let known: Vec<&str> = self.0.known.iter().map(String::as_str).collect();
+        let capture = crate::api_rejection::capture(body, &known, Some(&self.0.post_text));
+        if capture.is_empty() {
+            return;
+        }
+        if let Ok(mut list) = self.0.captured.lock() {
+            list.push(CapturedRejection {
+                stage,
+                http_status,
+                capture,
+            });
+        }
+    }
+
+    /// 集めた欄を取り出す（空にする）
+    pub(crate) fn take(&self) -> Vec<CapturedRejection> {
+        self.0
+            .captured
+            .lock()
+            .map(|mut list| std::mem::take(&mut *list))
+            .unwrap_or_default()
+    }
+}
+
+impl std::fmt::Debug for RejectionSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RejectionSink(<redacted>)")
+    }
+}
+
+/// 投稿の依頼
+#[derive(Debug, Clone, Copy)]
+pub struct PostRequest<'a> {
+    /// 拒否文面の記録用の入れ物（記録が有効なときだけ）
+    pub rejection: Option<&'a RejectionSink>,
+    /// 設定の X ユーザー名（プロファイルと本人確認に使う）
+    pub user_name: &'a str,
+    /// 検証済みの本文・画像（`compose::validate` の結果）
+    pub post: &'a ValidatedPost,
+    /// 画像の一時フォルダーを作る場所（状態ルートの中。作成・削除は製品が行う）
+    pub staging_root: &'a Path,
+}
+
+/// [`publish`] の結果
+#[derive(Debug)]
+pub struct PostRun {
+    /// 成功の値（`tweetId`・`url`・`weightedLength`・`confirmedBy`。`account` は呼び出し側が足す）か、固定の欄つきの失敗
+    pub result: Result<Value, AppError>,
+    /// 冷却ガードへ `finish(result)` で渡すか。偽ならクリックも画像の送信もしていないので `release` する
+    pub record: bool,
+    /// 固定手順が想定外の画面で止まったとき（クリック前）に残したタブ。`browser_snapshot` で見て続けられる
+    pub kept: Option<KeptTab>,
+    /// 残したタブが止まった時点のページのパス（再開時に、今のパスと照合する。`kept` があるときだけ）
+    pub kept_path: Option<String>,
+}
+
+/// 準備が終わった投稿（クリック前。同じ `with_page` の中で [`submit`] へ渡す）
+pub struct PreparedPost {
+    user_name: String,
+    weighted: usize,
+    uploads: usize,
+    observer: NetworkObserver,
+    rejection: Option<RejectionSink>,
+    // 送信が終わるまで画像の一時フォルダーを保つ（手放すと消す）
+    _staged: Option<StagedFiles>,
+}
+
+/// 一時フォルダーの画像（手放すと消す）
+struct StagedFiles {
+    dir: PathBuf,
+}
+
+impl Drop for StagedFiles {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// クリックの後に応答を待つ時間。試験用ビルドだけが環境変数で短くできる（応答なしの場面を待たせないため）
+fn response_wait() -> Duration {
+    #[cfg(feature = "test-fixture")]
+    if let Some(ms) = std::env::var("PLUMIVOX_POST_RESPONSE_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    RESPONSE_WAIT
+}
+
+/// 準備から送信までを、1回のブラウザ操作の中で行う
+pub fn publish(host: &BrowserHost, request: &PostRequest, cancel: &CancelSignal) -> PostRun {
+    let launched = host.with_page_kept(request.user_name, Purpose::Post, cancel, |page| {
+        Ok(keep_if_stuck(page, run(page, request, cancel), cancel))
+    });
+    launched.unwrap_or_else(before_page)
+}
+
+/// ページの操作を始める前の失敗（起動・ロック待ち・接続）。何も送っていない
+fn before_page(e: BrowserError) -> PostRun {
+    PostRun {
+        result: Err(tag_prepare(e.into(), STAGE_PREPARE, 0)),
+        record: false,
+        kept: None,
+        kept_path: None,
+    }
+}
+
+/// 想定外の画面で止まった（クリック前・画像送信前）なら、タブを残す。
+/// 止まった時点のパスも覚える（取れなければ、再開で照合できないので残さない）
+fn keep_if_stuck(
+    page: &CdpPage,
+    mut run: PostRun,
+    cancel: &CancelSignal,
+) -> (PostRun, Option<Duration>) {
+    if should_keep(&run) {
+        run.kept = interactive::keep_tab(page, &POST_BUTTON_TESTIDS, cancel);
+        run.kept_path = script::collect(page, &ScriptOptions::default(), cancel)
+            .ok()
+            .map(|view| view.page.path);
+        if run.kept_path.is_none() {
+            run.kept = None;
+        }
+    }
+    let ttl = run.kept.as_ref().map(|_| interactive::idle_ttl());
+    (run, ttl)
+}
+
+/// タブを残すか: 想定外の画面（`BROWSER_UNEXPECTED_SCREEN`）で、クリックも画像の送信もしていない。
+/// 画像を1枚でも送った失敗（`record` が真）は残さない
+fn should_keep(run: &PostRun) -> bool {
+    !run.record
+        && run.result.as_ref().is_err_and(|e| {
+            e.code == "BROWSER_UNEXPECTED_SCREEN" && e.details["postAttempted"] == false
+        })
+}
+
+/// 開いたページで、準備と送信を続けて行う
+pub fn run(page: &CdpPage, request: &PostRequest, cancel: &CancelSignal) -> PostRun {
+    let result = prepare(page, request, cancel).and_then(|prepared| submit(page, prepared, cancel));
+    finished(result)
+}
+
+fn finished(result: Result<Value, AppError>) -> PostRun {
+    PostRun {
+        record: should_record(&result),
+        result,
+        kept: None,
+        kept_path: None,
+    }
+}
+
+/// 残したタブで投稿を続ける（`post_tweet` に `browserSession` と `submitRef` が渡されたとき）。
+/// `stopped_path` は止まった時点のパス（[`PostRun::kept_path`]）。
+/// タブが無ければ `None`。クリックは [`submit`] の1回だけで、冷却ガードの `acquire` は呼び出し側が済ませている。
+///
+/// 再開の条件（呼び順。どれかが外れたら、クリックも画像の送信もせずに止まる）:
+/// 1. 覆い（ダイアログ・シート）が無い
+/// 2. 本人確認: 設定のユーザー名でログイン中（別アカウントは `ACCOUNT_MISMATCH`、それ以外は `SESSION_REQUIRED`）
+/// 3. 許可された場所で、パスが `/home`（大文字小文字は区別しない）かつ止まった時点のパスと同じ
+/// 4. `submitRef` が、投稿欄の中の唯一の投稿ボタンを指している
+/// 5. 本文の一致（空なら入力）と添付の枚数の一致（本文があり画像が0枚なら、ここで添付）
+/// 6. クリックの直前に、添付の枚数が画像の数と等しい（[`submit`]）
+pub fn resume(
+    host: &BrowserHost,
+    request: &PostRequest,
+    claimed: &Claimed,
+    submit_ref: u32,
+    stopped_path: &str,
+    cancel: &CancelSignal,
+) -> Option<PostRun> {
+    let launched = host.with_existing_page(
+        request.user_name,
+        Purpose::Post,
+        &claimed.target_id,
+        cancel,
+        |page| {
+            let result = resume_steps(page, request, claimed, submit_ref, stopped_path, cancel);
+            Ok(keep_if_stuck(page, finished(result), cancel))
+        },
+    );
+    match launched {
+        Ok(run) => run,
+        Err(e) => Some(before_page(e)),
+    }
+}
+
+fn resume_steps(
+    page: &CdpPage,
+    request: &PostRequest,
+    claimed: &Claimed,
+    submit_ref: u32,
+    stopped_path: &str,
+    cancel: &CancelSignal,
+) -> Result<Value, AppError> {
+    let mut stage = STAGE_PREPARE;
+    let mut sent = 0usize;
+    let prepared = resume_prepare(
+        page,
+        request,
+        &Resume {
+            claimed,
+            submit_ref,
+            stopped_path,
+        },
+        cancel,
+        &mut stage,
+        &mut sent,
+    )
+    .map_err(|e| tag_prepare(e, stage, sent))?;
+    submit(page, prepared, cancel)
+}
+
+/// 再開に渡るもの
+struct Resume<'a> {
+    claimed: &'a Claimed,
+    submit_ref: u32,
+    /// 止まった時点のパス
+    stopped_path: &'a str,
+}
+
+/// 再開のページ: パスが `/home` で、止まった時点のパスと同じ（個別投稿ページの返信欄・コミュニティの投稿欄を除く）
+fn is_resume_path(path: &str, stopped_path: &str) -> bool {
+    path.eq_ignore_ascii_case("/home") && path.eq_ignore_ascii_case(stopped_path)
+}
+
+/// 再開の準備: 本人確認・ページのパス・指定された投稿ボタンを今の画面で確かめ、投稿欄が空なら本文を入れ、
+/// 添付を画像の数に合わせ、本文の一致を確かめる（`submit` は投稿ボタンと添付の枚数を選び直す）
+fn resume_prepare(
+    page: &CdpPage,
+    request: &PostRequest,
+    resume: &Resume,
+    cancel: &CancelSignal,
+    stage: &mut &'static str,
+    sent: &mut usize,
+) -> Result<PreparedPost, AppError> {
+    let Resume {
+        claimed,
+        submit_ref,
+        stopped_path,
+    } = *resume;
+    cancel.check()?;
+    page.enable(cancel)?;
+    let mut observer = NetworkObserver::start(page, &["CreateTweet"], cancel)?;
+    // 最初の確認は1回で決める（待たない）。違えば、何も送らずに止まる
+    let view = poll_view(page, cancel, Duration::ZERO, |view| {
+        account_check::require_ready(view, request.user_name)?;
+        view_is_allowed(view)?;
+        if !is_resume_path(&view.page.path, stopped_path) {
+            return Err(unexpected(
+                "The tab is not on the X home timeline where the post stopped. Nothing was sent.",
+            ));
+        }
+        let (position, _) = post_button(view)?;
+        let stale = |_| {
+            unexpected(
+                "submitRef does not point at an element of this session's snapshot. Nothing was sent.",
+            )
+        };
+        let key = interactive::key_for(&claimed.refs, submit_ref).map_err(stale)?;
+        interactive::resolve(view, key).map_err(stale)?;
+        if key.position() == position {
+            Ok(())
+        } else {
+            Err(unexpected(
+                "submitRef is not the post button of the composer. Nothing was sent.",
+            ))
+        }
+    })?;
+    let expected = request.post.images.len();
+    let attached = attachment_count(&view);
+    // 添付は、0 枚（これから添付する）か、画像の数と同じ（添付済み）のどちらかだけ
+    if attached != 0 && attached != expected {
+        return Err(unexpected(
+            "The attached images do not match the post. Nothing was sent.",
+        ));
+    }
+    let composer = select_one(&view.candidates, &composer_query())?;
+    let empty = composer
+        .value
+        .as_deref()
+        .is_some_and(|v| v.trim().is_empty());
+    if empty {
+        type_text(page, &view, &request.post.text, cancel)?;
+    } else {
+        // 画像を送る前に、本文が同じと確かめる
+        check_composer_text(&view, &request.post.text)?;
+    }
+    let mut staged = None;
+    if attached == 0 && expected > 0 {
+        // 画像の段階。X へ送れた枚数は `sent` に入る（1枚でも送ったら、以後の失敗は記録し、タブも残さない）
+        *stage = STAGE_IMAGE;
+        staged = Some(attach_images(page, &mut observer, request, cancel, sent)?);
+    }
+    poll_view(page, cancel, SETTLE_BEFORE_CLICK, |view| {
+        account_check::require_ready(view, request.user_name)?;
+        view_is_allowed(view)?;
+        if !is_resume_path(&view.page.path, stopped_path) {
+            return Err(unexpected(
+                "The tab left the X home timeline. Nothing was sent.",
+            ));
+        }
+        check_composer_text(view, &request.post.text)?;
+        check_attachments(view, expected)?;
+        select_post_button(view).map(|_| ())
+    })?;
+    cancel.check()?;
+    Ok(PreparedPost {
+        user_name: request.user_name.to_string(),
+        weighted: request.post.weighted,
+        uploads: request.post.images.len(),
+        observer,
+        rejection: request.rejection.cloned(),
+        _staged: staged,
+    })
+}
+
+/// 画面が許可された場所（`x.com` の禁止でないパス）か
+fn view_is_allowed(view: &PageView) -> Result<(), AppError> {
+    crate::browser::select::check_location(&view.page.host, &view.page.path)
+        .map_err(|_| unexpected("The tab is not on an allowed X page. Nothing was sent."))
+}
+
+/// 冷却ガードへ記録するか（クリックした・画像を送った後の失敗と、成功）。準備段階の失敗は記録しない
+pub fn should_record(result: &Result<Value, AppError>) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(e) => {
+            e.details["postAttempted"] == true
+                || (e.details["stage"] == STAGE_IMAGE
+                    && e.details["uploadAttempts"].as_u64().unwrap_or(0) > 0)
+        }
+    }
+}
+
+/// 準備（クリック前）。失敗は `postAttempted: false`（stage は `browser_prepare` か `image_upload`）
+pub fn prepare(
+    page: &CdpPage,
+    request: &PostRequest,
+    cancel: &CancelSignal,
+) -> Result<PreparedPost, AppError> {
+    let mut stage = STAGE_PREPARE;
+    // X へ実際に送れた画像の枚数（ローカルの失敗は 0 のまま）
+    let mut sent = 0usize;
+    prepare_steps(page, request, cancel, &mut stage, &mut sent)
+        .map_err(|e| tag_prepare(e, stage, sent))
+}
+
+fn prepare_steps(
+    page: &CdpPage,
+    request: &PostRequest,
+    cancel: &CancelSignal,
+    stage: &mut &'static str,
+    sent: &mut usize,
+) -> Result<PreparedPost, AppError> {
+    cancel.check()?;
+    page.enable(cancel)?;
+    let mut observer = NetworkObserver::start(page, &["CreateTweet"], cancel)?;
+    page.navigate(&urls::home_url(), cancel)?;
+    account_check::ensure_signed_in(page, request.user_name, SETTLE_WAIT, cancel)?;
+
+    let view = wait_for_composer(page, cancel)?;
+    reject_overlay(&view)?;
+    type_text(page, &view, &request.post.text, cancel)?;
+
+    let mut staged = None;
+    if !request.post.images.is_empty() {
+        // 画像の段階。X へ送れた枚数は `sent` に入る（1枚でも送ったら、以後の失敗は記録し、タブも残さない）
+        *stage = STAGE_IMAGE;
+        staged = Some(attach_images(page, &mut observer, request, cancel, sent)?);
+    }
+
+    // クリック前の最終確認: 覆い・投稿欄の文字・添付の枚数・投稿ボタン
+    poll_view(page, cancel, SETTLE_BEFORE_CLICK, |view| {
+        // 入力・添付の間にアカウントが切り替わっていないか、画面で照合し直す
+        account_check::require_ready(view, request.user_name)?;
+        check_composer_text(view, &request.post.text)?;
+        check_attachments(view, request.post.images.len())?;
+        select_post_button(view).map(|_| ())
+    })?;
+    cancel.check()?;
+    Ok(PreparedPost {
+        user_name: request.user_name.to_string(),
+        weighted: request.post.weighted,
+        uploads: request.post.images.len(),
+        observer,
+        rejection: request.rejection.cloned(),
+        _staged: staged,
+    })
+}
+
+/// 送信。投稿ボタンを選び直して、クリックを1回だけ送り、`CreateTweet` の応答で判定する。
+/// `mousePressed` の直前（`postAttempted` が真になる点）より後の失敗は、すべて `POST_UNCERTAIN`
+pub fn submit(
+    page: &CdpPage,
+    mut prepared: PreparedPost,
+    cancel: &CancelSignal,
+) -> Result<Value, AppError> {
+    let uploads = prepared.uploads;
+    // 画像を送った後の失敗は、画像の段階として記録する（`should_record`）
+    let stage = if uploads > 0 {
+        STAGE_IMAGE
+    } else {
+        STAGE_PREPARE
+    };
+    let before_click = |e: AppError| tag_prepare(e, stage, uploads);
+    let point = (|| -> Result<Point, AppError> {
+        cancel.check()?;
+        // クリックの直前に、どの経路でも添付の枚数が画像の数と等しいことを確かめる
+        let view = poll_view(page, cancel, SETTLE_BEFORE_CLICK, |view| {
+            account_check::require_ready(view, &prepared.user_name)?;
+            check_attachments(view, uploads)?;
+            select_post_button(view).map(|_| ())
+        })?;
+        let point = select_post_button(&view)?;
+        page.prepare_for_input(cancel)?;
+        page.hover_at(point.x, point.y, cancel)?;
+        cancel.check()?;
+        Ok(point)
+    })()
+    .map_err(before_click)?;
+
+    // ここから先は投稿が送られた可能性がある（印を立てた後は、何が起きても成否不明として扱う）
+    let clicked_at = Instant::now();
+    if press_and_release(page, point).is_err() {
+        return Err(outcome::uncertain(prepared.uploads));
+    }
+    finish_after_click(page, &mut prepared, clicked_at, cancel)
+}
+
+/// `postAttempted` の印を立てて、押して離す（取消では途中で止めない）
+fn press_and_release(page: &CdpPage, point: Point) -> Result<(), BrowserError> {
+    let never = CancelSignal::never();
+    for (kind, buttons) in [("mousePressed", 1), ("mouseReleased", 0)] {
+        page.send(
+            "Input.dispatchMouseEvent",
+            Some(json!({
+                "type": kind,
+                "x": point.x,
+                "y": point.y,
+                "button": "left",
+                "buttons": buttons,
+                "clickCount": 1,
+            })),
+            DEFAULT_TIMEOUT,
+            &never,
+        )?;
+    }
+    Ok(())
+}
+
+/// クリックの後。応答を待ち、判定する。タブは操作しない（読み取りのスクリプトだけ）
+fn finish_after_click(
+    page: &CdpPage,
+    prepared: &mut PreparedPost,
+    clicked_at: Instant,
+    cancel: &CancelSignal,
+) -> Result<Value, AppError> {
+    let waited =
+        prepared
+            .observer
+            .wait_for(page, &["CreateTweet"], clicked_at, response_wait(), cancel);
+    let observation = match waited {
+        Ok(observation) => observation,
+        Err(_) => return Err(outcome::uncertain(prepared.uploads)),
+    };
+    let requested = prepared.observer.has_requested("CreateTweet");
+    // 本文が読めない 2xx のときだけ、トーストの ID で予備確認する
+    let toast = observation
+        .as_ref()
+        .filter(|o| {
+            !o.failed && o.body.is_none() && o.status.is_some_and(|s| (200..300).contains(&s))
+        })
+        .and_then(|_| find_toast_id(page, &prepared.user_name, cancel));
+    let verdict = outcome::judge(
+        requested,
+        observation.as_ref(),
+        toast.as_deref(),
+        &prepared.user_name,
+    );
+    // 記録が有効なときだけ、X の拒否の文面を伏字にして集める（結果の欄には入れない）
+    if let (Some(sink), outcome::Verdict::Rejected { http_status, body }) =
+        (&prepared.rejection, &verdict)
+    {
+        sink.record("post_creation", *http_status, body.as_ref());
+    }
+    // 判定は pure。成功でも失敗でも、固定の欄だけで返す
+    outcome::into_result(verdict, prepared.weighted, prepared.uploads)
+}
+
+/// 自分の `/status/<数字>` へのリンクを持つトースト（アラート。投稿一覧の外）の ID
+fn find_toast_id(page: &CdpPage, user_name: &str, cancel: &CancelSignal) -> Option<String> {
+    let deadline = Instant::now() + TOAST_WAIT;
+    loop {
+        if let Ok(view) = collect(page, cancel) {
+            let id = view
+                .candidates
+                .iter()
+                .filter(|c| c.in_alert && !c.in_article)
+                .filter_map(|c| c.href_path.as_deref())
+                .find_map(|path| outcome::status_id_from_path(path, user_name));
+            if id.is_some() {
+                return id;
+            }
+        }
+        if Instant::now() >= deadline || cancel.sleep(POLL).is_err() {
+            return None;
+        }
+    }
+}
+
+// ---- 準備の部品 ----
+
+/// 画面の候補を集める。上限で打ち切られたら（覆いやトーストを見落とすので）止める
+fn collect(page: &CdpPage, cancel: &CancelSignal) -> Result<PageView, AppError> {
+    let options = ScriptOptions {
+        limit: CANDIDATE_LIMIT,
+        value_max: VALUE_MAX,
+        ..ScriptOptions::default()
+    };
+    let view = script::collect(page, &options, cancel)?;
+    if view.truncated {
+        return Err(unexpected(
+            "The X screen has too many elements to check safely. Nothing was sent.",
+        ));
+    }
+    Ok(view)
+}
+
+/// 画面を集め直しながら、`check` を満たすまで `wait` まで待つ（描画の遅れに備える）。
+/// 覆い（ダイアログ・シート）は待たずに止める。時間内に満たせなければ最後の失敗を返す
+fn poll_view(
+    page: &CdpPage,
+    cancel: &CancelSignal,
+    wait: Duration,
+    check: impl Fn(&PageView) -> Result<(), AppError>,
+) -> Result<PageView, AppError> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let view = collect(page, cancel)?;
+        reject_overlay(&view)?;
+        match check(&view) {
+            Ok(()) => return Ok(view),
+            Err(e) if Instant::now() >= deadline => return Err(e),
+            Err(_) => cancel.sleep(POLL)?,
+        }
+    }
+}
+
+fn unexpected(message: &str) -> AppError {
+    AppError::new("BROWSER_UNEXPECTED_SCREEN", message)
+}
+
+/// ダイアログ・シート（ブーストの `sheetDialog` など）が出ていたら止める
+fn reject_overlay(view: &PageView) -> Result<(), AppError> {
+    let covered = view
+        .candidates
+        .iter()
+        .any(|c| c.in_dialog || c.in_sheet || c.testid == "sheetDialog");
+    if covered {
+        Err(unexpected(
+            "An unexpected dialog or sheet is covering the X screen. Nothing was sent.",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn composer_query() -> Query {
+    Query::new().testid(COMPOSER_TESTID)
+}
+
+/// 投稿欄が現れるまで待つ（覆いが出たらその時点で止める）
+fn wait_for_composer(page: &CdpPage, cancel: &CancelSignal) -> Result<PageView, AppError> {
+    let deadline = Instant::now() + COMPOSER_WAIT;
+    loop {
+        let view = collect(page, cancel)?;
+        reject_overlay(&view)?;
+        if !find(&view.candidates, &composer_query()).is_empty() {
+            return Ok(view);
+        }
+        if Instant::now() >= deadline {
+            return Err(unexpected(
+                "The post composer did not appear on the X home screen. Nothing was sent.",
+            ));
+        }
+        cancel.sleep(POLL)?;
+    }
+}
+
+/// 投稿欄をクリックしてフォーカスし、本文を入力する。入力欄が空でなければ止める（下書きと混ぜない）
+fn type_text(
+    page: &CdpPage,
+    view: &PageView,
+    text: &str,
+    cancel: &CancelSignal,
+) -> Result<(), AppError> {
+    let composer = select_one(&view.candidates, &composer_query())?;
+    if composer
+        .value
+        .as_deref()
+        .is_none_or(|v| !v.trim().is_empty())
+    {
+        return Err(unexpected(
+            "The post composer is not empty. Nothing was sent.",
+        ));
+    }
+    let point = clickable_point(composer)?;
+    page.prepare_for_input(cancel)?;
+    page.click_at(point.x, point.y, cancel)?;
+    let focused = collect(page, cancel)?;
+    let composer = select_one(&focused.candidates, &composer_query())?;
+    if !composer.focused {
+        return Err(unexpected(
+            "The post composer could not be focused. Nothing was sent.",
+        ));
+    }
+    page.insert_text(text, cancel)?;
+    poll_view(page, cancel, SETTLE_BEFORE_CLICK, |view| {
+        check_composer_text(view, text)
+    })
+    .map(|_| ())
+}
+
+/// 照合用に正規化する（NFC・改行コード・前後の空白）
+fn normalize_text(text: &str) -> String {
+    text.nfc()
+        .collect::<String>()
+        .replace("\r\n", "\n")
+        .trim()
+        .to_string()
+}
+
+/// 投稿欄の値が、入力した本文と（正規化して）一致するか。切り詰められていても不一致
+pub fn composer_matches(candidate: &Candidate, text: &str) -> bool {
+    let Some(value) = candidate.value.as_deref() else {
+        return false;
+    };
+    candidate.value_length == value.chars().count() && normalize_text(value) == normalize_text(text)
+}
+
+fn check_composer_text(view: &PageView, text: &str) -> Result<(), AppError> {
+    let composer = select_one(&view.candidates, &composer_query())?;
+    if composer_matches(composer, text) {
+        Ok(())
+    } else {
+        Err(unexpected(
+            "The text in the post composer did not match what was typed. Nothing was sent.",
+        ))
+    }
+}
+
+/// 投稿ボタンを1つに絞り、押せる状態（見えている・有効・覆われていない）を確かめて、クリックする点を返す
+fn select_post_button(view: &PageView) -> Result<Point, AppError> {
+    let (_, button) = post_button(view)?;
+    Ok(clickable_point(button)?)
+}
+
+/// 投稿欄の中の投稿ボタン（1つだけ）の、候補の位置と候補
+fn post_button(view: &PageView) -> Result<(usize, &Candidate), AppError> {
+    let buttons: Vec<(usize, &Candidate)> = view
+        .candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.in_composer && POST_BUTTON_TESTIDS.contains(&c.testid.as_str()))
+        .collect();
+    match buttons.as_slice() {
+        [button] => Ok(*button),
+        [] => Err(unexpected(
+            "The post button was not found. Nothing was sent.",
+        )),
+        _ => Err(unexpected(
+            "More than one post button was found. Nothing was sent.",
+        )),
+    }
+}
+
+fn attachment_count(view: &PageView) -> usize {
+    find(&view.candidates, &Query::new().testid(ATTACHMENT_TESTID)).len()
+}
+
+/// 添付の枚数が、投稿する画像の数と等しいか（クリックの前に必ず確かめる）
+fn check_attachments(view: &PageView, expected: usize) -> Result<(), AppError> {
+    if attachment_count(view) == expected {
+        Ok(())
+    } else {
+        Err(unexpected(
+            "The number of attached images does not match the post. Nothing was sent.",
+        ))
+    }
+}
+
+// ---- 画像 ----
+
+/// 検証済みの画像を一時フォルダーへ写し、投稿欄の入力へ選ばせ、添付の完了を確かめる
+fn attach_images(
+    page: &CdpPage,
+    observer: &mut NetworkObserver,
+    request: &PostRequest,
+    cancel: &CancelSignal,
+    sent: &mut usize,
+) -> Result<StagedFiles, AppError> {
+    // ここまでの失敗はローカルの失敗（X へは何も送っていない）。`sent` は 0 のまま
+    let (staged, files) = stage_images(request.staging_root, &request.post.images)?;
+    page.set_file_input_files(FILE_INPUT_EXPRESSION, &files, cancel)?;
+    let expected = request.post.images.len();
+    let mut seen = 0usize;
+    let waited = wait_for_uploads(
+        page,
+        observer,
+        expected,
+        request.rejection,
+        cancel,
+        &mut seen,
+    );
+    // 実際に upload.x.com へ送れた（応答を観測した、または通信中の）枚数だけを数える
+    *sent = match waited {
+        Ok(()) => expected,
+        Err(_) => seen
+            .max(usize::from(!observer.in_flight().is_empty()))
+            .min(expected),
+    };
+    waited?;
+    Ok(staged)
+}
+
+fn image_failed(message: &str) -> AppError {
+    AppError::new("IMAGE_UPLOAD_FAILED", message)
+}
+
+/// 画像を状態ルート内の一時フォルダーへ写す（フォルダーは手放すと消える）
+fn stage_images(root: &Path, images: &[Image]) -> Result<(StagedFiles, Vec<PathBuf>), AppError> {
+    let io = |_| image_failed("The image could not be prepared for upload. The post was not sent.");
+    std::fs::create_dir_all(root).map_err(io)?;
+    let dir = root.join(format!("upload-{}", hex::encode(rand::random::<[u8; 8]>())));
+    std::fs::create_dir(&dir).map_err(io)?;
+    // 作った直後から片付け対象にする（途中で失敗しても残さない）
+    let staged = StagedFiles { dir: dir.clone() };
+    private_directory(&dir)?;
+    let mut files = Vec::new();
+    for (index, image) in images.iter().enumerate() {
+        let extension = image.name.rsplit('.').next().unwrap_or("bin");
+        let path = dir.join(format!("image-{index}.{extension}"));
+        let mut file = new_private_file(&path)?;
+        std::io::Write::write_all(&mut file, &image.bytes).map_err(io)?;
+        files.push(path);
+    }
+    Ok((staged, files))
+}
+
+/// 添付の枚数と upload.x.com の応答で、アップロードの完了を確かめる。失敗しても再試行しない
+fn wait_for_uploads(
+    page: &CdpPage,
+    observer: &mut NetworkObserver,
+    expected: usize,
+    rejection: Option<&RejectionSink>,
+    cancel: &CancelSignal,
+    seen: &mut usize,
+) -> Result<(), AppError> {
+    let deadline = Instant::now() + UPLOAD_WAIT;
+    let mut succeeded = 0usize;
+    loop {
+        observer.pump(page, POLL, cancel)?;
+        for obs in observer.take_done() {
+            if obs.kind == RequestKind::Upload {
+                *seen += 1;
+            }
+            match upload_state(&obs) {
+                UploadState::Failed => {
+                    let mut error =
+                        image_failed("The image upload did not complete. The post was not sent.");
+                    // 応答が来た拒否は X の拒否として分類する（冷却の判定が使う）。通信の失敗は分類しない
+                    if !obs.failed
+                        && let Some(status) = obs.status
+                    {
+                        error.details = crate::api_rejection::x_details(status, obs.body.as_ref());
+                        if let Some(sink) = rejection {
+                            sink.record(STAGE_IMAGE, status, obs.body.as_ref());
+                        }
+                    }
+                    return Err(error);
+                }
+                UploadState::Ok => succeeded += 1,
+                UploadState::Other => {}
+            }
+        }
+        let view = collect(page, cancel)?;
+        reject_overlay(&view)?;
+        let attached = attachment_count(&view);
+        if attached > expected {
+            return Err(unexpected(
+                "More images are attached than expected. Nothing was sent.",
+            ));
+        }
+        // 完了: 枚数が合い、応答が成功で、通信が残っておらず、投稿ボタンが押せる（アップロードは
+        // 複数の要求に分かれるので、要求の合間だけでは完了にしない）
+        if attached == expected
+            && succeeded > 0
+            && observer.in_flight().is_empty()
+            && select_post_button(&view).is_ok()
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(image_failed(
+                "The image upload did not complete in time. The post was not sent.",
+            ));
+        }
+    }
+}
+
+enum UploadState {
+    Ok,
+    Failed,
+    Other,
+}
+
+/// upload.x.com の観測 1 件が、成功・失敗・対象外のどれか
+fn upload_state(obs: &Observation) -> UploadState {
+    if obs.kind != RequestKind::Upload {
+        return UploadState::Other;
+    }
+    match obs.status {
+        _ if obs.failed => UploadState::Failed,
+        Some(200..=299) => UploadState::Ok,
+        _ => UploadState::Failed,
+    }
+}
+
+// ---- 失敗の欄 ----
+
+/// 準備段階の失敗に、固定の欄（stage・postAttempted・uploadAttempts）を足す。取消は `CANCELLED_BEFORE_POST`
+fn tag_prepare(mut error: AppError, stage: &str, uploads: usize) -> AppError {
+    if error.code == "BROWSER_CANCELLED" {
+        error = AppError::new(
+            "CANCELLED_BEFORE_POST",
+            "The operation was cancelled. The post was not sent.",
+        );
+    }
+    if !error.details.is_object() {
+        error.details = json!({});
+    }
+    if error.details["stage"].is_null() {
+        error.details["stage"] = json!(stage);
+    }
+    error.details["postAttempted"] = json!(false);
+    error.details["uploadAttempts"] = json!(uploads);
+    error
+}

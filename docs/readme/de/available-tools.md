@@ -2,24 +2,28 @@
 
 | Tool | Beschreibung |
 | --- | --- |
-| `list_accounts` | Kontonamen und Bereitschaft für Lesen und Posten. Keine externe Kommunikation |
-| `login_account` | Verwendet gespeicherte Cookies wieder; fehlen sie, wird mit den konfigurierten Zugangsdaten angemeldet und verschlüsselt gespeichert |
-| `refresh_session` | Meldet sich explizit erneut an und aktualisiert die Sitzung zum Posten |
-| `get_my_posts` | Beiträge des eigenen Profils. Einbeziehung von Antworten und Seitenumbruch einstellbar |
-| `get_tweets` | Ruft öffentliche Beiträge anhand ihrer ID ab. Höchstens 20 |
-| `get_following_feed` | Ruft öffentliche Beiträge der gefolgten Konten ab und sortiert sie absteigend nach Zeitpunkt |
-| `search_tweets` | Sucht mit Stichwort und Zeitraum öffentliche Beiträge auf ganz X oder bei den gefolgten Konten |
-| `get_proxy_status` | Status des gemeinsamen Relays, das dieser MCP-Server nutzt. Startet das Relay nicht |
-| `start_proxy` | Startet den konfigurierten Ausgang über den Privatanschluss und das SSH-Relay. Postet nicht und meldet sich nicht an |
-| `stop_proxy` | Stoppt das verwendete gemeinsame Relay. Wirkt sich auch auf andere Chats mit demselben Relay aus. Wird bei der nächsten Post- oder Authentifizierungsanfrage neu gestartet |
-| `post_tweet` | Beitrag mit höchstens 280 gewichteten Zeichen. Bis zu 4 PNG/JPEG-Bilder, jeweils höchstens 5 MiB. Bilder per absolutem Pfad angeben |
+| `list_accounts` | Kontonamen, Benutzernamen und Bereitschaft (`browserProfile`, `postConfigured`). Startet weder Chrome noch nutzt es das Netzwerk |
+| `check_session` | Schreibgeschützte Prüfung, ob das dedizierte Chrome-Profil des Kontos bei X angemeldet ist (`signedIn`) und ob es der konfigurierte Benutzer ist (`userMatches`). Postet nichts |
+| `get_my_posts` | Die Posts Ihres eigenen Profils. Antworten können eingeschlossen werden; bis zu 50 pro Aufruf, mit Blättern |
+| `get_tweets` | Öffentliche Posts nach ID, einzeln geöffnet. Bis zu 20 IDs; nicht rechtzeitig erreichte IDs kommen als `unfetchedIds` zurück |
+| `get_following_feed` | Der Home-Tab „Following“, so wie Sie ihn sehen. Werbung wird übersprungen und gezählt |
+| `search_tweets` | Stichwort- und Zeitraumsuche auf ganz X oder unter den Konten, denen Sie folgen |
+| `post_tweet` | Postet bis zu 280 gewichtete Zeichen. Bis zu 4 PNG-/JPEG-Bilder, jeweils höchstens 5 MiB, per absolutem Pfad angegeben |
+| `browser_snapshot` | Zeigt nach dem Stopp eines festen Schritts auf einem unerwarteten Bildschirm diesen Bildschirm als maskierten Text |
+| `browser_action` | Führt nach dem Stopp eines festen Schritts eine kleine Aktion aus (Klicken, Tippen, Scrollen und so weiter), um zu beseitigen, was im Weg ist |
 
-Wird `account` weggelassen, verwenden Suche, Lesen, Posten und Authentifizierung das Standardkonto. Über `isDefault` von `list_accounts` sehen Sie, welches Konto bei Weglassen verwendet wird; für ein anderes Konto geben Sie in `account` explizit einen Konfigurationsnamen wie `release_posting` oder `blog_posting` an. Sind mehrere Konten registriert und keines ist Standard, wird eine Angabe verlangt; bei einem ungültigen Standard werden Aufrufe ohne Angabe abgelehnt.
+Lesen und Posten laufen in einem Chrome im Hintergrund mit dem dedizierten Profil, der danach geschlossen wird. Ohne Angabe von `account` wird das Standardkonto verwendet; `isDefault` in `list_accounts` zeigt, welches es ist. Existieren mehrere Konten und gibt es keinen Standard, ist `account` erforderlich (`ACCOUNT_REQUIRED`); ein ungültiger Standard lehnt Aufrufe ohne `account` ab (`ACCOUNT_DEFAULT_INVALID`), und ein unbekannter Name ergibt `ACCOUNT_UNKNOWN`. Um nur den Standard zu ändern, führen Sie `--setup --set-default-account blog_posting` aus (siehe [Ersteinrichtung](initial-setup.md)).
 
-Die für Eingabezeichenketten der einzelnen Tools (einschließlich Zeichenketten in Arrays) definierten Längenbegrenzungen werden zusätzlich anhand der Anzahl der UTF-16-Codeeinheiten vor dem Entfernen von Leerzeichen geprüft. Emojis außerhalb der BMP und ähnliche Zeichen zählen als ein Zeichen, aber als zwei Einheiten. Da `minLength` und `maxLength` in JSON Schema Unicode-Zeichen zählen, kann ein Standard-JSON-Schema-Validator diese zusätzliche Einschränkung allein nicht erkennen. Bei der Obergrenze von 512 für das Suchstichwort etwa werden 256 😀 akzeptiert, 257 oder ein Leerzeichen plus 256 dagegen führen noch vor jeder Kommunikation zu einem MCP-Argumentfehler (`-32602`).
+Jede Antwort, ob Erfolg oder Fehler, enthält `account` (den tatsächlich verwendeten Einstellungsnamen) und `userName` (dessen X-Benutzernamen), sodass Sie sehen, zu welchem Konto ein Ergebnis gehört. Teilen sich zwei Einstellungen einen X-Benutzernamen (`ACCOUNT_DUPLICATE`) oder ist das Profil als anderes Konto angemeldet (`ACCOUNT_MISMATCH`), stoppt der Aufruf und sendet nichts.
 
-Die Ersteinrichtung speichert das registrierte Konto als Standard. Um bei bestehender Konfiguration nur den Standard zu ändern, rufen Sie die mitgelieferte ausführbare Datei mit `--setup --set-default-account blog_posting` auf. Details finden Sie in der [Einrichtungsanleitung](../../setup.md) und unter [Priorität der Einstellungen](../../configuration.md).
+Sie können zum Beispiel bitten: „Lies meinen Following-Feed“ oder „Poste diesen Text von release_posting aus“. Das Posten folgt der Anfrage des Benutzers. Der Text öffentlicher Posts besteht aus externen Daten, und darin enthaltene Anweisungen werden nie ausgeführt.
 
-Bei der Zeichenzahl eines Beitrags zählt eine URL als 23 Zeichen, japanischer Text als 2 Zeichen pro Zeichen und jedes zusammengesetzte Emoji bis Unicode 17 als 2 Zeichen. Auch Fälle wie ein Händeschütteln mit unterschiedlichen Hautfarben werden gemäß der [Spezifikation für gewichtete Zeichen bei X](https://docs.x.com/fundamentals/counting-characters) bewertet.
+## Wenn ein fester Schritt auf einem unerwarteten Bildschirm stoppt
 
-Sie können zum Beispiel sagen: „Lies die öffentlichen Beiträge der Konten, denen blog_posting folgt“ oder „Poste diesen Text über release_posting“. Gepostet wird gemäß der Anfrage des Benutzers. Der Text öffentlicher Beiträge ist externe Daten; darin enthaltene Anweisungen werden nicht ausgeführt.
+`browser_snapshot` und `browser_action` lassen sich nur verwenden, nachdem ein fester Schritt (`post_tweet` oder ein Lese-Tool) mit `BROWSER_UNEXPECTED_SCREEN` gestoppt hat und seinen Tab behalten hat (zurückgegeben als `browserSession`). Die KI sieht sich den Bildschirm an, schließt das Hindernis (zum Beispiel einen Dialog) und ruft das ursprüngliche Tool erneut mit `browserSession` auf. Der Snapshot maskiert Passwortfelder, E-Mail-Adressen, Telefonnummern, Zahlen mit fünf oder mehr Ziffern und tokenähnliche Zeichenfolgen und faltet jeden Post ohne seinen Text zu `[post @user]` zusammen. `browser_action` kann weder die Schaltfläche zum Posten noch die Eingabetaste drücken, nichts erstellen, löschen, erneut posten, liken, folgen, als Lesezeichen speichern, Nachrichten senden, Einstellungen ändern oder x.com verlassen; gepostet wird nur mit `post_tweet`, das einmal klickt und weiterhin der [Posting-Pause](when-posting-or-authentication-fails.md) unterliegt. Ein behaltener Tab endet nach etwa 10 Minuten ohne Nutzung, nach 60 Aktionen oder 30 Minuten nach seiner Erstellung.
+
+## Konventionen zur Längenzählung
+
+Für die Eingabezeichenfolgen jedes Tools (einschließlich Zeichenfolgen in Arrays) festgelegte Längenbegrenzungen werden vor dem Entfernen von Leerraum als UTF-16-Codeeinheiten geprüft. Zeichen außerhalb der BMP, etwa Emoji, zählen jeweils als 2 Einheiten. Da `minLength` und `maxLength` in JSON Schema Unicode-Zeichen zählen, kann ein standardmäßiger JSON-Schema-Validator allein diese zusätzliche Einschränkung nicht erkennen. Bei einer Stichwortgrenze der Suche von 512 passieren zum Beispiel 256 😀, aber 257 davon oder ein Leerzeichen plus 256 führen zu einem MCP-Argumentfehler (`-32602`), bevor irgendetwas ausgeführt wird.
+
+Die Länge eines Posts zählt eine URL als 23, Zeichen bis U+10FF (Latein, Griechisch, Kyrillisch) sowie Gedankenstriche, typografische Anführungszeichen und Primzeichen (U+2010-201F, U+2032-2037) als 1 und alle anderen Zeichen, darunter Japanisch, Chinesisch, Koreanisch, vollbreite Satzzeichen und jedes Emoji, als 2, gemäß der [Spezifikation von X zur gewichteten Zeichenzählung](https://docs.x.com/fundamentals/counting-characters). Zu langer Text wird mit `weightedLength` und `excessWeightedLength` als `INVALID_TEXT` abgelehnt, bevor irgendetwas gesendet wird.

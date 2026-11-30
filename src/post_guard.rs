@@ -13,7 +13,7 @@
 use crate::{
     api_rejection,
     error::{AppError, Result},
-    session,
+    storage,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -64,9 +64,6 @@ const STRIKE_RULES: [(&str, &str, u64); 5] = [
     ("account_locked", "account_locked", 24 * 60),
     ("account_suspended", "account_locked", 24 * 60),
 ];
-
-/// 提供元だけで止まり、X まで届いていない拒否の分類。
-const PROVIDER_ONLY: [&str; 3] = ["api_key", "credits", "proxy"];
 
 /// 時間の規則。本番は1分=60000ms。試験用ビルドだけが上書きできる。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -374,12 +371,10 @@ fn judge(result: &Result<Value>) -> Verdict {
     }
     for (name, reason, minutes) in STRIKE_RULES {
         if has(name) {
-            // 提供元自身の流量制限かもしれない rate_limit（X 由来と分からないもの）は strike にしない。
-            let strike = name != "rate_limit" || x_rejected;
             candidates.push(Candidate {
                 reason,
                 minutes,
-                strike,
+                strike: true,
             });
         }
     }
@@ -390,20 +385,13 @@ fn judge(result: &Result<Value>) -> Verdict {
             strike: false,
         });
     }
-    // 提供元だけで止まった拒否（キー・残高・プロキシ、HTTP 401/402）は X まで届いていない。
-    // ただし投稿作成の段階の proxy は、中継が X へ送った後に切れた可能性があるので除く。
-    let status = details["httpStatus"].as_u64();
-    let relay_may_have_sent = stage == "post_creation" && has("proxy");
-    let provider_only = candidates.is_empty()
-        && !x_rejected
-        && (matches!(status, Some(401 | 402))
-            || (!event.reasons.is_empty()
-                && !relay_may_have_sent
-                && event
-                    .reasons
-                    .iter()
-                    .all(|reason| PROVIDER_ONLY.contains(&reason.as_str()))));
-    if attempted && !provider_only {
+    // クリックした後（成否不明を含む）は、結果によらず最小の間隔を空ける。
+    if attempted {
+        candidates.push(MIN_INTERVAL);
+    }
+    // 画像を X へ送った後にクリック前で止まった場合: 呼び直すたびに画像が X へ再送されないよう、最短の間隔を空ける（strike なし）
+    let uploaded = details["uploadAttempts"].as_u64().unwrap_or(0) > 0;
+    if stage == "image_upload" && uploaded && candidates.is_empty() {
         candidates.push(MIN_INTERVAL);
     }
     Verdict {
@@ -518,30 +506,30 @@ fn unavailable() -> Refusal {
 /// `create` が真なら、無ければ作り、作成後・既存のどちらでも本人限定にする。
 /// 状態ルート・フォルダーがリンク・検査失敗なら Err（書かない・消さない）。
 fn directory(root: &Path, create: bool) -> Result<Option<PathBuf>> {
-    session::validate_directory(root)?;
+    storage::validate_directory(root)?;
     let dir = root.join(DIRECTORY);
-    session::validate_directory(&dir)?;
+    storage::validate_directory(&dir)?;
     match fs::symlink_metadata(&dir) {
-        Ok(meta) if meta.is_dir() && !session::is_link(&meta) => {}
-        Ok(_) => return Err(session::storage()),
+        Ok(meta) if meta.is_dir() && !storage::is_link(&meta) => {}
+        Ok(_) => return Err(storage::storage()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if !create {
                 return Ok(None);
             }
-            fs::create_dir_all(&dir).map_err(|_| session::storage())?;
-            session::validate_directory(&dir)?;
+            fs::create_dir_all(&dir).map_err(|_| storage::storage())?;
+            storage::validate_directory(&dir)?;
         }
-        Err(_) => return Err(session::storage()),
+        Err(_) => return Err(storage::storage()),
     }
     if create {
-        session::private_directory(&session::normalized_canonical(&dir)?)?;
+        storage::private_directory(&storage::normalized_canonical(&dir)?)?;
     }
     Ok(Some(dir))
 }
 
 /// ユーザー名（小文字化）から決まる保存名。
 fn key_hash(user_name: &str) -> String {
-    session::hash(&format!("post-guard\n{}", user_name.to_lowercase()))
+    storage::hash(&format!("post-guard\n{}", user_name.to_lowercase()))
 }
 
 enum Lock {
@@ -552,7 +540,7 @@ enum Lock {
 
 /// 排他ロック（`<hash>.lock`）。リンクは開かない。約500msまで待って取れなければ Busy。
 fn lock(dir: &Path, hash: &str) -> Result<Lock> {
-    let mut options = session::read_options();
+    let mut options = storage::read_options();
     options.write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
@@ -561,16 +549,16 @@ fn lock(dir: &Path, hash: &str) -> Result<Lock> {
     }
     let file = options
         .open(dir.join(format!("{hash}.lock")))
-        .map_err(|_| session::storage())?;
-    let meta = file.metadata().map_err(|_| session::storage())?;
-    if !meta.is_file() || session::is_link(&meta) {
-        return Err(session::storage());
+        .map_err(|_| storage::storage())?;
+    let meta = file.metadata().map_err(|_| storage::storage())?;
+    if !meta.is_file() || storage::is_link(&meta) {
+        return Err(storage::storage());
     }
     for _ in 0..LOCK_ATTEMPTS {
         match file.try_lock() {
             Ok(()) => return Ok(Lock::Held(file)),
             Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_STEP),
-            Err(TryLockError::Error(_)) => return Err(session::storage()),
+            Err(TryLockError::Error(_)) => return Err(storage::storage()),
         }
     }
     Ok(Lock::Busy)
@@ -578,7 +566,7 @@ fn lock(dir: &Path, hash: &str) -> Result<Lock> {
 
 /// 既にあるロックファイルが他で保持されているか（作らない・待たない）。開けないときは偽。
 fn is_locked(dir: &Path, hash: &str) -> bool {
-    let mut options = session::read_options();
+    let mut options = storage::read_options();
     options.write(true);
     let Ok(file) = options.open(dir.join(format!("{hash}.lock"))) else {
         return false;
@@ -610,7 +598,7 @@ fn remove_temporaries(dir: &Path, hash: &str) {
             continue;
         }
         let path = entry.path();
-        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && !session::is_link(&meta))
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && !storage::is_link(&meta))
         {
             let _ = fs::remove_file(&path);
         }
@@ -627,15 +615,15 @@ fn load(dir: &Path, hash: &str) -> Result<Loaded> {
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Loaded::Fresh),
-        Err(_) => return Err(session::storage()),
+        Err(_) => return Err(storage::storage()),
     };
-    if !meta.is_file() || session::is_link(&meta) {
-        return Err(session::storage());
+    if !meta.is_file() || storage::is_link(&meta) {
+        return Err(storage::storage());
     }
     if meta.len() > MAX_STATE_BYTES {
         return Ok(Loaded::Corrupt);
     }
-    let bytes = session::bounded_read(&path)?;
+    let bytes = storage::bounded_read(&path)?;
     let newer = serde_json::from_slice::<Value>(&bytes)
         .ok()
         .and_then(|value| value["schema"].as_u64())
@@ -651,24 +639,24 @@ fn load(dir: &Path, hash: &str) -> Result<Loaded> {
 
 /// 同じフォルダーの一時ファイル（本人限定）へ書いてから置き換える。置換先が通常ファイル以外なら書かない。
 fn write_state(dir: &Path, hash: &str, state: &State) -> Result<()> {
-    let bytes = serde_json::to_vec(state).map_err(|_| session::storage())?;
+    let bytes = serde_json::to_vec(state).map_err(|_| storage::storage())?;
     let destination = state_path(dir, hash);
     match fs::symlink_metadata(&destination) {
-        Ok(meta) if meta.is_file() && !session::is_link(&meta) => {}
-        Ok(_) => return Err(session::storage()),
+        Ok(meta) if meta.is_file() && !storage::is_link(&meta) => {}
+        Ok(_) => return Err(storage::storage()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err(session::storage()),
+        Err(_) => return Err(storage::storage()),
     }
     let temporary = dir.join(format!(
         ".post-guard-{hash}-{:016x}.tmp",
         rand::random::<u64>()
     ));
     let written = (|| -> Result<()> {
-        let mut file = session::new_private_file(&temporary)?;
-        file.write_all(&bytes).map_err(|_| session::storage())?;
-        file.sync_all().map_err(|_| session::storage())?;
+        let mut file = storage::new_private_file(&temporary)?;
+        file.write_all(&bytes).map_err(|_| storage::storage())?;
+        file.sync_all().map_err(|_| storage::storage())?;
         drop(file);
-        fs::rename(&temporary, &destination).map_err(|_| session::storage())
+        fs::rename(&temporary, &destination).map_err(|_| storage::storage())
     })();
     if written.is_err() {
         let _ = fs::remove_file(&temporary);
@@ -857,6 +845,68 @@ pub(crate) async fn acquire(
     }
 }
 
+/// 読み取り専用の確認（AI の汎用操作が、冷却中・送信中・中断の後は Chrome に触れないための検査）。
+/// 状態を書かず、排他も取らない。冷却中・送信中・中断の後・状態が読めない／新しい版なら `POST_COOLDOWN`
+/// （保存先が使えなければ `POST_GUARD_UNAVAILABLE`）。ガードが無効（試験用ビルドの既定）なら常に通す。
+pub(crate) async fn check_open(root: Option<&Path>, user_name: &str) -> Result<()> {
+    let Some(rules) = active_rules() else {
+        return Ok(());
+    };
+    let Some(root) = root else {
+        return Err(Refusal::Unavailable.into_error());
+    };
+    let (root, user_name) = (root.to_path_buf(), user_name.to_owned());
+    let task =
+        tokio::task::spawn_blocking(move || check_open_at(&root, &user_name, now_secs(), rules));
+    match task.await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(refusal)) => Err(refusal.into_error()),
+        Err(_) => Err(Refusal::Unavailable.into_error()),
+    }
+}
+
+fn check_open_at(
+    root: &Path,
+    user_name: &str,
+    now: u64,
+    rules: Rules,
+) -> std::result::Result<(), Refusal> {
+    let dir = match directory(root, false) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return Ok(()),
+        Err(_) => return Err(unavailable()),
+    };
+    let hash = key_hash(user_name.trim());
+    let pause = |reason: &str, minutes: u64| {
+        Refusal::Pause(Pause {
+            reason: reason.to_owned(),
+            until: now.saturating_add(rules.secs(minutes)),
+            now,
+        })
+    };
+    if is_locked(&dir, &hash) {
+        return Err(pause("post_in_progress", 1));
+    }
+    match load(&dir, &hash) {
+        Ok(Loaded::Fresh) => Ok(()),
+        Ok(Loaded::Newer | Loaded::Corrupt) => Err(pause("guard_state_reset", UNCERTAIN_MINUTES)),
+        Ok(Loaded::State(state)) => {
+            if state.in_flight.is_some() {
+                return Err(pause("interrupted", UNCERTAIN_MINUTES));
+            }
+            match state.cooldown.as_ref().filter(|c| c.until > now) {
+                Some(cooldown) => Err(Refusal::Pause(Pause {
+                    reason: cooldown.reason.clone(),
+                    until: cooldown.until,
+                    now,
+                })),
+                None => Ok(()),
+            }
+        }
+        Err(_) => Err(unavailable()),
+    }
+}
+
 /// 投稿の結果を記録して排他を放す。冷却が始まった・延びたエラーには、理由と再開の目安を足す。
 pub(crate) async fn finish(guard: Option<Guard>, result: Result<Value>) -> Result<Value> {
     let Some(guard) = guard else {
@@ -876,7 +926,7 @@ pub(crate) async fn finish(guard: Option<Guard>, result: Result<Value>) -> Resul
     }
 }
 
-/// 記録せずに排他を放す（`ensure_proxy` の失敗など、投稿の作成まで進まなかったとき）。
+/// 記録せずに排他を放す（ブラウザの起動の失敗など、投稿の作成まで進まなかったとき）。
 pub(crate) async fn release(guard: Option<Guard>) {
     if let Some(guard) = guard {
         let _ = tokio::task::spawn_blocking(move || guard.release_at(now_secs())).await;
@@ -930,7 +980,7 @@ fn state_files(root: &Path) -> Result<(Option<PathBuf>, Vec<(String, PathBuf)>)>
         return Ok((None, Vec::new()));
     };
     let mut files: Vec<(String, PathBuf)> = fs::read_dir(&dir)
-        .map_err(|_| session::storage())?
+        .map_err(|_| storage::storage())?
         .filter_map(|item| {
             let path = item.ok()?.path();
             Some((hash_of(&path)?, path))
@@ -1005,9 +1055,9 @@ pub(crate) fn list(root: &Path) -> Result<Vec<Entry>> {
 pub(crate) enum Target<'a> {
     /// すべて（読めない状態も作り直す）。
     All,
-    /// 状態に残した設定名（大文字小文字を無視）。`<user>` で残ったものは設定名では選べない。
-    Account(&'a str),
-    /// X のユーザー名（大文字小文字を無視）。
+    /// X のユーザー名（大文字小文字を無視）。設定名で指定されたときは、呼び出し側が設定ファイルから
+    /// ユーザー名を引いてここへ渡す（状態に残る設定名は `<user>` に伏せられ、別のアカウントとも重なりうるため、
+    /// 設定名では照合しない）。
     UserName(&'a str),
 }
 
@@ -1028,13 +1078,13 @@ pub(crate) struct Cleared {
 
 enum ClearOne {
     Cleared(Cleared),
-    /// 対象外（設定名が合わない・状態が無い）。
+    /// 対象外（状態が無い）。
     Skipped,
     /// 送信中でロックが取れない。
     Busy,
 }
 
-fn clear_one(dir: &Path, hash: &str, target: Target, now: u64) -> Result<ClearOne> {
+fn clear_one(dir: &Path, hash: &str, now: u64) -> Result<ClearOne> {
     let Lock::Held(_held) = lock(dir, hash)? else {
         return Ok(ClearOne::Busy);
     };
@@ -1049,11 +1099,6 @@ fn clear_one(dir: &Path, hash: &str, target: Target, now: u64) -> Result<ClearOn
         Loaded::Corrupt | Loaded::Newer => (State::new("<unknown>", now), true, None),
         Loaded::Fresh => return Ok(ClearOne::Skipped),
     };
-    if let Target::Account(name) = target
-        && !state.account.eq_ignore_ascii_case(name)
-    {
-        return Ok(ClearOne::Skipped);
-    }
     state.cooldown = None;
     state.in_flight = None;
     state.strikes = 0;
@@ -1081,7 +1126,7 @@ fn clear_at(root: &Path, target: Target, now: u64) -> Result<ClearReport> {
         if wanted.as_ref().is_some_and(|wanted| *wanted != hash) {
             continue;
         }
-        match clear_one(&dir, &hash, target, now)? {
+        match clear_one(&dir, &hash, now)? {
             ClearOne::Cleared(cleared) => report.cleared.push(cleared),
             ClearOne::Busy => report.busy.push(path),
             ClearOne::Skipped => {}
@@ -1185,36 +1230,19 @@ mod tests {
                 post_error("API_REJECTED", &["unknown"], json!({})),
                 Some(("min_interval", 5 * MIN)),
             ),
-            (post_error("API_REJECTED", &["api_key"], json!({})), None),
-            (post_error("API_REJECTED", &["credits"], json!({})), None),
-            // 投稿作成の段階の proxy だけの拒否は、中継が X へ送った後に切れたかもしれないので最小間隔。
+            // クリックも画像の送信もしていない失敗（`postAttempted: false`）は冷却に入れない。
             (
-                post_error("API_REJECTED", &["proxy"], json!({})),
-                Some(("min_interval", 5 * MIN)),
-            ),
-            (
-                post_error("API_REJECTED", &["proxy"], json!({"postAttempted":false})),
+                post_error("API_REJECTED", &["unknown"], json!({"postAttempted":false})),
                 None,
             ),
-            (
-                api_error(
-                    "API_REJECTED",
-                    json!({"stage":"image_upload","postAttempted":false,
-                        "rejectionReasons":["proxy"]}),
-                ),
-                None,
-            ),
+            // X の 401 は、分類（authentication）があっても冷却の規則には当たらないので、X の拒否として最小の冷却。
             (
                 post_error(
                     "API_HTTP_ERROR",
-                    &["unauthorized"],
-                    json!({"httpStatus":401}),
+                    &["authentication"],
+                    json!({"httpStatus":401,"xRejected":true}),
                 ),
-                None,
-            ),
-            (
-                post_error("API_HTTP_ERROR", &["credits"], json!({"httpStatus":402})),
-                None,
+                Some(("unclassified_rejection", 15 * MIN)),
             ),
             (
                 post_error("API_HTTP_ERROR", &["rate_limit"], json!({"httpStatus":429})),
@@ -1249,6 +1277,22 @@ mod tests {
                 ),
                 None,
             ),
+            // X へ画像を送れていないローカルの失敗（uploadAttempts 0）は冷却に入れない。
+            (
+                api_error(
+                    "IMAGE_UPLOAD_FAILED",
+                    json!({"stage":"image_upload","postAttempted":false,"uploadAttempts":0}),
+                ),
+                None,
+            ),
+            // 画像を送ってから止まったら、最小間隔だけ（strike なし）。
+            (
+                api_error(
+                    "BROWSER_UNEXPECTED_SCREEN",
+                    json!({"stage":"image_upload","postAttempted":false,"uploadAttempts":1}),
+                ),
+                Some(("min_interval", 5 * MIN)),
+            ),
         ];
         for (index, (result, expected)) in cases.iter().enumerate() {
             assert_eq!(outcome(result, 0), *expected, "case {index}");
@@ -1268,17 +1312,15 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_without_x_origin_is_fixed_and_not_a_strike() {
-        let provider = post_error("API_HTTP_ERROR", &["rate_limit"], json!({"httpStatus":429}));
-        let verdict = judge(&provider);
-        assert!(verdict.candidates.iter().all(|c| !c.strike));
-        assert_eq!(outcome(&provider, 5), Some(("rate_limit", 15 * MIN)));
+    fn rate_limit_is_always_a_strike() {
+        // 拒否は X からのものだけなので、rate_limit は常に strike（x.com の 429 は `xRejected: true`）。
         let from_x = post_error(
-            "API_REJECTED",
+            "API_HTTP_ERROR",
             &["rate_limit"],
-            json!({"xRejected":true,"xHttpStatus":429}),
+            json!({"httpStatus":429,"xRejected":true,"xHttpStatus":429}),
         );
         assert!(judge(&from_x).candidates.iter().any(|c| c.strike));
+        assert_eq!(outcome(&from_x, 2), Some(("rate_limit", 60 * MIN)));
     }
 
     #[test]
@@ -1382,6 +1424,33 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_guard_directory_is_refused_without_writing() {
+        let temp = Temp::new();
+        let real = temp.0.join("real");
+        let root = temp.0.join("state");
+        fs::create_dir_all(&real).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        storage::make_directory_link(&root.join(DIRECTORY), &real);
+        assert!(matches!(
+            acquire_user(&root, NOW),
+            Err(Refusal::Unavailable)
+        ));
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_safe_ancestor_alias_is_accepted_and_writes_to_the_real_folder() {
+        let temp = Temp::new();
+        let real = temp.0.join("real-parent");
+        let alias = temp.0.join("alias-parent");
+        fs::create_dir_all(real.join("state")).unwrap();
+        storage::make_directory_link(&alias, &real);
+        let guard = acquire_user(&alias.join("state"), NOW).ok().unwrap();
+        assert!(read_state(&real.join("state")).in_flight.is_some());
+        guard.release_at(NOW + 1);
+    }
+
+    #[test]
     fn success_starts_the_minimum_interval_and_expires() {
         let temp = Temp::new();
         let guard = acquire_user(&temp.0, NOW).ok().unwrap();
@@ -1396,6 +1465,27 @@ mod tests {
         assert_eq!(pause.reason, "min_interval");
         assert_eq!(pause.retry_after_seconds(), 5 * MIN - (3 * MIN - 2));
         assert!(acquire_user(&temp.0, NOW + 2 + 5 * MIN).is_ok());
+    }
+
+    #[test]
+    fn clearing_one_user_leaves_the_other_users_cooldown() {
+        // どちらの状態も設定名は `<user>`（伏せられている）。ユーザー名で選んだほうだけが解除される。
+        let temp = Temp::new();
+        let verdict = judge(&Ok(json!({})));
+        for user in ["first_user", "second_user"] {
+            let guard = acquire_at(&temp.0, user, "<user>", NOW, R).ok().unwrap();
+            guard.finish_at(&verdict, NOW + 1);
+        }
+        let report = clear_at(&temp.0, Target::UserName("second_user"), NOW + 2).unwrap();
+        assert_eq!(report.cleared.len(), 1);
+        let status_of = |user: &str| {
+            let hash = key_hash(user);
+            let entries = list_at(&temp.0, NOW + 3).unwrap();
+            let path = state_path(&temp.0.join(DIRECTORY), &hash);
+            entries.into_iter().find(|e| e.path == path).unwrap().status
+        };
+        assert_eq!(status_of("first_user"), Status::Paused);
+        assert_eq!(status_of("second_user"), Status::Clear);
     }
 
     #[test]
@@ -1461,10 +1551,10 @@ mod tests {
     }
 
     #[test]
-    fn provider_only_rejection_records_nothing() {
+    fn failure_before_the_click_records_nothing() {
         let temp = Temp::new();
         let guard = acquire_user(&temp.0, NOW).ok().unwrap();
-        let rejection = post_error("API_REJECTED", &["credits"], json!({}));
+        let rejection = post_error("API_REJECTED", &["unknown"], json!({"postAttempted":false}));
         assert!(guard.finish_at(&judge(&rejection), NOW + 1).is_none());
         let state = read_state(&temp.0);
         assert!(state.cooldown.is_none() && state.last_attempt_at.is_none());
@@ -1548,14 +1638,13 @@ mod tests {
         assert_eq!(paused[0].reason.as_deref(), Some("min_interval"));
         assert_eq!(paused[0].remaining_secs, 5 * MIN - 1);
         assert_eq!(paused[0].account.as_deref(), Some("main"));
-        let none = clear_at(&temp.0, Target::Account("other"), NOW + 3).unwrap();
-        assert!(none.cleared.is_empty());
-        let by_name = clear_at(&temp.0, Target::Account("MAIN"), NOW + 3).unwrap();
-        assert_eq!(by_name.cleared.len(), 1);
-        assert!(by_name.cleared[0].was_paused);
+        let wrong = clear_at(&temp.0, Target::UserName("someone_else"), NOW + 3).unwrap();
+        assert!(wrong.cleared.is_empty() && wrong.busy.is_empty());
+        assert_eq!(list_at(&temp.0, NOW + 3).unwrap()[0].status, Status::Paused);
+        let by_user = clear_at(&temp.0, Target::UserName(" some_USER "), NOW + 3).unwrap();
+        assert_eq!(by_user.cleared.len(), 1);
+        assert!(by_user.cleared[0].was_paused);
         assert_eq!(list_at(&temp.0, NOW + 4).unwrap()[0].status, Status::Clear);
         assert!(acquire_user(&temp.0, NOW + 4).is_ok());
-        let wrong = clear_at(&temp.0, Target::UserName("someone_else"), NOW + 5).unwrap();
-        assert!(wrong.cleared.is_empty() && wrong.busy.is_empty());
     }
 }

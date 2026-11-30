@@ -6,7 +6,7 @@ name: Distribution
 #
 # job の構成:
 # - guard   : タグの形・軽量タグ・main の祖先・Cargo.toml の版との一致を確かめる。Environment なし・Secrets なし。windows と velopack の前提。
-# - unix    : macOS（GitHub 提供の macos-latest）と Linux x86_64・aarch64 の検証・ビルド・非公開R2（plumivox-artifacts）への保存。
+# - unix    : macOS（GitHub 提供の macos-latest）の検証・ビルド・非公開R2（plumivox-artifacts）への保存。
 #             Environment を付けず、署名用 Secrets は届かない。
 # - windows : Windows x64 の検証・ビルド・Sigilune 署名・非公開R2への保存。Environment `release`（版タグ限定）。
 # - velopack: windows の成功後に Windows の Setup（Velopack）を梱包・署名し、公開R2（plumivox-updates）の
@@ -16,8 +16,7 @@ name: Distribution
 # - Sigilune は同じ TOTP 時間枠の並行ログインを Certum が拒否する。windows と velopack の署名が重ならないよう
 #   velopack を needs: windows で直列にし、windows の test-e2e が成功した後でだけ配信へ進める。
 # - workflow_run は既定ブランチの ref で動き、版タグ限定の Environment に拒否されるため使わない。
-# - main の手動起動（workflow_dispatch）は unix の macOS と Linux の非公開成果物だけを作る
-#   （Linux 用 VPS 実行物を main で作る経路を残すため）。windows と velopack は版タグ以外では動かない。
+# - main の手動起動（workflow_dispatch）は unix の macOS の非公開成果物だけを作る。windows と velopack は版タグ以外では動かない。
 # - 公開済みの版を同じ v<版> で再実行しても、版付きの成果物は新規作成のみで照合に失敗するため、
 #   公開バケットは何も変わらない（docs/distribution.md）。
 # - CI の手順は Rust（cargo xtask）で行い、PowerShell スクリプトを使わない（AGENTS.md）。
@@ -82,10 +81,6 @@ jobs:
         include:
           - os: macos-latest
             target: macos-arm64
-          - os: ubuntu-26.04
-            target: vps-linux-x86_64
-          - os: ubuntu-26.04-arm
-            target: vps-linux-aarch64
     # 公開リポジトリなので全 OS を GitHub 提供ランナーで動かす（macOS は Apple Silicon の macos-latest）。
     runs-on: ${{ matrix.os }}
     # Environment は付けない。署名用 Secrets（SIGILUNE_*）はこの job へ配送されない。
@@ -165,31 +160,12 @@ jobs:
         run: rustup toolchain install --no-self-update
       - name: Install distribution targets
         run: cargo xtask ci-install-targets
-      - name: Prepare dedicated macOS test Keychain
-        if: runner.os == 'macOS'
-        run: cargo xtask ci-keychain-prepare
       - name: Fetch locked dependencies
         run: cargo fetch --locked
       - name: Check sources and development tools
-        if: runner.os != 'Linux'
         run: cargo xtask check
       - name: Run native and setup E2E tests
-        if: runner.os != 'Linux'
         run: cargo xtask test-e2e
-      - name: Update Linux package index
-        if: runner.os == 'Linux'
-        run: sudo apt-get update
-      - name: Install real SSH validation tools
-        if: runner.os == 'Linux'
-        # mv --exchange（coreutils 9.5以降）をBash経路の安全確認が要求するため、24.04（9.4）ではなく26.04を使う。
-        run: sudo apt-get install --yes openssh-server attr acl e2fsprogs
-      - name: Run VPS installer unit, CLI, and real sshd tests
-        if: runner.os == 'Linux'
-        run: cargo xtask ci-vps-test
-      - name: Clean up and verify dedicated macOS test Keychain
-        if: always() && runner.os == 'macOS' && env.PLUMIVOX_TEST_KEYCHAIN != ''
-        shell: rustup run stable ./plumivox-ci-cleanup.exe ci-keychain-cleanup {0}
-        run: cleanup
       - name: Build distribution executable without test fixtures
         run: cargo xtask ci-distribution-build
       - name: Upload immutable artifacts to R2

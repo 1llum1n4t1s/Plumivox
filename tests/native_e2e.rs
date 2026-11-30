@@ -1,42 +1,18 @@
+mod native_suite_cases;
 mod support;
 use anyhow::{Context, ensure};
 use serde_json::{Value, json};
-use std::{
-    fs,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
-use support::{HttpServer, McpClient, Result, Suite, json_response, raw_response};
+use std::fs;
+use support::{McpClient, Result, Suite};
 
+// 旧設定（`twitterapi_io` 節）に残る秘密値。読まれず、応答・診断にも出ないことを確かめる。
 const KEY: &str = "synthetic-native-api-key-never-display";
 const COOKIE: &str = "synthetic-native-cookie-never-display";
-#[derive(Default)]
-struct State {
-    scenario: String,
-    trace: Vec<Value>,
-    next_post: u64,
-}
-fn tweet(id: &str) -> Value {
-    json!({"id":id,"text":"日本語 🫱🏻‍🫲🏽","createdAt":"2026-10-12T12:00:00Z","author":{"userName":"PublicUser","name":"Public User"},"url":format!("https://x.com/PublicUser/status/{id}")})
-}
-async fn call(
-    client: &McpClient,
-    state: &Arc<Mutex<State>>,
-    name: &str,
-    args: Value,
-    failure: bool,
-    offline: bool,
-) -> Result<Value> {
-    let before = state.lock().unwrap().trace.len();
+
+async fn call(client: &McpClient, name: &str, args: Value, failure: bool) -> Result<Value> {
     let raw = match client.call_tool(name, args).await {
         Ok(raw) => raw,
         Err(error) if failure && error.to_string().contains("JSON-RPC error -32602") => {
-            if offline {
-                ensure!(
-                    state.lock().unwrap().trace.len() == before,
-                    "Rejected input caused HTTP traffic"
-                );
-            }
             return Ok(json!({"error":{"code":"MCP_INVALID_PARAMS"}}));
         }
         Err(error) => return Err(error),
@@ -46,12 +22,6 @@ async fn call(
         !serialized.contains(KEY) && !serialized.contains(COOKIE),
         "Response exposed synthetic credentials"
     );
-    if offline {
-        ensure!(
-            state.lock().unwrap().trace.len() == before,
-            "Rejected input caused HTTP traffic"
-        );
-    }
     if raw.get("error").is_some() {
         ensure!(
             failure && raw["error"]["code"] == -32602,
@@ -88,68 +58,85 @@ async fn native_stdio_contract() -> Result<()> {
     let initial = config.to_string();
     let secrets = suite.output().join("synthetic-secrets.json");
     fs::write(&secrets, &initial)?;
-    let state = Arc::new(Mutex::new(State {
-        next_post: 900,
-        ..Default::default()
-    }));
-    let accepted = Arc::new(tokio::sync::Notify::new());
-    let closed = Arc::new(tokio::sync::Notify::new());
-    struct Closed(Arc<tokio::sync::Notify>);
-    impl Drop for Closed {
-        fn drop(&mut self) {
-            self.0.notify_one();
-        }
-    }
-    let (s, a, c) = (state.clone(), accepted.clone(), closed.clone());
-    let mut server = HttpServer::start(move |request| { let (s,a,c)=(s.clone(),a.clone(),c.clone()); async move {
-        let query: std::collections::BTreeMap<String,String> = url::form_urlencoded::parse(request.query.as_bytes()).into_owned().collect();
-        let body: Option<Value> = serde_json::from_slice(&request.body).ok();
-        let scenario = { let mut s=s.lock().unwrap(); s.trace.push(json!({"method":request.method,"path":request.path,"query":query,"authenticated":request.headers.get("x-api-key").and_then(|v|v.to_str().ok())==Some(KEY),"cookieHeaderPresent":request.headers.contains_key("cookie"),"postingPayloadValid":body.as_ref().is_some_and(|v|v["login_cookies"]==COOKIE && v["proxy"]=="http://127.0.0.1:8888" && v["tweet_text"].is_string())})); s.scenario.clone() };
-        if scenario=="cancel" { let _guard=Closed(c); a.notify_one(); std::future::pending::<()>().await; }
-        if scenario=="timeout" { tokio::time::sleep(Duration::from_secs(1)).await; }
-        if let Some(code)=scenario.strip_prefix("http").and_then(|v|v.parse::<u16>().ok()) { return Ok(json_response(code,json!({"message":COOKIE,"api_key":KEY}))); }
-        if scenario=="html" { return Ok(raw_response(200,format!("<html>{COOKIE}</html>").into_bytes())); }
-        if scenario=="jsonerror" { return Ok(json_response(200,json!({"status":"error","message":COOKIE}))); }
-        let path=request.path.as_str();
-        let value=if path.ends_with("/create_tweet_v2") { let mut s=s.lock().unwrap(); let id=s.next_post;s.next_post+=1;if scenario=="missing-id" {json!({"status":"success"})}else{json!({"status":"success","tweet_id":id.to_string()})} }
-        else if path.ends_with("/user/info") {json!({"data":{"id":"101","userName":"Reader"}})}
-        else if path.ends_with("/tweets") {json!({"tweets":[tweet("502")]})}
-        else if path.ends_with("/tweet/advanced_search") {let more=!query.contains_key("cursor");json!({"tweets":[tweet("603")],"has_next_page":more,"next_cursor":if more{"native-search-next"}else{""}})}
-        else if path.ends_with("/user/last_tweets") || path.ends_with("/user/tweet_timeline") {json!({"tweets":[tweet("501")],"has_next_page":false,"next_cursor":""})}
-        else if path.ends_with("/user/followings") {json!({"followings":[],"has_next_page":false,"next_cursor":""})}
-        else { return Ok(json_response(404,json!({"message":"Unhandled local fixture endpoint"}))); };
-        Ok(json_response(200,value))
-    }}).await?;
     let mut client = McpClient::spawn(&[
-        server.base_url.clone(),
         secrets.display().to_string(),
         suite.output().join("auth-state").display().to_string(),
-        "250".into(),
     ])
     .await?;
-    macro_rules! case { ($name:expr,$body:block) => {{ state.lock().unwrap().scenario.clear(); let result:Result<()> = async $body.await; suite.record($name,result); }}; }
+    macro_rules! case { ($name:expr,$body:block) => {{ let result:Result<()> = async $body.await; suite.record($name,result); }}; }
     macro_rules! call {
         ($name:expr,$args:expr) => {
-            call(&client, &state, $name, $args, false, false).await?
+            call(&client, $name, $args, false).await?
         };
-        ($name:expr,$args:expr,$fail:expr,$off:expr) => {
-            call(&client, &state, $name, $args, $fail, $off).await?
+        ($name:expr,$args:expr,$fail:expr) => {
+            call(&client, $name, $args, $fail).await?
         };
     }
     case!(
-        "List accounts preserves order, filters metadata and rereads without provider access",
+        "Evidence path containment distinguishes dot-prefixed children",
+        { native_suite_cases::containment(suite.output()) }
+    );
+    case!("MCP discovery", {
+        let tools = client.request("tools/list", json!({})).await?;
+        let mut names = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        ensure!(
+            names
+                == vec![
+                    "browser_action",
+                    "browser_snapshot",
+                    "check_session",
+                    "get_following_feed",
+                    "get_my_posts",
+                    "get_tweets",
+                    "list_accounts",
+                    "post_tweet",
+                    "search_tweets"
+                ]
+        );
+        Ok(())
+    });
+    case!("Account metadata without secrets", {
+        let v = call!("list_accounts", json!({}));
+        ensure!(v["accounts"].as_array().unwrap().len() == 2);
+        let r = v["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["account"] == "reading")
+            .unwrap();
+        // ブラウザのプロファイルが無いので未設定。旧方式の欄は出さない。
+        ensure!(r["postConfigured"] == false && r["browserProfile"] == "missing");
+        for retired in [
+            "readConfigured",
+            "loginConfigured",
+            "proxyMode",
+            "sessionSource",
+            "sessionAcquiredAt",
+        ] {
+            ensure!(r.get(retired).is_none(), "{retired} is still listed");
+        }
+        Ok(())
+    });
+    case!(
+        "List accounts preserves order, filters metadata and rereads the configuration",
         {
             fs::write(&secrets,json!({"twitterapi_io":{"reading":config["twitterapi_io"]["reading"],"ignored":17,"default_account":{},"array":[],"posting":config["twitterapi_io"]["posting"]}}).to_string())?;
-            let checked:Result<()> = async {let data=call!("list_accounts",json!({}),false,true);ensure!(data["accounts"].as_array().unwrap().iter().map(|v|v["account"].as_str().unwrap()).collect::<Vec<_>>()==["reading","posting"]);ensure!(data["accounts"].as_array().unwrap().iter().all(|v|v["isDefault"]==false));
-        for account in ["ignored","array","default_account"] {ensure!(call!("get_tweets",json!({"account":account,"tweetIds":["502"]}),true,true)["error"]["code"]=="ACCOUNT_UNKNOWN");}
-        ensure!(call!("get_tweets",json!({"tweetIds":["502"]}),true,true)["error"]["code"]=="ACCOUNT_DEFAULT_INVALID");
+            let checked:Result<()> = async {let data=call!("list_accounts",json!({}));ensure!(data["accounts"].as_array().unwrap().iter().map(|v|v["account"].as_str().unwrap()).collect::<Vec<_>>()==["reading","posting"]);ensure!(data["accounts"].as_array().unwrap().iter().all(|v|v["isDefault"]==false));
+        for account in ["ignored","array","default_account"] {ensure!(call!("get_tweets",json!({"account":account,"tweetIds":["502"]}),true)["error"]["code"]=="ACCOUNT_UNKNOWN");}
+        ensure!(call!("get_tweets",json!({"tweetIds":["502"]}),true)["error"]["code"]=="ACCOUNT_DEFAULT_INVALID");
         fs::write(&secrets,json!({"twitterapi_io":{"ignored":false,"reading":config["twitterapi_io"]["reading"],"array":[]}}).to_string())?;
-        let data=call!("list_accounts",json!({}),false,true);ensure!(data["accounts"].as_array().unwrap().len()==1 && data["accounts"][0]["account"]=="reading" && data["accounts"][0]["isDefault"]==true);
-        ensure!(call!("post_tweet",json!({"text":"Read-only default"}),true,true)["error"]["code"]=="POSTING_UNAVAILABLE");Ok(())}.await;
+        let data=call!("list_accounts",json!({}));ensure!(data["accounts"].as_array().unwrap().len()==1 && data["accounts"][0]["account"]=="reading" && data["accounts"][0]["isDefault"]==true);
+        Ok(())}.await;
             fs::write(&secrets, &initial)?;
             checked?;
             ensure!(
-                call!("list_accounts", json!({}), false, true)["accounts"]
+                call!("list_accounts", json!({}))["accounts"]
                     .as_array()
                     .unwrap()
                     .iter()
@@ -173,66 +160,33 @@ async fn native_stdio_contract() -> Result<()> {
             json!({"account":"missing","tweetIds":["502"]}),
             "ACCOUNT_UNKNOWN",
         ),
-        (
-            "Read-only account cannot post",
-            "post_tweet",
-            json!({"account":"reading","text":"test"}),
-            "POSTING_UNAVAILABLE",
-        ),
     ] {
         case!(name, {
-            ensure!(call!(tool, args, true, true)["error"]["code"] == code);
+            ensure!(call!(tool, args, true)["error"]["code"] == code);
             Ok(())
         });
     }
-    // 空配列の拒否は api 側に同じ境界がないため native で維持する。
+    // 空配列の拒否は入力の境界の検査なので native で維持する。
     for ids in [json!([])] {
         case!(format!("Invalid lookup IDs {ids}"), {
             call!(
                 "get_tweets",
                 json!({"account":"reading","tweetIds":ids}),
-                true,
                 true
             );
             Ok(())
         });
     }
-    // 空白のみの本文は api 側に同じ境界がないため native で維持する。
+    // 空白のみの本文も入力の境界の検査なので native で維持する。
     for text in [String::from(" ")] {
         case!(
             format!("Invalid post text length {}", text.chars().count()),
             {
-                call!(
-                    "post_tweet",
-                    json!({"account":"posting","text":text}),
-                    true,
-                    true
-                );
+                call!("post_tweet", json!({"account":"posting","text":text}), true);
                 Ok(())
             }
         );
     }
-    case!("Search cursor continuation", {
-        let first = call!(
-            "search_tweets",
-            json!({"account":"reading","keyword":"needle"})
-        );
-        ensure!(first["nextCursor"].as_str().is_some_and(|v| !v.is_empty()));
-        call!(
-            "search_tweets",
-            json!({"account":"reading","keyword":"needle","cursor":first["nextCursor"]})
-        );
-        ensure!(
-            state.lock().unwrap().trace.last().unwrap()["query"]["cursor"] == "native-search-next"
-        );
-        call!(
-            "search_tweets",
-            json!({"account":"reading","keyword":"changed","cursor":first["nextCursor"]}),
-            true,
-            true
-        );
-        Ok(())
-    });
     for (name, value, invalid) in [
         (
             "Default account reread and explicit selection retained",
@@ -248,22 +202,20 @@ async fn native_stdio_contract() -> Result<()> {
         case!(name, {
             fs::write(&secrets, value.to_string())?;
             let checked: Result<()> = async {
-                let data = call!(
-                    "search_tweets",
-                    json!({"keyword":"needle"}),
-                    invalid,
-                    invalid
-                );
                 if invalid {
+                    let data = call!("search_tweets", json!({"keyword":"needle"}), true);
                     ensure!(data["error"]["code"] == "ACCOUNT_DEFAULT_INVALID");
                 } else {
-                    ensure!(data["account"] == "posting");
-                    call!(
-                        "post_tweet",
-                        json!({"account":"reading","text":"test"}),
-                        true,
-                        true
-                    );
+                    // 既定の再読込は一覧の isDefault で確かめる。
+                    let data = call!("list_accounts", json!({}));
+                    let defaults = data["accounts"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|a| a["isDefault"] == true)
+                        .map(|a| a["account"].clone())
+                        .collect::<Vec<_>>();
+                    ensure!(defaults == vec![json!("posting")]);
                 }
                 Ok(())
             }
@@ -276,10 +228,8 @@ async fn native_stdio_contract() -> Result<()> {
         fs::write(&secrets, "{invalid synthetic JSON")?;
         let r = call(
             &client,
-            &state,
             "get_tweets",
             json!({"account":"reading","tweetIds":["502"]}),
-            true,
             true,
         )
         .await;
@@ -288,68 +238,11 @@ async fn native_stdio_contract() -> Result<()> {
         ensure!(r?["error"]["code"] == "CONFIG_UNAVAILABLE");
         Ok(())
     });
-    for mode in [
-        "http401",
-        "http429",
-        "http500",
-        "http502",
-        "http503",
-        "http504",
-        "html",
-        "jsonerror",
-        "timeout",
-    ] {
-        case!(
-            format!("Safe provider failure without read retry: {mode}"),
-            {
-                state.lock().unwrap().scenario = mode.into();
-                let n = state.lock().unwrap().trace.len();
-                call!(
-                    "get_tweets",
-                    json!({"account":"reading","tweetIds":["502"]}),
-                    true,
-                    false
-                );
-                ensure!(state.lock().unwrap().trace.len() == n + 1);
-                Ok(())
-            }
-        );
-    }
-    for mode in ["http502", "missing-id", "timeout"] {
-        case!(format!("Uncertain post is not resent: {mode}"), {
-            state.lock().unwrap().scenario = mode.into();
-            let n = state.lock().unwrap().trace.len();
-            call!(
-                "post_tweet",
-                json!({"account":"posting","text":"test"}),
-                true,
-                false
-            );
-            ensure!(state.lock().unwrap().trace.len() == n + 1);
-            Ok(())
-        });
-    }
-    case!("Cancellation reaches actual request and does not resend", {
-        state.lock().unwrap().scenario = "cancel".into();
-        let n = state.lock().unwrap().trace.len();
-        let pending=client.start_request("tools/call",json!({"name":"search_tweets","arguments":{"account":"reading","keyword":"needle"}})).await?;
-        tokio::time::timeout(Duration::from_secs(3), accepted.notified()).await?;
-        client.cancel(pending.id).await?;
-        tokio::time::timeout(Duration::from_secs(2), closed.notified()).await?;
-        state.lock().unwrap().scenario.clear();
-        call!(
-            "get_tweets",
-            json!({"account":"reading","tweetIds":["502"]})
-        );
-        ensure!(state.lock().unwrap().trace.len() == n + 2);
-        Ok(())
-    });
     // closeでstderr readerのEOFまで回収してから、末尾を含む診断を検査する。
     let shutdown = client.close().await;
     let diagnostics = client.stderr();
-    let provider_shutdown = server.close().await;
     let mut transport_diagnostics = Vec::new();
-    case!("Wire authentication and sanitized diagnostics", {
+    case!("Sanitized diagnostics and transport shutdown", {
         let mut transport_failures = Vec::new();
         for (mode, expected_error) in [
             ("--stderr-after-eof", None),
@@ -375,14 +268,12 @@ async fn native_stdio_contract() -> Result<()> {
             let result: Result<()> = async {
                 // spawnはinitialize完了まで待つ。起動失敗を終了時の拒否の代用にしない。
                 let mut transport = McpClient::spawn(&[
-                    server.base_url.clone(),
                     secrets.display().to_string(),
                     suite
                         .output()
                         .join(mode.trim_start_matches('-'))
                         .display()
                         .to_string(),
-                    "250".into(),
                     mode.into(),
                 ])
                 .await
@@ -429,20 +320,7 @@ async fn native_stdio_contract() -> Result<()> {
         );
         ensure!(!diagnostics.contains(KEY) && !diagnostics.contains(COOKIE));
         shutdown?;
-        provider_shutdown?;
-        let s = state.lock().unwrap();
-        ensure!(
-            !s.trace.is_empty()
-                && s.trace
-                    .iter()
-                    .all(|v| v["authenticated"] == true && v["cookieHeaderPresent"] == false)
-        );
-        ensure!(
-            s.trace
-                .iter()
-                .filter(|v| v["path"].as_str().unwrap().ends_with("/create_tweet_v2"))
-                .all(|v| v["method"] == "POST" && v["postingPayloadValid"] == true)
-        );
+        // 設定ファイルは読むだけで、書き換えない。
         ensure!(fs::read_to_string(&secrets)? == initial);
         Ok(())
     });
@@ -450,6 +328,5 @@ async fn native_stdio_contract() -> Result<()> {
         "diagnostics.json",
         &json!({"stderr":diagnostics,"transport":transport_diagnostics}),
     )?;
-    suite.write_json("http-trace.json", &json!(state.lock().unwrap().trace))?;
     suite.finish()
 }

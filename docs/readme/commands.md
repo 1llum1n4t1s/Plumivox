@@ -1,25 +1,30 @@
-# Plugin installation and update commands
+# Command-line options
 
-Use this method on macOS (Apple Silicon) until Setup distribution starts. It also continues to work on Windows.
+The options of `plumivox.exe` (`plumivox` on macOS). Without options, a terminal launch of the Setup installation shows the getting-started guide; otherwise the stdio MCP server runs.
 
-Install from the latest commit on `main` of the GitHub repository. It does not reference your development clone and is not pinned to a tag or commit SHA.
+| Option | Purpose |
+| --- | --- |
+| `--stdio` | Run the stdio MCP server (used by Claude Code and Codex) |
+| `--setup [options]` | Register an X account (setting name, default account, X user name) interactively |
+| `--login [--account NAME]` | Open Chrome with the account's dedicated profile so you can sign in to X by hand (waits until you close the window; on macOS, until you quit Chrome with Cmd+Q) |
+| `--post-guard status` or `clear [--account NAME \| --user NAME]` | Check and clear the posting pause |
+| `--rejection-log on [--days N] \| off \| status \| show \| clear` | Time-limited local log of redacted X rejection text (off by default) |
+| `--update-apply` | Apply a downloaded update when no other Plumivox process is running (run at logon) |
+| `--uninstall-setup [--apply]` | Remove the Setup installation's registrations (check the plan first, then add `--apply`) |
+| `--version` | Show the version |
+| `--help` | Show the usage in your language |
 
-```powershell
-codex plugin marketplace add https://github.com/1llum1n4t1s/Plumivox.git --ref main
-codex plugin add plumivox@plumivox-local
-```
+Options of `--setup`:
 
-`plumivox-local` is the marketplace identifier. The source is the GitHub URL above. Because it bundles `dist/plumivox.exe` for Windows x64 and `dist/plumivox` (ARM64) for Apple Silicon Macs, you do not need to install dependencies or add MCP settings manually.
+| Option | Purpose |
+| --- | --- |
+| `--check` | Check the settings, the profile folder, and the Chrome location locally. Chrome is not started and there is no network access |
+| `--login` / `--no-login` | Sign in right after adding the account, or only show how (default: ask) |
+| `--settings-path <path>` | Use this settings file (an absolute path without links; the Setup install folder is refused) |
+| `--account <name>` | Setting name to add (default `main`) |
+| `--default-account <name>` | Default account to record when adding |
+| `--set-default-account <name>` | Change only the default account |
 
-Development CI stores artifacts verified on Windows and macOS in Cloudflare R2 and hands them over during release preparation. The [artifact storage and retrieval procedure](../distribution.md) is for developers. Plugin users do not need R2 settings or credentials, and installation and updates continue to come from GitHub `main`.
+Exit codes: `--login` returns 0 (signed in as the configured user), 1 (failed or not signed in), 2 (invalid arguments), 3 (a different account, or could not be verified). `--post-guard clear` needs an interactive terminal where you type the shown name (or `all`): 0 success, 1 storage error or a post in progress, 2 invalid arguments, not a terminal, or mismatched input. A setting whose name contains the X user name is saved as `<user>` and must be cleared with `--user`. `plumivox --post-guard`, `--rejection-log`, and the MCP server must share `PLUMIVOX_STATE_DIR`. The display language follows `PLUMIVOX_LANGUAGE` and then your OS (nine languages; MCP tool text stays in English).
 
-To update, fetch and install the latest state of `main`, then restart Codex to load it.
-
-```powershell
-codex plugin marketplace upgrade plumivox-local
-codex plugin list --marketplace plumivox-local --json
-```
-
-Check the version number shown under `installed` in the list. Do not run `add` again for an installed plugin after updating; restart Codex to load the new MCP server and skills.
-
-For how to register and update from GitHub, see the [Codex plugin documentation](https://developers.openai.com/plugins/build/plugins#add-a-marketplace-from-the-cli).
+Plumivox no longer has the managed-proxy options (`--proxy-daemon`, `--relay-log`, `--prepare-key`, `--private-key-path`, `--api-key`); they are rejected as unknown arguments.

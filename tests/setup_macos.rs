@@ -9,10 +9,13 @@ use std::{
     time::Instant,
 };
 
+/// 標準の PTY でセットアップを動かし、質問の文言が出るたびに答えを返す。
+/// `extra_args` は `--setup --settings-path <target>` の後ろに付ける引数、`env` は隔離の状態フォルダーと偽 Chrome。
 fn terminal_wizard(
     binary: &Path,
     target: &Path,
-    key: &Path,
+    extra_args: &[String],
+    env: &[(String, String)],
     answers: &[(String, String)],
 ) -> Result<(String, usize, std::process::ExitStatus)> {
     let (mut master, mut slave) = (-1, -1);
@@ -35,9 +38,7 @@ fn terminal_wizard(
     command
         .args(["--setup", "--settings-path"])
         .arg(target)
-        .arg("--private-key-path")
-        .arg(key)
-        .args(["--account", "wizard"]);
+        .args(extra_args);
     for name in [
         "PLUMIVOX_SECRETS_FILE",
         "PLUMIVOX_DEFAULT_ACCOUNT",
@@ -48,6 +49,7 @@ fn terminal_wizard(
     }
     // 質問文を日本語の期待値で照合するため、表示言語を固定する（OS・CI の言語に依存させない）。
     command.env("PLUMIVOX_LANGUAGE", "ja");
+    command.envs(env.iter().cloned());
     command
         .stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
@@ -124,23 +126,6 @@ fn terminal_wizard(
                 break;
             };
             pending.drain(..at + prompt.len());
-            if index >= 9 {
-                loop {
-                    ensure!(
-                        Instant::now() < deadline,
-                        "Secret prompt did not disable terminal echo"
-                    );
-                    let mut term = std::mem::MaybeUninit::<libc::termios>::uninit();
-                    ensure!(
-                        unsafe { libc::tcgetattr(master.as_raw_fd(), term.as_mut_ptr()) } == 0,
-                        "Cannot inspect PTY echo"
-                    );
-                    if unsafe { term.assume_init() }.c_lflag & libc::ECHO == 0 {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
             master.write_all(answer.as_bytes())?;
             master.write_all(b"\n")?;
             index += 1;
@@ -203,10 +188,15 @@ fn set_owned_file_mode(path: &Path, mode: u32) -> Result<()> {
     );
     Ok(())
 }
-async fn cli(args: &[String], expected: i32, secrets: &[String]) -> Result<String> {
+async fn cli(
+    args: &[String],
+    env: &[(String, String)],
+    expected: i32,
+    secrets: &[String],
+) -> Result<String> {
     let mut all = vec!["--setup".into()];
     all.extend_from_slice(args);
-    let out = execute(&binary(), &all, &[]).await?;
+    let out = execute(&binary(), &all, env).await?;
     let output = text(&out);
     no_leak(&output, secrets)?;
     ensure!(
@@ -218,86 +208,90 @@ async fn cli(args: &[String], expected: i32, secrets: &[String]) -> Result<Strin
 pub async fn run() -> Result<()> {
     let mut suite = Suite::new("PLUMIVOX_NATIVE_SETUP_E2E_OUTPUT_DIR", "native-setup-macos")?;
     private(suite.output())?;
-    let secrets = [
-        "setup-synthetic-api-never-display",
-        "setup-synthetic-email-never-display",
-        "setup-synthetic-password-never-display",
-        "setup-synthetic-proxy-never-display",
-    ]
-    .map(String::from)
-    .to_vec();
+    // 旧 API キー（旧 `twitterapi_io` の節にだけ入れる値）。新しい設定・出力へ写されないことを確かめる。
+    let secrets = ["setup-synthetic-api-never-display"]
+        .map(String::from)
+        .to_vec();
     for secret in &secrets {
         suite.add_secret(secret.clone());
     }
-    let key = suite.output().join("keys/plumivox_ed25519");
     let settings = suite.output().join("settings.json");
-    let fingerprint = format!("SHA256:{}", "A".repeat(43));
-    let profile = |user: &str| json!({"user_name":user,"api_key":secrets[0],"email":secrets[1],"password":secrets[2],"proxy_mode":"managed","proxy":format!("http://plumivox:{}@example.invalid:3128",secrets[3])});
-    let initial = json!({"unrelated":{"preserve":["keep",7]},"twitterapi_io":{"primary":profile("Primary"),"secondary":profile("Secondary"),"default_account":"primary"},"plumivox":{"managed_proxy":{"ssh_host":"example.invalid","ssh_user":"plumivox","ssh_port":22,"local_port":43128,"remote_port":43129,"private_key_file":key,"host_key_sha256":fingerprint}}});
+    // 偽 Chrome と隔離の状態フォルダー（渡さないと本物のプロファイルの場所に作ってしまう）。
+    let fake_chrome = env!("CARGO_BIN_EXE_plumivox-fake-chrome");
+    let state = suite.output().join("state");
+    let env_of = |state: &Path| -> Vec<(String, String)> {
+        vec![
+            ("PLUMIVOX_STATE_DIR".into(), state.display().to_string()),
+            ("PLUMIVOX_BROWSER_TEST_CHROME".into(), fake_chrome.into()),
+        ]
+    };
+    let legacy_profile = |user: &str| json!({"user_name":user,"api_key":secrets[0]});
+    let initial = json!({"unrelated":{"preserve":["keep",7]},"twitterapi_io":{"primary":legacy_profile("Primary"),"secondary":legacy_profile("Secondary"),"default_account":"primary"}});
     macro_rules! case {($name:expr,$body:block)=>{{let result:Result<()>=async $body.await;suite.record($name,result);}};}
-    case!("native-prepare-key-and-refuse-replacement", {
-        ensure!(
-            cli(
-                &[
-                    "--prepare-key".into(),
-                    "--private-key-path".into(),
-                    key.display().to_string()
-                ],
-                0,
-                &secrets
-            )
-            .await?
-            .contains("ssh-ed25519 ")
-        );
-        for path in [
-            key.parent().unwrap().to_path_buf(),
-            key.clone(),
-            key.with_extension("pub"),
-        ] {
-            private(&path)?;
-        }
-        let before = fs::read(&key)?;
-        let public = fs::read(key.with_extension("pub"))?;
-        ensure!(
-            cli(
-                &[
-                    "--prepare-key".into(),
-                    "--private-key-path".into(),
-                    key.display().to_string()
-                ],
-                1,
-                &secrets
-            )
-            .await?
-            .contains("KEY_EXISTS")
-        );
-        ensure!(fs::read(&key)? == before && fs::read(key.with_extension("pub"))? == public);
-        Ok(())
-    });
-    fs::write(&settings, initial.to_string())?;
-    set_owned_file_mode(&settings, 0o600)?;
-    case!("native-check-valid-settings-is-readonly", {
-        let before = fs::read(&settings)?;
-        ensure!(
+    case!(
+        "native-wizard-writes-x-accounts-creates-profile-and-asks-no-secrets",
+        {
+            let target = suite.output().join("wizard-settings.json");
+            let answers = vec![("Xユーザー名 (@なし): ".to_string(), "Wizard".to_string())];
+            let (program, terminal_target, environment) =
+                (binary(), target.clone(), env_of(&state));
+            let (transcript, answered, status) = tokio::task::spawn_blocking(move || {
+                terminal_wizard(
+                    &program,
+                    &terminal_target,
+                    &["--account".into(), "wizard".into(), "--no-login".into()],
+                    &environment,
+                    &answers,
+                )
+            })
+            .await??;
+            no_leak(&transcript, &secrets)?;
+            ensure!(answered == 1 && status.success(), "Wizard terminal failed");
+            for removed in [
+                "APIキー",
+                "Xパスワード",
+                "Xログインメール",
+                "2FA",
+                "VPSホスト",
+                "SSHユーザー",
+            ] {
+                ensure!(
+                    !transcript.contains(removed),
+                    "A removed credential or VPS prompt was shown: {removed}"
+                );
+            }
+            let doc = document(&target)?;
+            ensure!(
+                doc == json!({"x_accounts":{"wizard":{"user_name":"Wizard"},"default_account":"wizard"}}),
+                "Unexpected settings: {doc}"
+            );
+            private(&target)?;
+            ensure!(
+                fs::read_dir(state.join("browser"))?.count() == 1,
+                "The profile folder was not created"
+            );
+            let before = fs::read(&target)?;
             cli(
                 &[
                     "--check".into(),
                     "--settings-path".into(),
-                    settings.display().to_string(),
+                    target.display().to_string(),
                     "--account".into(),
-                    "primary".into()
+                    "wizard".into(),
                 ],
+                &env_of(&state),
                 0,
-                &secrets
+                &secrets,
             )
-            .await?
-            .contains("ネットワーク通信は実行していません")
-        );
-        ensure!(fs::read(&settings)? == before);
-        Ok(())
-    });
+            .await?;
+            ensure!(fs::read(&target)? == before);
+            Ok(())
+        }
+    );
+    fs::write(&settings, initial.to_string())?;
+    set_owned_file_mode(&settings, 0o600)?;
     case!(
-        "native-default-only-preserves-accounts-relay-and-unrelated-data",
+        "native-default-only-keeps-legacy-section-and-carries-names",
         {
             cli(
                 &[
@@ -306,13 +300,20 @@ pub async fn run() -> Result<()> {
                     "--set-default-account".into(),
                     "secondary".into(),
                 ],
+                &[],
                 0,
                 &secrets,
             )
             .await?;
-            let mut expected = initial.clone();
-            expected["twitterapi_io"]["default_account"] = json!("secondary");
-            ensure!(document(&settings)? == expected);
+            let doc = document(&settings)?;
+            // 旧節は書き換えず、`x_accounts` へ設定名・ユーザー名・既定のアカウントだけを引き継ぐ。
+            ensure!(
+                doc["twitterapi_io"] == initial["twitterapi_io"]
+                    && doc["unrelated"] == initial["unrelated"]
+                    && doc["x_accounts"]
+                        == json!({"primary":{"user_name":"Primary"},"secondary":{"user_name":"Secondary"},"default_account":"secondary"}),
+                "Unexpected settings: {doc}"
+            );
             private(&settings)?;
             let before = fs::read(&settings)?;
             ensure!(
@@ -323,6 +324,7 @@ pub async fn run() -> Result<()> {
                         "--set-default-account".into(),
                         "missing".into()
                     ],
+                    &[],
                     1,
                     &secrets
                 )
@@ -333,19 +335,19 @@ pub async fn run() -> Result<()> {
             Ok(())
         }
     );
-    case!("native-wizard-refuses-same-account-and-shared-relay", {
+    case!("native-wizard-refuses-same-account-name", {
         let before = fs::read(&settings)?;
-        for account in ["primary", "new_account"] {
+        for account in ["primary", "PRIMARY"] {
             ensure!(
                 cli(
                     &[
                         "--settings-path".into(),
                         settings.display().to_string(),
-                        "--private-key-path".into(),
-                        key.display().to_string(),
                         "--account".into(),
-                        account.into()
+                        account.into(),
+                        "--no-login".into()
                     ],
+                    &env_of(&state),
                     1,
                     &secrets
                 )
@@ -357,108 +359,90 @@ pub async fn run() -> Result<()> {
         Ok(())
     });
     case!(
-        "native-check-rejects-links-and-public-private-key-permissions",
+        "native-wizard-refuses-same-user-name-under-another-account",
         {
-            let linked = suite.output().join("linked-settings.json");
-            symlink(&settings, &linked)?;
-            ensure!(
-                cli(
-                    &[
-                        "--check".into(),
-                        "--settings-path".into(),
-                        linked.display().to_string(),
-                        "--account".into(),
-                        "primary".into()
-                    ],
-                    1,
-                    &secrets
+            let before = fs::read(&settings)?;
+            let answers = vec![("Xユーザー名 (@なし): ".to_string(), "@primary".to_string())];
+            let (program, target, environment) = (binary(), settings.clone(), env_of(&state));
+            let (transcript, _, status) = tokio::task::spawn_blocking(move || {
+                terminal_wizard(
+                    &program,
+                    &target,
+                    &["--account".into(), "another".into(), "--no-login".into()],
+                    &environment,
+                    &answers,
                 )
-                .await?
-                .contains("PATH_INVALID")
+            })
+            .await??;
+            ensure!(
+                !status.success() && transcript.contains("USER_DUPLICATE"),
+                "The duplicate user name was not refused: {transcript}"
             );
-            set_owned_file_mode(&key, 0o644)?;
-            let result = cli(
-                &[
-                    "--check".into(),
-                    "--settings-path".into(),
-                    settings.display().to_string(),
-                    "--account".into(),
-                    "primary".into(),
-                ],
-                1,
-                &secrets,
-            )
-            .await;
-            set_owned_file_mode(&key, 0o600)?;
-            ensure!(result?.contains("ACL_UNSAFE"));
+            ensure!(fs::read(&settings)? == before);
             Ok(())
         }
     );
     case!(
-        "native-wizard-registers-with-hidden-terminal-secrets-and-first-default",
+        "native-check-reports-duplicates-bad-default-profile-and-chrome",
         {
-            let target = suite.output().join("wizard-settings.json");
-            let answers = json!([
-                ["Xユーザー名 (@なし): ", "Wizard"],
-                ["VPSホスト名/IP: ", "example.invalid"],
-                ["SSHユーザー [plumivox]: ", ""],
-                ["SSHポート [22]: ", ""],
-                ["PC内部ポート [43128]: ", ""],
-                ["VPS内部ポート [43129]: ", ""],
-                ["コンソールで確認済みのSHA256指紋: ", fingerprint],
-                ["公開プロキシポート [3128]: ", ""],
-                ["プロキシユーザー [plumivox]: ", ""],
-                ["twitterapi.io APIキー: ", secrets[0]],
-                ["Xログインメール: ", secrets[1]],
-                ["Xパスワード: ", secrets[2]],
-                ["Base32の2FA秘密鍵 (未使用なら空欄): ", ""],
-                ["プロキシパスワード: ", secrets[3]]
-            ]);
-            // 標準PTYをRustで駆動し、回答を引数や平文ファイルへ保存しない。
-            let answers: Vec<(String, String)> = answers
-                .as_array()
-                .context("Missing answers")?
-                .iter()
-                .map(|row| {
-                    Ok((
-                        row[0].as_str().context("Missing prompt")?.into(),
-                        row[1].as_str().context("Missing answer")?.into(),
-                    ))
-                })
-                .collect::<Result<_>>()?;
-            let (program, terminal_target, terminal_key) = (binary(), target.clone(), key.clone());
-            let (transcript, answered, status) = tokio::task::spawn_blocking(move || {
-                terminal_wizard(&program, &terminal_target, &terminal_key, &answers)
-            })
-            .await??;
-            no_leak(&transcript, &secrets)?;
-            ensure!(answered == 14 && status.success(), "Wizard terminal failed");
-            let doc = document(&target)?;
-            ensure!(
-                doc["twitterapi_io"]["default_account"] == "wizard"
-                    && doc["twitterapi_io"]["wizard"]["api_key"] == secrets[0]
-                    && doc["twitterapi_io"]["wizard"]["password"] == secrets[2]
-            );
-            ensure!(
-                url::Url::parse(doc["twitterapi_io"]["wizard"]["proxy"].as_str().unwrap())?
-                    .password()
-                    == Some(secrets[3].as_str())
-            );
-            private(&target)?;
-            cli(
-                &[
+            let wizard = suite.output().join("wizard-settings.json");
+            let check = |target: &Path| -> Vec<String> {
+                vec![
                     "--check".into(),
                     "--settings-path".into(),
                     target.display().to_string(),
                     "--account".into(),
                     "wizard".into(),
-                ],
-                0,
-                &secrets,
-            )
-            .await?;
+                ]
+            };
+            let duplicate = suite.output().join("duplicate-users.json");
+            let mut doc = document(&wizard)?;
+            doc["x_accounts"]["twin"] = json!({"user_name":"@wizard"});
+            fs::write(&duplicate, doc.to_string())?;
+            set_owned_file_mode(&duplicate, 0o600)?;
+            let output = cli(&check(&duplicate), &env_of(&state), 1, &secrets).await?;
+            ensure!(output.contains("USER_DUPLICATE_IN_SETTINGS"), "{output}");
+            let bad_default = suite.output().join("bad-default.json");
+            let mut doc = document(&wizard)?;
+            doc["x_accounts"]["default_account"] = json!("missing");
+            fs::write(&bad_default, doc.to_string())?;
+            set_owned_file_mode(&bad_default, 0o600)?;
+            let output = cli(&check(&bad_default), &env_of(&state), 1, &secrets).await?;
+            ensure!(output.contains("DEFAULT_ACCOUNT_INVALID"), "{output}");
+            let empty = suite.output().join("empty-state");
+            let output = cli(&check(&wizard), &env_of(&empty), 1, &secrets).await?;
+            ensure!(output.contains("BROWSER_PROFILE_MISSING"), "{output}");
+            let mut no_chrome = env_of(&state);
+            no_chrome.retain(|(name, _)| name != "PLUMIVOX_BROWSER_TEST_CHROME");
+            no_chrome.push((
+                "PLUMIVOX_BROWSER_TEST_CHROME".into(),
+                suite.output().join("absent-chrome").display().to_string(),
+            ));
+            let output = cli(&check(&wizard), &no_chrome, 1, &secrets).await?;
+            ensure!(output.contains("BROWSER_UNAVAILABLE"), "{output}");
             Ok(())
         }
     );
+    case!("native-check-rejects-links", {
+        let linked = suite.output().join("linked-settings.json");
+        symlink(&settings, &linked)?;
+        ensure!(
+            cli(
+                &[
+                    "--check".into(),
+                    "--settings-path".into(),
+                    linked.display().to_string(),
+                    "--account".into(),
+                    "primary".into()
+                ],
+                &env_of(&state),
+                1,
+                &secrets
+            )
+            .await?
+            .contains("PATH_INVALID")
+        );
+        Ok(())
+    });
     suite.finish()
 }

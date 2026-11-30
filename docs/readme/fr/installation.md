@@ -1,62 +1,74 @@
 # Installation
 
-## Windows : installation avec Setup (recommandée)
+## Windows : installer avec Setup (recommandé)
 
-1. Téléchargez et exécutez [PlumivoxApp-win-Setup.exe](https://plumivox-updates.kagayoi.com/velopack/PlumivoxApp-win-Setup.exe). L'installation se fait par utilisateur et ne requiert pas de droits administrateur. Le Setup porte la signature de code de l'auteur (`Open Source Developer Yuichiro Shinozaki`).
-2. Plumivox est installé dans `%LOCALAPPDATA%\PlumivoxApp\current\plumivox.exe` et, si les CLI `claude` et `codex` se trouvent dans le PATH, le serveur MCP `plumivox` (argument `--stdio`) est enregistré automatiquement dans Claude Code (par utilisateur) et dans Codex. Si les CLI sont introuvables, installez-les ultérieurement : l'enregistrement aura lieu à la prochaine ouverture de session ou au lancement de Plumivox depuis le menu Démarrer.
-3. En suivant les indications affichées juste après l'installation, exécutez `"%LOCALAPPDATA%\PlumivoxApp\current\plumivox.exe" --setup` dans un terminal pour effectuer la [configuration initiale](../../../README.fr.md#configuration-initiale). Claude Code et Codex peuvent l'utiliser à partir d'une nouvelle session.
+1. Téléchargez et lancez [PlumivoxApp-win-Setup.exe](https://plumivox-updates.kagayoi.com/velopack/PlumivoxApp-win-Setup.exe). Il s'installe par utilisateur et ne nécessite pas de droits d'administrateur. Setup est signé numériquement par l'auteur (`Open Source Developer Yuichiro Shinozaki`).
+2. Il s'installe dans `%LOCALAPPDATA%\PlumivoxApp\current\plumivox.exe` et, si les CLI `claude` et `codex` sont dans le PATH, enregistre automatiquement le serveur MCP `plumivox` (argument `--stdio`) auprès de Claude Code (par utilisateur) et de Codex. Si les CLI n'ont pas été trouvées, installez-les plus tard ; l'enregistrement a lieu à votre prochaine ouverture de session ou lorsque vous lancez Plumivox depuis le menu Démarrer.
+3. Suivez les indications affichées à l'écran juste après l'installation : lancez `"%LOCALAPPDATA%\PlumivoxApp\current\plumivox.exe" --setup` dans un terminal pour terminer la [configuration initiale](initial-setup.md), qui comprend la connexion à X dans Chrome. Claude Code et Codex peuvent utiliser Plumivox dans les nouvelles sessions.
 
-Les mises à jour sont automatiques. Pendant que le MCP est en cours d'exécution, la nouvelle version est récupérée depuis R2 (`https://plumivox-updates.kagayoi.com/velopack/`), puis appliquée à l'ouverture de session sur l'ordinateur, uniquement lorsque Plumivox (MCP ou relais partagé) n'est pas en cours d'exécution. S'il est en cours d'exécution, l'application est reportée à la prochaine ouverture de session, sans arrêt forcé. Le signataire est vérifié avant l'application ; s'il ne correspond pas, la mise à jour n'est pas appliquée. Pour désactiver la mise à jour automatique, mettez `%LOCALAPPDATA%\Kagayoi\Plumivox\app-update\app-update.json` à `{"auto_update": false}`. Le journal de fonctionnement se trouve dans `app-update.log`, dans le même dossier.
+## Installer comme plugin (macOS / méthode héritée)
 
-Pour désinstaller, sélectionnez Plumivox dans la liste « Paramètres » → « Applications ». Seuls les enregistrements `plumivox` de Claude Code et de Codex qui pointent vers cette installation, ainsi que l'enregistrement de la mise à jour à l'ouverture de session, sont supprimés ; le dossier de données des paramètres et des sessions (`%LOCALAPPDATA%\Kagayoi\Plumivox`) est conservé. L'entrée `plumivox` de Toolport subsiste ; supprimez-la vous-même dans Toolport. Pour supprimer uniquement les enregistrements au préalable, vérifiez ce qui est prévu avec `plumivox.exe --uninstall-setup`, puis exécutez avec `--uninstall-setup --apply`.
+Utilisez cette méthode sous macOS (Apple Silicon) jusqu'au début de la distribution de Setup ; elle continue aussi de fonctionner sous Windows.
 
-Autres options de ligne de commande de `plumivox.exe` : `--setup` (configuration initiale), `--uninstall-setup` (supprimer les enregistrements) et `--rejection-log on|off|status|show|clear` (journal local à durée limitée des textes de refus masqués, désactivé par défaut ; voir [Journal local des refus](when-posting-or-authentication-fails.md#journal-local-des-refus)). Le journal subsiste après la désinstallation et se supprime avec `--rejection-log clear`. `--post-guard status|clear [--account NAME | --user NAME]` vérifie et lève la pause des publications (voir [Pause des publications](when-posting-or-authentication-fails.md#pause-des-publications)), et `--relay-log show` affiche le journal des événements du relais du proxy géré.
-
-Si vous migrez depuis le plugin (ci-dessous) : le Setup remplace l'enregistrement homonyme `plumivox` qui pointe vers le `dist` de l'ancien plugin ou un emplacement similaire par un enregistrement pointant vers l'emplacement d'installation. Le MCP fourni par le plugin lui-même (`plumivox@plumivox-local`) est un enregistrement distinct ; pour éviter de lancer Plumivox par deux voies, désactivez-le ou supprimez le plugin. Dans Codex, ajoutez le même `enabled = false` que dans [section Toolport](#utilisation-via-toolport) (ou supprimez le plugin) ; dans Claude Code, désactivez ou désinstallez le plugin depuis `/plugin`. Codex donne la priorité à l'enregistrement homonyme sur le MCP du plugin, donc tant que l'enregistrement du Setup existe, il ne devrait en lancer qu'un seul, mais Claude Code peut lancer les deux. Le Setup ne modifie jamais les paramètres de Codex ni de Claude Code ; si le plugin reste activé, il se contente d'avertir (dans le guide affiché au lancement de Plumivox, dans `app-update.log` et via `legacyPlugins` dans `app-update\setup-registration.json`). Les enregistrements Toolport ne sont pas non plus réécrits automatiquement ; si vous utilisez Toolport, vérifiez-le vous-même comme indiqué dans [section Toolport](#utilisation-via-toolport). En passant au Setup, remplacez la commande de `plumivox` dans Toolport par `%LOCALAPPDATA%\PlumivoxApp\current\plumivox.exe` (développé en chemin réel). Ne copiez pas l'exécutable ailleurs : une copie n'est jamais mise à jour. Même si Toolport fournit `plumivox` avec un autre exécutable, le Setup omet l'enregistrement direct et avertit (dans le guide et `app-update.log`, sans écrire la commande de Toolport). Une fois la commande redirigée vers le chemin ci-dessus, la vérification à chaque démarrage fait disparaître l'avertissement.
-
-## Installation par plugin (macOS, méthode historique)
-
-Sur macOS (Apple Silicon), utilisez cette méthode jusqu'au lancement de la distribution du Setup. Elle reste également utilisable sous Windows.
-
-L'installation se fait à partir du dernier commit de `main` du dépôt GitHub. Elle ne fait pas référence au clone de développement de l'utilisateur et n'est figée ni sur une étiquette ni sur un SHA de commit.
+Installez à partir du dernier commit de `main` du dépôt GitHub. Elle ne fait pas référence à votre clone de développement et n'est pas figée sur une étiquette ni sur un SHA de commit.
 
 ```powershell
 codex plugin marketplace add https://github.com/1llum1n4t1s/Plumivox.git --ref main
 codex plugin add plumivox@plumivox-local
 ```
 
-`plumivox-local` est l'identifiant de la marketplace. La source est l'URL GitHub ci-dessus. Comme `dist/plumivox.exe` pour Windows x64 et `dist/plumivox` (ARM64) pour Mac Apple Silicon sont inclus, l'utilisateur n'a ni dépendance à installer ni configuration MCP à ajouter manuellement.
+`plumivox-local` est l'identifiant de la place de marché. Comme le plugin embarque `dist/plumivox.exe` pour Windows x64 et `dist/plumivox` (ARM64) pour les Mac Apple Silicon, vous n'avez pas besoin d'installer des dépendances ni d'ajouter manuellement des réglages MCP. La CI de développement stocke les artefacts vérifiés dans Cloudflare R2 ; la [procédure de stockage et de récupération des artefacts](../../distribution.md) s'adresse aux développeurs, et les utilisateurs du plugin n'ont besoin d'aucun réglage R2.
 
-La CI de développement enregistre sur Cloudflare R2 les artefacts vérifiés sous Windows et macOS, puis les transmet lors de la préparation de la distribution. La [procédure d'enregistrement et de récupération des artefacts](../../distribution.md) s'adresse aux développeurs. Les utilisateurs du plugin n'ont besoin d'aucune configuration ni d'aucun identifiant R2 ; l'installation et la mise à jour continuent de se faire depuis `main` sur GitHub.
-
-Pour mettre à jour, récupérez et installez l'état le plus récent de `main`, puis redémarrez Codex pour le charger.
+Pour mettre à jour, récupérez l'état le plus récent de `main`, puis redémarrez Codex pour le charger. Vérifiez la version sous `installed` dans la liste ; n'exécutez pas `add` à nouveau pour un plugin déjà installé.
 
 ```powershell
 codex plugin marketplace upgrade plumivox-local
 codex plugin list --marketplace plumivox-local --json
 ```
 
-Vérifiez le numéro de version affiché dans `installed` de la liste. Pour un plugin déjà installé, n'exécutez pas à nouveau `add` après la mise à jour ; redémarrez Codex pour charger le nouveau MCP et les nouvelles skills.
+Pour savoir comment enregistrer et mettre à jour depuis GitHub, consultez la [documentation des plugins Codex](https://developers.openai.com/plugins/build/plugins#add-a-marketplace-from-the-cli).
 
-Pour la méthode d'enregistrement et de mise à jour qui suit GitHub, consultez la [documentation des plugins Codex](https://developers.openai.com/plugins/build/plugins#add-a-marketplace-from-the-cli).
+## Mises à jour et désinstallation (Setup Windows)
 
-## Utilisation via Toolport
+Les mises à jour sont automatiques. Tant que le serveur MCP est en cours d'exécution, il télécharge les nouvelles versions depuis R2 (`https://plumivox-updates.kagayoi.com/velopack/`) et les applique à l'ouverture de session de l'ordinateur, uniquement lorsque Plumivox n'est pas en cours d'exécution ; s'il l'est, la mise à jour attend la prochaine ouverture de session et rien n'est arrêté de force. Le signataire est vérifié avant l'application. Pour désactiver les mises à jour automatiques, définissez `%LOCALAPPDATA%\Kagayoi\Plumivox\app-update\app-update.json` sur `{"auto_update": false}`. L'activité est consignée dans `app-update.log`, dans le même dossier.
 
-Il est possible d'enregistrer uniquement le MCP dans Toolport. Plumivox ne modifie pas automatiquement l'enregistrement Toolport ; ajoutez ou modifiez donc le serveur stdio suivant selon votre méthode d'installation. N'indiquez ni le clone de développement ni un cache d'installation comportant un numéro de version.
+Pour désinstaller, sélectionnez Plumivox dans Paramètres > Applications. Cela supprime uniquement les enregistrements `plumivox` de Claude Code et de Codex qui pointent vers cette installation, ainsi que l'enregistrement de mise à jour à l'ouverture de session. Le dossier de données des réglages et des profils (`%LOCALAPPDATA%\Kagayoi\Plumivox`, qui comprend les profils Chrome dédiés) est conservé, de même que le serveur `plumivox` dans Toolport, que vous supprimez vous-même. Pour ne retirer que les enregistrements au préalable, vérifiez le plan avec `plumivox.exe --uninstall-setup` et exécutez-le avec `--uninstall-setup --apply`.
+
+## Migrer du plugin vers Setup
+
+Setup remplace un enregistrement `plumivox` du même nom qui pointe vers le `dist` de l'ancien plugin ou similaire par un enregistrement qui pointe vers l'emplacement d'installation. Le serveur MCP fourni par le plugin lui-même (`plumivox@plumivox-local`) est un enregistrement distinct ; pour éviter de démarrer Plumivox par deux voies, désactivez-le ou supprimez le plugin : dans Codex, ajoutez `enabled = false` comme indiqué ci-dessous (ou supprimez le plugin) ; dans Claude Code, désactivez-le ou désinstallez-le depuis `/plugin`. Codex donne la priorité à un enregistrement du même nom sur le MCP du plugin, mais Claude Code peut démarrer les deux.
+
+Setup ne modifie jamais les réglages de Codex ou de Claude Code ni les enregistrements de Toolport ; il se contente d'avertir (dans le guide affiché au lancement de Plumivox, dans `app-update.log`, et sous la forme `legacyPlugins` dans `app-update\setup-registration.json`).
+
+## Utiliser Plumivox via Toolport
+
+Vous pouvez enregistrer uniquement le serveur MCP dans Toolport. Plumivox ne modifie pas les enregistrements de Toolport ; ajoutez donc vous-même ce serveur stdio. N'utilisez pas un clone de développement ni un cache d'installation versionné.
 
 - Nom : `plumivox`
-- Commande : pour la version Setup sous Windows, `%LOCALAPPDATA%\PlumivoxApp\current\plumivox.exe` (indiquez `%LOCALAPPDATA%` développé en chemin réel ; le chemin de `current` ne change pas même lorsque son contenu est remplacé par une mise à jour). Pour la version plugin, vérifiez la racine récupérée de `plumivox-local` avec `codex plugin marketplace list`, puis utilisez `<racine récupérée>/dist/plumivox.exe` sous Windows et `<racine récupérée>/dist/plumivox` sous macOS
+- Commande : version Setup : `%LOCALAPPDATA%\PlumivoxApp\current\plumivox.exe` (développé ; `current` reste identique d'une mise à jour à l'autre ; ne copiez pas l'exécutable ailleurs, car une copie n'est jamais mise à jour). Version plugin : `<fetched root>/dist/plumivox.exe` (Windows) ou `<fetched root>/dist/plumivox` (macOS), où la racine est indiquée par `codex plugin marketplace list` pour `plumivox-local`
 - Arguments : `--stdio`
-- Répertoire de travail : le répertoire personnel de l'utilisateur
-- Délai d'expiration des requêtes : 300000 millisecondes (temps de connexion et de préparation du relais compris)
+- Répertoire de travail : votre répertoire personnel
+- Délai d'expiration des requêtes : 300000 millisecondes (les lectures dans le navigateur peuvent prendre du temps)
 
-Activez-le dans le profil Toolport utilisé par Codex, puis vérifiez les 11 outils avec `server="plumivox"` dans `toolport_search_tools`. Recherchez et appelez `list_accounts`, puis, une fois la configuration chargée, désactivez la connexion directe. Pour la version Setup, l'enregistrement direct est omis automatiquement si le client utilise déjà la passerelle Toolport et que `plumivox` est activé dans le profil utilisé (contrôlé par `mcp_registration` dans `app-update.json` : `auto` par défaut, `direct` ou `off` ; voir [Toolport configuration](../configuration.md)). Si vous ajoutez Toolport plus tard, retirez vous-même les enregistrements directs existants avec `codex mcp remove plumivox` et `claude mcp remove plumivox --scope user` ; le Setup ne les retire jamais de lui-même (une fois l'enregistrement effectué, il n'est pas refait automatiquement tant que vous ne réinstallez pas avec le Setup ; seuls les clients que le Setup a omis sont repris, par exemple si la passerelle Toolport disparaît plus tard du client, au prochain démarrage de Plumivox ou à la prochaine ouverture de session). La vérification ne dépend pas du système : elle suit la même règle sous Windows, macOS et Linux ; sur tout autre système, rien n'est vérifié et l'enregistrement direct est toujours effectué (la distribution du Setup elle-même ne concerne pour l'instant que Windows). Si Toolport fournit `plumivox` avec un autre exécutable (le `dist` d'un ancien plugin, une copie, etc.), l'enregistrement direct est aussi omis, `toolport-foreign` est noté et un avertissement est émis. Redirigez la commande de `plumivox` dans Toolport vers `%LOCALAPPDATA%\PlumivoxApp\current\plumivox.exe`. La vérification est refaite à chaque démarrage. Pour la version plugin, ajoutez ce qui suit au fichier de configuration utilisateur de Codex `config.toml`, en laissant le plugin lui-même activé afin de conserver la skill de configuration.
+Activez-le dans le profil Toolport utilisé par Codex, confirmez les 9 outils avec `toolport_search_tools` en utilisant `server="plumivox"`, appelez `list_accounts`, puis désactivez la connexion directe. Pour la version plugin, laissez le plugin activé pour sa skill de configuration et ajoutez ceci au `config.toml` de Codex, puis redémarrez Codex :
 
 ```toml
 [plugins."plumivox@plumivox-local".mcp_servers.plumivox]
 enabled = false
 ```
 
-Après le redémarrage de Codex, la connexion directe est désactivée. Par la suite, recherchez les outils dans Toolport et transmettez le nom réel de l'outil renvoyé à `toolport_call_tool`. La clé API, les cookies et les clés SSH sont lus depuis la configuration existante de Plumivox et ne sont pas transférés dans les arguments de Toolport.
+Pour mettre à jour la version plugin, désactivez d'abord `plumivox` dans Toolport afin que l'exécutable ne soit pas verrouillé, exécutez `codex plugin marketplace upgrade plumivox-local`, puis réactivez-le.
 
-Pour mettre à jour la version plugin, afin que l'exécutable ne reste pas verrouillé et puisse être remplacé, désactivez d'abord `plumivox` dans Toolport, exécutez ensuite `codex plugin marketplace upgrade plumivox-local` mentionné ci-dessus, puis réactivez-le pour charger le nouvel exécutable. Si la racine récupérée a changé, modifiez également la commande enregistrée. Aucune récupération Git ni installation de dépendances n'a lieu au démarrage.
+### Omettre l'enregistrement direct (version Setup)
+
+Pour chaque client (Claude Code `~/.claude.json`, Codex `~/.codex/config.toml`), Setup omet l'enregistrement direct uniquement lorsque la passerelle Toolport est enregistrée et existe, et que le registre Toolport contient, dans les profils de cette passerelle, un serveur activé dont le nom de fichier de `command` (sans distinction de casse, sans `.exe`) est `plumivox` et qui se lance avec `--stdio`. Lorsque cela ne peut pas être déterminé, Setup enregistre directement. Setup ne rajoute jamais les clients que vous avez retirés ni les serveurs que vous avez désactivés dans Toolport, et ne supprime jamais les enregistrements directs : si vous avez ajouté Toolport plus tard, supprimez-les avec `codex mcp remove plumivox` et `claude mcp remove plumivox --scope user`.
+
+Si ce serveur Toolport lance un exécutable différent de celui de ce Setup (un ancien `dist` de plugin, une copie, etc.), Setup omet quand même l'enregistrement direct, mais avertit dans le guide de lancement et dans `app-update.log`. Faites pointer la commande vers `%LOCALAPPDATA%\PlumivoxApp\current\plumivox.exe` ; l'avertissement disparaît au prochain démarrage. Pour Codex, c'est l'enregistrement direct qui supprime le MCP de l'ancien plugin ; donc, si Setup l'omet et que l'ancien plugin est toujours activé, Plumivox peut démarrer deux fois ; désactivez ou supprimez le plugin.
+
+Définissez `mcp_registration` dans `app-update\app-update.json` du dossier de données :
+
+| Valeur | Comportement |
+|---|---|
+| `auto` (par défaut) | Omet l'enregistrement lorsque Toolport fournit Plumivox. |
+| `direct` | Enregistre toujours directement. |
+| `off` | N'ajoute jamais d'enregistrement automatiquement ; la désinstallation les supprime toujours. |

@@ -89,12 +89,7 @@ async fn selected(
     }
     if let Some(path) = explicit {
         McpClient::spawn_with_env(
-            &[
-                "http://127.0.0.1:1".into(),
-                path.display().to_string(),
-                state.display().to_string(),
-                "250".into(),
-            ],
+            &[path.display().to_string(), state.display().to_string()],
             &env,
         )
         .await

@@ -1,14 +1,14 @@
 # 拒否理由の分類
 
-[api-reference.md](api-reference.md) の詳細。`src/api_rejection.rs`は提供元の拒否応答を、生のmessage・code・request IDを返さず固定名の分類（rejectionReasons）だけへ変換する。
+[api-reference.md](api-reference.md) の詳細。`src/api_rejection.rs`は、ブラウザが受け取ったX自身の応答（`CreateTweet`と`upload.x.com`）の拒否を、生のmessage・code・request IDを返さず固定名の分類（`rejectionReasons`）だけへ変換する。文面の一致では分類せず、数字のコードとHTTP状態だけから付ける。
 
 ## 分類名
 
-`api_key`・`authentication`・`account_locked`・`account_suspended`・`rate_limit`・`credits`・`proxy`・`media`・`duplicate`・`upstream_timeout`・`upstream_unavailable`・`automation_suspected`・`daily_limit`・`text_too_long`・`session_mismatch`・`post_id_missing`。最後の5つは公知の文面に基づく候補で、提供元がその形で返す保証は未確認である。`post_id_missing`は投稿が作成された可能性があるため再送せず、利用者が照合する。
+`automation_suspected`・`daily_limit`・`rate_limit`・`account_locked`・`account_suspended`・`authentication`・`session_mismatch`・`duplicate`・`text_too_long`・`media`・`unknown`。数字のコードの対応は慣例に基づく候補で、実際のXがその形で返す保証は未確認である。投稿IDが確認できない結果は、分類ではなく`POST_UNCERTAIN`で表し、投稿が作成された可能性があるため再送せず、利用者が照合する（冷却ガードと`nextStep`は旧来の名前`post_id_missing`も`POST_UNCERTAIN`と同じに扱うが、今のコードは付けない）。
 
 ## Xのコードの読み取り
 
-2xxで`status:"error"`（または`failed`・`success:false`）の本文からは、文面の部分一致に加え、最上位の`code`・`errors[].code`（整数か6桁以下の数字の文字列）と`x_status`を読み、次の表の分類を和集合で足す。
+X自身の応答の本文（`CreateTweet`は2xxで`errors[]`があるものと4xx、`upload.x.com`は拒否と判定されたもの）から、最上位の`code`と`errors[].code`（整数か6桁以下の数字の文字列。8件まで）を読み、次の表で分類する。ブラウザ経由ではXの本文は全てX自身のものなので、HTTP状態が4xxの本文のコードも読む。
 
 | コード | 分類 |
 | --- | --- |
@@ -23,8 +23,8 @@
 | 89・353 | `session_mismatch` |
 | 324 | `media` |
 
-提供元が明記するのは226だけで、他は慣例に基づく候補である。コードか`x_status`由来の分類があれば`rejectionReasonSource`は`provider_code`。`x_status`が429・401で他に分類がなければ`rate_limit`・`authentication`とする。HTTPの非2xxの本文の整数は提供元自身のコードかもしれないので読まず、分類はHTTP状態だけから付ける。
+コードによる分類が1つでもあれば`rejectionReasonSource`は`x_code`、無ければHTTP状態から付け（429は`rate_limit`、401は`authentication`、それ以外は`unknown`）`x_http_status`とする。Xの応答の文面（`message`）は分類に使わない。
 
 ## 応答に足す欄
 
-表にあるコードの`xErrorCode`（最初の1つ）、100〜599の`x_status`の`xHttpStatus`、それらか表にない数字のコードがあるときの`xRejected: true`だけを足す。表にない生のコードは応答に出さず、拒否記録の`provider_codes`にだけ残す。`xRejected`は分類できないXの拒否も冷却ガードが扱えるようにするための印である。拒否文面を[記録](rejection-log.md)したときだけ`rejectionTextRecorded: true`を足し、文面自体は返さない。
+`xHttpStatus`（Xの応答のHTTP状態）、表にあるコードの`xErrorCode`（最初の1つ）、そして`xRejected: true`を、Xが返した拒否には必ず足す。`xRejected`は、分類が`unknown`でもXが拒否した事実を冷却ガードが扱えるようにするための印である。表にない生のコードは応答に出さず、拒否記録の`xCodes`にだけ残す。拒否文面を[記録](rejection-log.md)したときだけ`rejectionTextRecorded: true`を足し、文面自体は返さない。`POST_UNCERTAIN`（5xx・応答なし・IDなしなど）はXが拒否したと言い切れないので、`xRejected`を付けない。

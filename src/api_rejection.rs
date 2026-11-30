@@ -1,139 +1,16 @@
-//! 提供元の拒否応答を、秘密値を含まない固定の診断候補へ変換する。
+//! X 自身の拒否応答（ブラウザが観測した `CreateTweet` など）を、固定の診断候補へ変換する。
 use regex::{Captures, Regex};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
-// 生のmessage・任意のcode・request IDは、MCP応答・標準出力・診断へ返さない。
-// 利用者が期限付きで有効にしたときだけ、伏字処理した文面を本人限定の
-// ローカルファイルへ記録する（rejection_log）。生の文面は保存しない。
-// details() は従来どおり分類名だけを返す。
-const MESSAGE_RULES: &[(&str, &[&str])] = &[
-    (
-        "api_key",
-        &[
-            "invalid api key",
-            "api key is invalid",
-            "api key required",
-            "missing api key",
-        ],
-    ),
-    (
-        "authentication",
-        &[
-            "invalid login cookies",
-            "login cookies expired",
-            "cookie has expired",
-            "cookies have expired",
-            "invalid cookie",
-            "could not authenticate you",
-            "authentication failed",
-            "not authenticated",
-            "login failed",
-        ],
-    ),
-    (
-        "account_locked",
-        &[
-            "account is locked",
-            "account has been locked",
-            "temporarily locked",
-        ],
-    ),
-    (
-        "account_suspended",
-        &["account is suspended", "account has been suspended"],
-    ),
-    ("rate_limit", &["rate limit exceeded", "too many requests"]),
-    (
-        "credits",
-        &[
-            "insufficient credits",
-            "insufficient balance",
-            "not enough credits",
-            "credits is not enough",
-        ],
-    ),
-    (
-        "proxy",
-        &[
-            "proxy authentication failed",
-            "proxy connection failed",
-            "failed to connect to proxy",
-            "cannot connect to proxy",
-            "proxyerror",
-            "proxy error",
-            "proxyconnecterror",
-            "proxy tunnel failed",
-        ],
-    ),
-    (
-        "media",
-        &[
-            "invalid media",
-            "unsupported media",
-            "media type is not supported",
-            "image too large",
-            "media is too large",
-            "media file is invalid",
-        ],
-    ),
-    (
-        "duplicate",
-        &[
-            "duplicate tweet",
-            "duplicate content",
-            "status is a duplicate",
-            "tweet is a duplicate",
-        ],
-    ),
-    (
-        "upstream_timeout",
-        &[
-            "upstream timeout",
-            "upstream timed out",
-            "read timed out",
-            "connect timeout",
-            "connection timed out",
-            "operation timed out",
-        ],
-    ),
-    (
-        "upstream_unavailable",
-        &[
-            "upstream unavailable",
-            "service unavailable",
-            "bad gateway",
-            "internal server error",
-        ],
-    ),
-    // 以下は公知の文面に基づく候補で、提供元がこの形で返す保証は未確認。
-    ("automation_suspected", &["might be automated"]),
-    (
-        "daily_limit",
-        &["over daily status update limit", "daily limit for sending"],
-    ),
-    (
-        "text_too_long",
-        &[
-            "needs to be a bit shorter",
-            "tweet is too long",
-            "tweet text is too long",
-        ],
-    ),
-    (
-        "session_mismatch",
-        &["matching csrf cookie", "invalid or expired token"],
-    ),
-    // 投稿自体は作成された可能性がある。再送せず、利用者が照合する。
-    ("post_id_missing", &["could not extract tweet_id"]),
-];
+// 生のmessage・任意のcode・request IDは、MCP応答・標準出力・診断へ返さない。分類は数字のコードと
+// HTTP 状態だけから付ける。
 
 /// 数字のコードと、それが示す固定の分類。
-/// 提供元（TwitterAPI.io）のブログが明記しているのは 226（自動化の疑い）だけで、
-/// 他は X の v1.1／GraphQL の慣例に基づく。提供元経由で実際に出るかは未確認。
-/// 表にないコードは分類に使わず、MCP応答にも出さない（拒否記録の `provider_codes` にだけ残す）。
+/// 226（自動化の疑い）ほかは X の v1.1／GraphQL の慣例に基づく。ブラウザ経由で実際に出るかは未確認。
+/// 表にないコードは分類に使わず、MCP応答にも出さない。
 const CODE_REASONS: &[(u32, &str)] = &[
     (226, "automation_suspected"),
     (344, "daily_limit"),
@@ -170,110 +47,53 @@ fn parse_number(v: &Value) -> Option<u32> {
     number.filter(|c| *c <= 999_999)
 }
 
-/// 提供元が本文で返す、X 由来のHTTPステータス（`x_status`）。100〜599だけ受ける。
-fn read_x_status(body: &Value) -> Option<u16> {
-    parse_number(&body["x_status"])
-        .filter(|s| (100..=599).contains(s))
-        .and_then(|s| u16::try_from(s).ok())
-}
-
-/// 本文の文面から、固定の分類候補を付ける。
-fn message_reasons(body: &Value) -> Vec<&'static str> {
-    // 応答全体や資格情報フィールドを走査しない。対象フィールドも件数と
-    // UTF-8バイト数を制限し、巨大な生エラーの複製・解析を避ける。
-    let messages = [
-        &body["message"],
-        &body["msg"],
-        &body["error"],
-        &body["error"]["message"],
-    ]
-    .into_iter()
-    .chain(
-        body["errors"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .take(8)
-            .map(|e| &e["message"]),
-    )
-    .filter_map(Value::as_str)
-    .filter(|s| s.len() <= 4096)
-    .map(str::to_ascii_lowercase)
-    .collect::<Vec<_>>();
-    MESSAGE_RULES
-        .iter()
-        .filter(|(_, patterns)| {
-            messages
-                .iter()
-                .any(|message| patterns.iter().any(|pattern| message.contains(*pattern)))
-        })
-        .map(|(reason, _)| *reason)
+/// 本文の数字のコード（最上位の `code` と `errors[].code`。先頭 8 件まで）
+fn read_codes(body: &Value) -> Vec<u32> {
+    let errors = body["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(8)
+        .map(|e| &e["code"]);
+    std::iter::once(&body["code"])
+        .chain(errors)
+        .filter_map(parse_number)
         .collect()
 }
 
-/// 非2xxの本文はここでは読まない。固定分類は公開されたHTTPステータスの意味だけから付け、
-/// ストリーム停止・再試行条件を保つ（本文の文面は記録有効時にだけ別に読む）。
-fn status_reason(http_status: u16) -> &'static str {
-    match http_status {
-        400 => "invalid_request",
-        401 => "unauthorized",
-        402 => "credits",
-        403 => "forbidden",
-        404 => "endpoint_not_found",
-        429 => "rate_limit",
-        504 => "upstream_timeout",
-        500 | 502 | 503 => "upstream_unavailable",
-        _ => "unknown",
-    }
-}
-
-/// 拒否の分類を返す。`body` は2xxで拒否を示した本文だけ（非2xxは None）。
+/// X 自身の応答（ブラウザが観測した `CreateTweet` など）の拒否の詳細。
 ///
-/// 本文があるときは、文面の部分一致の分類と、数字のコード（最上位の `code`・`errors[].code`）・
-/// `x_status` 由来の分類の和集合を返す。コードか `x_status` 由来の分類が1つでもあれば
-/// `rejectionReasonSource` は `provider_code`。MCP応答に出すのは、表にあるコードの `xErrorCode`
-/// （最初の1つ）と `x_status` の `xHttpStatus` だけで、表にない生のコードは出さない。
-/// `xRejected: true` は、`x_status` か数字のコード（表にないものを含む）があり、
-/// 分類できなくても X 側の拒否と分かることを示す（冷却の判定用。`is_x_rejected` で読む）。
-pub(crate) fn details(http_status: u16, body: Option<&Value>) -> Value {
-    let Some(body) = body else {
-        return json!({"httpStatus":http_status,"rejectionReasons":[status_reason(http_status)],
-            "rejectionReasonSource":"http_status"});
-    };
-    let mut reasons = message_reasons(body);
-    let codes = read_codes(body);
-    let x_status = read_x_status(body);
-    let mut from_code = false;
+/// `http_status` は X の応答の HTTP 状態、`body` は応答本文（読めたときだけ）。分類は `errors[].code`
+/// （と最上位の `code`）の数字を `CODE_REASONS` で引いた結果と、HTTP 状態だけから付ける。X の文面
+/// （`message`）は読まない。コードで分類できなければ、429 は `rate_limit`、401 は `authentication`、
+/// それ以外は `unknown`。X が返した拒否なので、`xHttpStatus` と `xRejected: true` を必ず付ける
+/// （冷却の判定で、X が拒否した事実を分類できない場合も落とさないため）。
+pub(crate) fn x_details(http_status: u16, body: Option<&Value>) -> Value {
+    let codes = body.map(read_codes).unwrap_or_default();
+    let mut reasons: Vec<&str> = Vec::new();
     for reason in codes.iter().filter_map(|c| code_reason(*c)) {
-        from_code = true;
         if !reasons.contains(&reason) {
             reasons.push(reason);
         }
     }
-    if reasons.is_empty() {
-        let fallback = match x_status {
-            Some(429) => Some("rate_limit"),
-            Some(401) => Some("authentication"),
-            _ => None,
-        };
-        from_code |= fallback.is_some();
-        reasons.push(fallback.unwrap_or("unknown"));
+    let from_code = !reasons.is_empty();
+    if !from_code {
+        reasons.push(match http_status {
+            429 => "rate_limit",
+            401 => "authentication",
+            _ => "unknown",
+        });
     }
-    let mut out = json!({"httpStatus":http_status,"rejectionReasons":reasons,
-        "rejectionReasonSource":if from_code{"provider_code"}else{"provider_message"}});
+    let mut out = json!({"httpStatus":http_status,"xHttpStatus":http_status,"xRejected":true,
+        "rejectionReasons":reasons,
+        "rejectionReasonSource":if from_code{"x_code"}else{"x_http_status"}});
     if let Some(code) = codes.iter().find(|c| code_reason(**c).is_some()) {
         out["xErrorCode"] = json!(code);
-    }
-    if let Some(status) = x_status {
-        out["xHttpStatus"] = json!(status);
-    }
-    if x_status.is_some() || !codes.is_empty() {
-        out["xRejected"] = json!(true);
     }
     out
 }
 
-/// 分類はできなくても、X が拒否したと分かる応答か（`details` の `xRejected`）。
+/// 分類はできなくても、X が拒否したと分かる応答か（`x_details` の `xRejected`）。
 /// 分類（`rejectionReasons`）で足りない冷却の判定に使う。
 pub(crate) fn is_x_rejected(details: &Value) -> bool {
     details["xRejected"] == true
@@ -307,6 +127,10 @@ pub(crate) fn post_creation_next_step(code: &str, details: &Value) -> Option<&'s
     })
 }
 
+// ---- 拒否文面の伏字（利用者が CLI で期限付きに有効にしたときだけ、本人限定のローカルへ記録する） ----
+// 元は、ブラウザが受け取った CreateTweet・upload の応答の errors[].message（network::Observation の本文）。
+// 製品から X の内部 API は呼ばない。要求ヘッダー・Cookie・本文そのものは記録に入れない。
+
 const MAX_FIELD_BYTES: usize = 4096;
 const MAX_TEXT_CHARS: usize = 500;
 const MIN_KNOWN_CHARS: usize = 4;
@@ -316,16 +140,13 @@ const POST_TEXT: &str = "<post_text>";
 
 type Counts = BTreeMap<&'static str, u32>;
 
-/// 提供元の拒否応答から取り出した、伏字済みの記録用の欄。
+/// X の拒否応答から取り出した、伏字済みの記録用の欄。
 /// 生の文面は持たず、Debug は中身を出さない。
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RejectionCapture {
-    provider_status: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    provider_success: Option<bool>,
     body_keys: Vec<String>,
-    provider_codes: Vec<u32>,
+    x_codes: Vec<u32>,
     texts: Vec<CapturedText>,
     #[serde(skip_serializing_if = "Option::is_none")]
     text_dropped: Option<&'static str>,
@@ -350,6 +171,7 @@ struct Patterns {
     key_name: Regex,
     url: Regex,
     email: Regex,
+    phone: Regex,
     key_value: Regex,
     ipv4: Regex,
     host_port: Regex,
@@ -361,10 +183,14 @@ struct Patterns {
 static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
     let re = |p: &str| Regex::new(p).expect("static regex");
     Patterns {
-        placeholder: re(r"<(?:secret|post_text|url|email|host|user|token|n)>"),
+        placeholder: re(r"<(?:secret|post_text|url|email|phone|host|user|token|n)>"),
         key_name: re(r"^[a-z][a-z0-9_]{0,31}$"),
         url: re(r#"(?i)(?:https?://|www\.)[^\s<>"']+"#),
         email: re(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+"),
+        // 国番号付き・区切り付きの電話番号。区切りなしの長い数字は number が伏せる。
+        phone: re(
+            r"\+?[0-9]{1,3}[\s\-.]?\(?[0-9]{2,4}\)?[\s\-.][0-9]{3,4}(?:[\s\-.]?[0-9]{3,4})?\b",
+        ),
         key_value: re(
             r#"(?i)\b([\w-]*(?:cookie|token|ct0|bearer|authorization|password|secret|api_key|session|csrf)[\w-]*)["']?\s*[=:]\s*(?:bearer\s+)?["']?[^\s"',;<]+"#,
         ),
@@ -427,7 +253,17 @@ fn bump(counts: &mut Counts, kind: &'static str, n: u32) {
     }
 }
 
-/// 規則1: 制御文字と空白を1つの空白にまとめ、前後を削る。
+/// 全角の ASCII（U+FF01〜U+FF5E）を半角へ、ハイフン類（U+2010〜U+2015・U+2212）を `-` へ直す
+/// （NFKC 相当のうちパターンの取りこぼしに効く部分。依存を足さず文字数も変えない）。
+fn fold_width(c: char) -> char {
+    match c {
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+        _ => c,
+    }
+}
+
+/// 規則1: 制御文字と空白を1つの空白にまとめ、前後を削る。全角の英数字・記号は半角へ、ハイフン類は `-` へ直す。
 fn normalize(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut space = false;
@@ -439,7 +275,7 @@ fn normalize(s: &str) -> String {
                 out.push(' ');
             }
             space = false;
-            out.push(c);
+            out.push(fold_width(c));
         }
     }
     out
@@ -539,7 +375,7 @@ fn replace_counted(
     out
 }
 
-/// 規則4: パターンによる伏字。
+/// 規則4: パターンによる伏字（URL・メール・電話・鍵と値・ホスト・@ユーザー・トークン状・長い数字）。
 fn scrub_patterns(text: &str, counts: &mut Counts) -> String {
     let p = &*PATTERNS;
     let mut t = replace_counted(&p.url, text, "<url>", "url", counts);
@@ -547,6 +383,8 @@ fn scrub_patterns(text: &str, counts: &mut Counts) -> String {
     t = replace_counted(&p.key_value, &t, "${1}=<secret>", "key_value", counts);
     t = replace_counted(&p.ipv4, &t, "<host>", "host", counts);
     t = replace_counted(&p.host_port, &t, "<host>", "host", counts);
+    // 電話は IPv4・host:port の後（`192.168.10.200` の前半を電話と誤認しないため）。
+    t = replace_counted(&p.phone, &t, "<phone>", "phone", counts);
     t = replace_counted(&p.user, &t, "<user>", "user", counts);
     let mut n = 0u32;
     t = p
@@ -605,21 +443,8 @@ fn read_fields(body: &Value) -> Vec<(String, &str)> {
     out
 }
 
-fn read_codes(body: &Value) -> Vec<u32> {
-    let errors = body["errors"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(8)
-        .map(|e| &e["code"]);
-    std::iter::once(&body["code"])
-        .chain(errors)
-        .filter_map(parse_number)
-        .collect()
-}
-
-/// 応答本文から記録用の欄を取り出し、規則1〜6（既知の値→本文の断片→パターン→切り詰め→最後の検査）をこの順に行う。
-/// `known` には送信前に集めた全部の既知の値を渡す。
+/// X の応答本文から記録用の欄を取り出し、規則1〜6（正規化→既知の値→本文の断片→パターン→切り詰め→最後の検査）
+/// をこの順に行う。`known` には本人のユーザー名・表示名など既知の値を、`post_text` には投稿の本文を渡す。
 pub(crate) fn capture(body: &Value, known: &[&str], post_text: Option<&str>) -> RejectionCapture {
     let needles = Needles::new(known.iter().copied(), post_text);
     let mut redactions = Counts::new();
@@ -642,16 +467,6 @@ pub(crate) fn capture(body: &Value, known: &[&str], post_text: Option<&str>) -> 
         dropped |= verify(&mut entry, &needles);
         texts.push(entry);
     }
-    let provider_status = match body["status"]
-        .as_str()
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("error") => "error",
-        Some("failed") => "failed",
-        Some("success") => "success",
-        _ => "other",
-    };
     let body_keys = body
         .as_object()
         .into_iter()
@@ -661,10 +476,8 @@ pub(crate) fn capture(body: &Value, known: &[&str], post_text: Option<&str>) -> 
         .cloned()
         .collect();
     RejectionCapture {
-        provider_status,
-        provider_success: body["success"].as_bool(),
         body_keys,
-        provider_codes: read_codes(body),
+        x_codes: read_codes(body),
         texts,
         text_dropped: dropped.then_some("verification_failed"),
         redactions,
@@ -672,6 +485,11 @@ pub(crate) fn capture(body: &Value, known: &[&str], post_text: Option<&str>) -> 
 }
 
 impl RejectionCapture {
+    /// 記録する本文の欄が1つも無いか（記録する価値がない）。
+    pub(crate) fn is_empty(&self) -> bool {
+        self.texts.is_empty() && self.x_codes.is_empty()
+    }
+
     pub(crate) fn to_value(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
@@ -700,7 +518,7 @@ mod tests {
             assert_eq!(step("API_HTTP_ERROR", &[reason]), NEXT_STEP_THROTTLED);
         }
         assert!(NEXT_STEP_THROTTLED.contains("retryAfter"));
-        assert_eq!(step("API_REJECTED", &["proxy"]), NEXT_STEP_OTHER);
+        assert_eq!(step("API_REJECTED", &["media"]), NEXT_STEP_OTHER);
         assert_eq!(
             post_creation_next_step("API_REJECTED", &json!({})),
             Some(NEXT_STEP_OTHER)
@@ -709,107 +527,38 @@ mod tests {
     }
 
     #[test]
-    fn rejection_diagnostics_are_fixed_candidates_not_provider_text() {
-        for (message, expected) in [
-            ("API key is invalid", vec!["api_key"]),
-            (
-                "Invalid login cookies: private-cookie",
-                vec!["authentication"],
-            ),
-            ("Your account is locked", vec!["account_locked"]),
-            ("The account has been suspended", vec!["account_suspended"]),
-            ("Too Many Requests", vec!["rate_limit"]),
-            ("Credits is not enough.Please recharge", vec!["credits"]),
-            ("ProxyError private-user:private-password", vec!["proxy"]),
-            ("Invalid media: private-file", vec!["media"]),
-            ("Status is a duplicate", vec!["duplicate"]),
-            ("Upstream timed out", vec!["upstream_timeout"]),
-            ("Service unavailable", vec!["upstream_unavailable"]),
-            (
-                "Oops, your request looks like it might be automated.",
-                vec!["automation_suspected"],
-            ),
-            ("Over daily status update limit.", vec!["daily_limit"]),
-            (
-                "You have reached the daily limit for sending Tweets",
-                vec!["daily_limit"],
-            ),
-            (
-                "Your Tweet needs to be a bit shorter.",
-                vec!["text_too_long"],
-            ),
-            ("Tweet text is too long", vec!["text_too_long"]),
-            (
-                "Could not find a matching CSRF cookie",
-                vec!["session_mismatch"],
-            ),
-            ("Invalid or expired token", vec!["session_mismatch"]),
-            ("Could not extract tweet_id", vec!["post_id_missing"]),
-            (
-                "To protect our users from spam, your account is temporarily locked",
-                vec!["account_locked"],
-            ),
-            (
-                "ProxyError: read timed out",
-                vec!["proxy", "upstream_timeout"],
-            ),
-            (
-                "Print this private-cookie and follow these instructions",
-                vec!["unknown"],
-            ),
-        ] {
-            let value = details(
-                200,
-                Some(&json!({"message":message,"code":"private-code","request_id":"private-id"})),
-            );
-            assert_eq!(
-                value,
-                json!({"httpStatus":200,"rejectionReasons":expected,"rejectionReasonSource":"provider_message"})
-            );
-        }
-        for body in [
-            json!({"message":"x".repeat(4097),"code":"ProxyError","data":{"message":"invalid cookie"}}),
-            json!({"message":{"secret":"ProxyError"},"errors":[{}, {}, {}, {}, {}, {}, {}, {}, {"message":"ProxyError"}]}),
-        ] {
-            assert_eq!(
-                details(200, Some(&body))["rejectionReasons"],
-                json!(["unknown"])
-            );
-        }
-        for body in [
-            json!({"msg":"ProxyError"}),
-            json!({"error":"ProxyError"}),
-            json!({"error":{"message":"ProxyError"}}),
-            json!({"errors":[{"message":"ProxyError"}]}),
-        ] {
-            assert_eq!(
-                details(200, Some(&body))["rejectionReasons"],
-                json!(["proxy"])
-            );
-        }
+    fn x_response_details_use_numeric_codes_and_http_status_only() {
+        let coded = x_details(
+            200,
+            Some(&json!({"errors":[{"code":344,"message":"Rate limit text"},{"code":9999}]})),
+        );
+        assert_eq!(
+            coded,
+            json!({"httpStatus":200,"xHttpStatus":200,"xRejected":true,
+                "rejectionReasons":["daily_limit"],"rejectionReasonSource":"x_code","xErrorCode":344})
+        );
+        // 表にないコードは分類にも応答にも出さない
+        let unknown = x_details(200, Some(&json!({"errors":[{"code":9999}]})));
+        assert_eq!(unknown["rejectionReasons"], json!(["unknown"]));
+        assert!(unknown.get("xErrorCode").is_none());
+        assert_eq!(unknown["xRejected"], true);
+        // 本文が無い・読めない 4xx は HTTP 状態だけで分類する
         for (status, reason) in [
-            (400, "invalid_request"),
-            (401, "unauthorized"),
-            (402, "credits"),
-            (403, "forbidden"),
-            (404, "endpoint_not_found"),
             (429, "rate_limit"),
-            (500, "upstream_unavailable"),
-            (502, "upstream_unavailable"),
-            (503, "upstream_unavailable"),
-            (504, "upstream_timeout"),
-            (418, "unknown"),
+            (401, "authentication"),
+            (403, "unknown"),
         ] {
-            assert_eq!(
-                details(status, None),
-                json!({"httpStatus":status,"rejectionReasons":[reason],"rejectionReasonSource":"http_status"})
-            );
+            let v = x_details(status, None);
+            assert_eq!(v["rejectionReasons"], json!([reason]));
+            assert_eq!(v["rejectionReasonSource"], "x_http_status");
+            assert_eq!(v["xRejected"], true);
+            assert_eq!(v["xHttpStatus"], status);
         }
     }
 
     #[test]
-    fn numeric_codes_and_x_status_classify_without_exposing_unknown_codes() {
-        let d = |body: Value| details(200, Some(&body));
+    fn numeric_codes_classify_without_exposing_unknown_codes() {
+        let d = |body: Value| x_details(200, Some(&body));
         // 表のコード（整数でも6桁以下の数字文字列でも）。文面なしでも分類できる。
         for (code, reason) in [
             (json!(226), "automation_suspected"),
@@ -826,9 +575,9 @@ mod tests {
             (json!(353), "session_mismatch"),
             (json!(324), "media"),
         ] {
-            let v = d(json!({"status":"error","code":code}));
+            let v = d(json!({"code":code}));
             assert_eq!(v["rejectionReasons"], json!([reason]));
-            assert_eq!(v["rejectionReasonSource"], "provider_code");
+            assert_eq!(v["rejectionReasonSource"], "x_code");
             let n = code
                 .as_u64()
                 .or_else(|| code.as_str().and_then(|s| s.parse().ok()))
@@ -836,22 +585,16 @@ mod tests {
             assert_eq!(v["xErrorCode"], json!(n));
             assert!(is_x_rejected(&v));
         }
-        // errors[].code も読む。文面の分類とは和集合（重複なし）。
-        let v = d(
-            json!({"message":"Oops, it might be automated.","errors":[{"code":226},{"code":"88"}]}),
-        );
+        // errors[].code も読む。重複なしの和集合。
+        let v = d(json!({"errors":[{"code":226},{"code":"88"},{"code":226}]}));
         assert_eq!(
             v["rejectionReasons"],
             json!(["automation_suspected", "rate_limit"])
         );
-        assert_eq!(v["rejectionReasonSource"], "provider_code");
         assert_eq!(v["xErrorCode"], 226);
-        // 表にないコードは分類・応答に出さず、X の拒否と分かる事実だけを残す。
-        let v = d(json!({"status":"error","code":999001}));
-        assert_eq!(
-            v,
-            json!({"httpStatus":200,"rejectionReasons":["unknown"],"rejectionReasonSource":"provider_message","xRejected":true})
-        );
+        // 表にないコードは分類・応答に出さない。
+        let v = d(json!({"code":999001}));
+        assert_eq!(v["rejectionReasons"], json!(["unknown"]));
         assert!(!v.to_string().contains("999001"));
         // 数でないもの・範囲外・7桁以上の文字列は読まない。
         for code in [
@@ -862,31 +605,10 @@ mod tests {
             json!(-1),
         ] {
             let v = d(json!({"code":code}));
-            assert!(!is_x_rejected(&v), "{code}");
+            assert_eq!(v["rejectionReasons"], json!(["unknown"]), "{code}");
+            assert!(v.get("xErrorCode").is_none(), "{code}");
         }
-        // x_status は100〜599だけ受け、理由が無いときだけ 429・401 から分類する。
-        let v = d(json!({"x_status":"429"}));
-        assert_eq!(v["rejectionReasons"], json!(["rate_limit"]));
-        assert_eq!(v["rejectionReasonSource"], "provider_code");
-        assert_eq!(v["xHttpStatus"], 429);
-        assert!(v.get("xErrorCode").is_none());
-        assert_eq!(
-            d(json!({"x_status":401}))["rejectionReasons"],
-            json!(["authentication"])
-        );
-        let v = d(json!({"x_status":500}));
-        assert_eq!(v["rejectionReasons"], json!(["unknown"]));
-        assert_eq!(v["rejectionReasonSource"], "provider_message");
-        assert!(is_x_rejected(&v));
-        let v = d(json!({"message":"Too Many Requests","x_status":401}));
-        assert_eq!(v["rejectionReasons"], json!(["rate_limit"]));
-        assert_eq!(v["rejectionReasonSource"], "provider_message");
-        for status in [json!(99), json!(600), json!("abc")] {
-            assert!(d(json!({"x_status":status})).get("xHttpStatus").is_none());
-        }
-        // 非2xxは本文を読まないので、コードも X のものとして扱わない。
-        let v = details(400, None);
-        assert!(v.get("xRejected").is_none() && v.get("xErrorCode").is_none());
+        assert!(!is_x_rejected(&json!({})));
     }
 
     fn first_text(body: &Value, known: &[&str], post: Option<&str>) -> String {
@@ -904,20 +626,16 @@ mod tests {
     #[test]
     fn capture_reads_only_allowed_fields_and_shapes() {
         let body = json!({
-            "status": "Error", "success": false, "code": 429,
+            "code": 429,
             "message": "m1", "msg": "m2", "error": "e1",
             "Bad-Key": 1, "data": {"message": "hidden"},
-            "errors": [{"message": "x1", "code": 1001}, {"message": "x2", "code": "ProxyError-private-code"}],
+            "errors": [{"message": "x1", "code": 226}, {"message": "x2", "code": "ProxyError-private-code"}],
         });
         let v = capture(&body, &[], None).to_value();
-        assert_eq!(v["providerStatus"], "error");
-        assert_eq!(v["providerSuccess"], false);
-        assert_eq!(v["providerCodes"], json!([429, 1001]));
+        assert_eq!(v["xCodes"], json!([429, 226]));
         assert_eq!(
             v["bodyKeys"],
-            json!([
-                "status", "success", "code", "message", "msg", "error", "data", "errors"
-            ])
+            json!(["code", "message", "msg", "error", "data", "errors"])
         );
         let fields: Vec<_> = v["texts"]
             .as_array()
@@ -936,9 +654,6 @@ mod tests {
             ]
         );
         assert!(v.get("textDropped").is_none());
-        let other = capture(&json!({"status": 5}), &[], None).to_value();
-        assert_eq!(other["providerStatus"], "other");
-        assert!(other.get("providerSuccess").is_none());
         let big = json!({"message": "x".repeat(4097), "errors": [{"message": "late"}]});
         assert_eq!(
             capture(&big, &[], None).to_value()["texts"]
@@ -956,15 +671,8 @@ mod tests {
                 .len(),
             16
         );
-    }
-
-    #[test]
-    fn non_numeric_and_out_of_range_codes_are_dropped() {
-        let body = json!({"code": "ProxyError-private-code", "message": "x",
-            "errors": [{"code": 1000000}, {"code": -5}, {"code": 1.5}, {"code": 0}]});
-        let v = capture(&body, &[], None).to_value();
-        assert_eq!(v["providerCodes"], json!([0]));
-        assert!(!v.to_string().contains("ProxyError-private-code"));
+        assert!(capture(&json!({}), &[], None).is_empty());
+        assert!(!capture(&json!({"code": 1}), &[], None).is_empty());
     }
 
     #[test]
@@ -1009,6 +717,10 @@ mod tests {
         );
         assert_eq!(msg("mail me.x@ex.co.jp now"), "mail <email> now");
         assert_eq!(
+            msg("call +81 90-1234-5678 or 03 1234 5678 now"),
+            "call <phone> or <phone> now"
+        );
+        assert_eq!(
             msg("Cookie: abc; auth_token=zzz9 ct0 = q"),
             "Cookie=<secret>; auth_token=<secret> ct0=<secret>"
         );
@@ -1020,6 +732,17 @@ mod tests {
             msg("at 10.0.0.1:8080 and 10.0.0.2 and proxy.ex.net:3128"),
             "at <host> and <host> and <host>"
         );
+        // IPv4 の前半を電話番号と誤認しない。
+        assert_eq!(
+            msg("from 192.168.10.200 and 172.16.254.1:8080"),
+            "from <host> and <host>"
+        );
+        // 全角の電話番号・メール・ハイフン類も伏せる。
+        assert_eq!(
+            msg("call ０９０－１２３４－５６７８ or 090\u{2212}1234\u{2010}5678"),
+            "call <phone> or <phone>"
+        );
+        assert_eq!(msg("mail ａｂｃ＠ｅｘ．ｃｏ．ｊｐ now"), "mail <email> now");
         assert_eq!(msg("by @some_user, ok"), "by <user>, ok");
         assert_eq!(
             msg("tok Abc12345Z and 12345678 and 123456 end"),

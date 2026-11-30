@@ -1,6 +1,6 @@
 //! Windows の現在の利用者SIDを取得・文字列化する共通処理。
 //!
-//! セッション保護（session.rs）、セットアップの ACL（setup_windows_acl.rs）、
+//! 状態ルートの保護（storage.rs）、セットアップの ACL（setup_windows_acl.rs）、
 //! セットアップの排他（setup_windows.rs）で同じ Win32 手順を重複させないために置く。
 //! ここではエラーコードを持たず `Option` で失敗だけを返し、
 //! `SESSION_STORAGE_UNAVAILABLE`・`ACL_UNSAFE`・`SETUP_BUSY` への対応付けは呼び出し側が行う。

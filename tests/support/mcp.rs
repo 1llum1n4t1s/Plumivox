@@ -119,6 +119,13 @@ impl McpClient {
             "PLUMIVOX_TEST_HOOKS",
             // 冷却ガードの上書きは、必要なケースが環境で明示したときだけ有効にする（未設定は無効）。
             "PLUMIVOX_POST_GUARD_TEST",
+            // ブラウザ系の試験用の値も、開発者の環境から引き継がない。偽 Chrome の場所・出力先・場面・
+            // 待ち時間は、必要なケースが環境で明示したときだけ有効にする。
+            "PLUMIVOX_BROWSER_TEST_CHROME",
+            "PLUMIVOX_BROWSER_E2E_OUTPUT_DIR",
+            "PLUMIVOX_FAKE_CHROME_SCENARIO",
+            "PLUMIVOX_FAKE_CHROME_MAX_SECONDS",
+            "PLUMIVOX_POST_RESPONSE_WAIT_MS",
         ] {
             command.env_remove(key);
         }
@@ -272,6 +279,17 @@ impl McpClient {
     pub async fn call_tool(&self, name: &str, args: Value) -> Result<Value> {
         self.request("tools/call", json!({"name":name,"arguments":args}))
             .await
+    }
+
+    /// 改行を付けずに、そのままの並びを標準入力へ書く（入力の長さの上限など、異常な入力の試験用）。
+    pub async fn write_raw(&self, bytes: &[u8]) -> Result<()> {
+        let mut guard = self.input.lock().await;
+        let input = guard.as_mut().context("MCP stdin already closed")?;
+        input
+            .write_all(bytes)
+            .await
+            .context("Cannot send raw MCP input")?;
+        input.flush().await.context("Cannot flush raw MCP input")
     }
 
     pub fn process_id(&self) -> Option<u32> {

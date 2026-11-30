@@ -1,0 +1,158 @@
+{
+  "data": {
+    "search_by_raw_query": {
+      "search_timeline": {
+        "timeline": {
+          "instructions": [
+            {
+              "type": "TimelineAddEntries",
+              "entries": [
+                {
+                  "entryId": "cursor-top-1",
+                  "content": { "cursorType": "Top", "value": "top-token" }
+                },
+                {
+                  "entryId": "tweet-1002",
+                  "content": {
+                    "itemContent": {
+                      "tweet_results": {
+                        "result": {
+                          "__typename": "Tweet",
+                          "rest_id": "1002",
+                          "core": {
+                            "user_results": {
+                              "result": {
+                                "__typename": "User",
+                                "rest_id": "501",
+                                "core": { "screen_name": "alice_example", "name": "Alice Example" }
+                              }
+                            }
+                          },
+                          "note_tweet": { "note_tweet_results": { "result": { "text": "full long text from note tweet" } } },
+                          "legacy": {
+                            "created_at": "Wed Oct 10 20:19:24 +0000 2018",
+                            "full_text": "short truncated text...",
+                            "is_quote_status": false
+                          },
+                          "quoted_status_result": null
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "entryId": "promoted-tweet-77",
+                  "content": {
+                    "itemContent": {
+                      "promotedMetadata": { "advertiser_results": {} },
+                      "tweet_results": {
+                        "result": {
+                          "__typename": "Tweet",
+                          "rest_id": "5000",
+                          "legacy": { "full_text": "ad text" }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "entryId": "tweet-1001",
+                  "content": {
+                    "itemContent": {
+                      "tweet_results": {
+                        "result": {
+                          "__typename": "TweetWithVisibilityResults",
+                          "tweet": {
+                            "__typename": "Tweet",
+                            "rest_id": "1001",
+                            "core": {
+                              "user_results": {
+                                "result": {
+                                  "rest_id": "502",
+                                  "legacy": { "screen_name": "bob_example", "name": "Bob Example" }
+                                }
+                              }
+                            },
+                            "legacy": {
+                              "created_at": "Wed Oct 10 20:18:00 +0000 2018",
+                              "full_text": "a reply that quotes",
+                              "in_reply_to_status_id_str": "900",
+                              "is_quote_status": true
+                            },
+                            "quoted_status_result": {
+                              "result": {
+                                "__typename": "Tweet",
+                                "rest_id": "7777",
+                                "legacy": { "full_text": "nested quoted post must not be listed" }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "entryId": "tweet-1000",
+                  "content": {
+                    "itemContent": {
+                      "tweet_results": {
+                        "result": {
+                          "__typename": "Tweet",
+                          "rest_id": "1000",
+                          "core": {
+                            "user_results": {
+                              "result": { "rest_id": "503", "core": { "screen_name": "dave_example", "name": "Dave" } }
+                            }
+                          },
+                          "legacy": {
+                            "created_at": "Wed Oct 10 20:17:00 +0000 2018",
+                            "full_text": "RT @carol_exa…",
+                            "retweeted_status_result": {
+                              "result": {
+                                "__typename": "Tweet",
+                                "rest_id": "800",
+                                "core": {
+                                  "user_results": {
+                                    "result": { "rest_id": "504", "core": { "screen_name": "carol_example", "name": "Carol" } }
+                                  }
+                                },
+                                "legacy": { "full_text": "original full text" }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "entryId": "tweet-tombstone",
+                  "content": { "itemContent": { "tweet_results": { "result": { "__typename": "TweetTombstone" } } } }
+                },
+                {
+                  "entryId": "tweet-999",
+                  "content": {
+                    "itemContent": {
+                      "tweet_results": {
+                        "result": {
+                          "__typename": "Tweet",
+                          "rest_id": "999",
+                          "legacy": { "full_text": "bare post" }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "entryId": "cursor-bottom-1",
+                  "content": { "cursorType": "Bottom", "value": "bottom-token" }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  }
+}

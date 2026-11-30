@@ -10,7 +10,6 @@ use std::{
     collections::BTreeMap,
     env,
     error::Error,
-    ffi::OsStr,
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -255,122 +254,6 @@ fn build(sign_windows: bool) -> Result {
     Ok(())
 }
 
-const VPS_BINARIES: [(&str, &str, u16); 2] = [
-    ("x86_64", "plumivox-vps-setup-x86_64", 62),
-    ("aarch64", "plumivox-vps-setup-aarch64", 183),
-];
-
-// ELF64のprogram headerを読む。PT_INTERPとDT_NEEDEDを拒否し、static PIEも許可する。
-fn validate_vps_elf(bytes: &[u8], machine: u16) -> Result {
-    let invalid = || "VPS実行物は対象CPUの静的リンクELF64である必要があります";
-    let range = |offset: usize, size: usize| -> Result<&[u8]> {
-        bytes
-            .get(offset..offset.checked_add(size).ok_or_else(invalid)?)
-            .ok_or_else(|| invalid().into())
-    };
-    let number = |offset: usize, size: usize| -> Result<u64> {
-        let mut value = [0; 8];
-        value[..size].copy_from_slice(range(offset, size)?);
-        Ok(u64::from_le_bytes(value))
-    };
-    if range(0, 7)? != b"\x7fELF\x02\x01\x01"
-        || !matches!(number(16, 2)?, 2 | 3)
-        || number(18, 2)? != u64::from(machine)
-        || number(20, 4)? != 1
-        || number(52, 2)? != 64
-        || number(54, 2)? != 56
-    {
-        return Err(invalid().into());
-    }
-    let offset = usize::try_from(number(32, 8)?)?;
-    let count = usize::try_from(number(56, 2)?)?;
-    if count == 0 || count == 0xffff {
-        return Err(invalid().into());
-    }
-    range(offset, count.checked_mul(56).ok_or_else(invalid)?)?;
-    let mut executable_load = false;
-    for index in 0..count {
-        let header = offset + index * 56;
-        let kind = number(header, 4)?;
-        let file_offset = usize::try_from(number(header + 8, 8)?)?;
-        let file_size = usize::try_from(number(header + 32, 8)?)?;
-        range(file_offset, file_size)?;
-        if kind == 3 {
-            return Err(invalid().into());
-        }
-        if kind == 1 && number(header + 4, 4)? & 1 != 0 && file_size > 0 {
-            executable_load = true;
-        }
-        if kind == 2 {
-            if file_size % 16 != 0 {
-                return Err(invalid().into());
-            }
-            let mut terminated = false;
-            for entry in (file_offset..file_offset + file_size).step_by(16) {
-                match number(entry, 8)? {
-                    0 => {
-                        terminated = true;
-                        break;
-                    }
-                    1 => return Err(invalid().into()),
-                    _ => (),
-                }
-            }
-            if !terminated {
-                return Err(invalid().into());
-            }
-        }
-    }
-    if !executable_load {
-        return Err(invalid().into());
-    }
-    Ok(())
-}
-
-fn build_vps(arch: &str) -> Result {
-    if !cfg!(target_os = "linux") {
-        return Err("VPS配布ビルドはLinuxで実行してください".into());
-    }
-    let (_, name, machine) = VPS_BINARIES
-        .iter()
-        .find(|entry| entry.0 == arch)
-        .ok_or("VPS配布対象はx86_64またはaarch64です")?;
-    let triple = format!("{arch}-unknown-linux-musl");
-    let key = format!(
-        "CARGO_TARGET_{}_",
-        triple.to_ascii_uppercase().replace('-', "_")
-    );
-    let linker_key = format!("{key}LINKER");
-    let flags_key = format!("{key}RUSTFLAGS");
-    let artifacts = cargo_build_package(
-        "vps-installer/Cargo.toml",
-        &[
-            "build",
-            "--locked",
-            "--release",
-            "--package",
-            "plumivox-vps-installer",
-            "--bin",
-            "plumivox-vps-setup",
-            "--target",
-            &triple,
-        ],
-        &["plumivox-vps-setup"],
-        &[
-            (&linker_key, "rust-lld"),
-            (
-                &flags_key,
-                "-C link-self-contained=yes -C target-feature=+crt-static",
-            ),
-        ],
-    )?;
-    let executable = artifacts.executable("plumivox-vps-setup")?;
-    validate_vps_elf(&fs::read(executable)?, *machine)?;
-    fs::copy(executable, root().join("setup/vps").join(name))?;
-    licenses()?;
-    Ok(())
-}
-
 fn check() -> Result {
     cargo_run(&["fmt", "--all", "--", "--check"])?;
     // update-feed-test も付け、Setup（Velopack）E2E 用のスタブ・テスト用の分岐も型検査する。
@@ -389,58 +272,7 @@ fn check() -> Result {
     ] {
         serde_json::from_slice::<Value>(&fs::read(root().join(file))?)?;
     }
-    let installer = root()
-        .join("setup/vps/install.sh")
-        .to_string_lossy()
-        .replace('\\', "/");
-    // Windowsの PATH 上の `bash` は WSL の起動スタブ（配布が無いと起動できても失敗する）を指し得る。
-    // 構文検査はGit for Windowsの bash を優先し、無い環境だけ PATH の bash を使う。
-    let git_bash = Path::new("C:/Program Files/Git/bin/bash.exe");
-    let program = if cfg!(windows) && git_bash.exists() {
-        git_bash.as_os_str()
-    } else {
-        OsStr::new("bash")
-    };
-    let mut bash = Command::new(program);
-    bash.args(["-n", &installer]).current_dir(root());
-    match quiet(&mut bash).status() {
-        Ok(status) if status.success() => (),
-        other => return Err(format!("Bash syntax check failed: {other:?}").into()),
-    }
-    for file in [
-        "setup/vps/squid.conf.in",
-        "setup/vps/plumivox-proxy.service",
-        "skills/setup-plumivox/SKILL.md",
-    ] {
-        fs::read(root().join(file))?;
-    }
-    for (_, name, machine) in VPS_BINARIES {
-        let path = root().join("setup/vps").join(name);
-        let metadata = fs::symlink_metadata(&path).map_err(|error| {
-            let reason = if error.kind() == std::io::ErrorKind::NotFound {
-                "VPS実行物がありません"
-            } else {
-                "VPS実行物を確認できません"
-            };
-            format!("{reason}: {}", path.display())
-        })?;
-        if !metadata.file_type().is_file() {
-            return Err("VPS実行物は通常ファイルである必要があります".into());
-        }
-        validate_vps_elf(&fs::read(&path)?, machine)?;
-    }
-    for file in fs::read_dir(root().join("setup/vps"))? {
-        let path = file?.path();
-        if VPS_BINARIES
-            .iter()
-            .any(|entry| path.file_name().is_some_and(|name| name == entry.1))
-        {
-            continue;
-        }
-        if fs::read_to_string(&path)?.contains('\r') {
-            return Err(format!("VPS配布資材はLFで保存してください: {}", path.display()).into());
-        }
-    }
+    fs::read(root().join("skills/setup-plumivox/SKILL.md"))?;
     cargo_run(&["test", "--locked", "--package", "xtask"])?;
     println!("Rust・配布資材・3設定ファイル 合格");
     Ok(())
@@ -464,9 +296,7 @@ fn licenses() -> Result {
         .as_array()
         .ok_or("metadata packages missing")?
         .iter()
-        .filter(|p| {
-            p["name"] != "plumivox" && p["name"] != "xtask" && p["name"] != "plumivox-vps-installer"
-        })
+        .filter(|p| p["name"] != "plumivox" && p["name"] != "xtask")
         .collect::<Vec<_>>();
     packages.sort_by_key(|p| {
         (
@@ -540,15 +370,13 @@ fn e2e(command: &str) -> Result {
     let targets: &[&str] = match command {
         "test-e2e" => &[
             "native_e2e",
-            "tls_e2e",
-            "api_e2e",
-            "proxy_e2e",
+            "browser_cdp_loopback",
+            "browser_e2e",
+            "browser_host",
+            "browser_post_flow",
             "setup_e2e",
-            "setup_vps_e2e",
         ],
-        "test-api-e2e" => &["api_e2e"],
-        "test-proxy-e2e" | "test-proxy-shared-e2e" => &["proxy_e2e"],
-        "test-setup-e2e" => &["setup_e2e", "setup_vps_e2e"],
+        "test-setup-e2e" => &["setup_e2e"],
         _ => return Err("unknown E2E command".into()),
     };
     let artifacts = cargo_build(
@@ -564,14 +392,8 @@ fn e2e(command: &str) -> Result {
         ],
         &["plumivox-fixture", "plumivox"],
     )?;
-    if matches!(
-        command,
-        "test-e2e" | "test-proxy-e2e" | "test-proxy-shared-e2e"
-    ) {
+    if command == "test-e2e" {
         let mut args = vec!["test", "--locked", "--lib"];
-        if command != "test-e2e" {
-            args.push("proxy");
-        }
         if cfg!(target_os = "macos") {
             args.extend(["--features", "test-fixture"]);
         }
@@ -616,12 +438,6 @@ fn main() -> Result {
     ) {
         return velopack::execute(&args);
     }
-    if args.first().map(String::as_str) == Some("build-vps") {
-        if args.len() != 2 {
-            return Err("cargo xtask build-vps <x86_64|aarch64>".into());
-        }
-        return build_vps(&args[1]);
-    }
     match args.first().map(String::as_str) {
         Some("build") if args.len() == 1 => build(true),
         Some("build-unsigned") if args.len() == 1 => build(false),
@@ -634,7 +450,7 @@ fn main() -> Result {
 }
 
 /// 引数なし・不明なコマンドで示す一覧。main の分岐と r2・ci の入口を合わせて載せる。
-const USAGE: &str = "cargo xtask build | build-unsigned | build-vps <x86_64|aarch64> | check | licenses | test-e2e | test-api-e2e | test-proxy-e2e | test-proxy-shared-e2e | test-setup-e2e | test-setup-velopack-e2e | velopack-pack --work <dir> [--sign] [--binary <exe>] [--pack-id <id> --version <x.y.z>] | velopack-publish --packages <dir> [--channel win] [--dry-run] | artifact-upload | artifact-download | ci-<command>";
+const USAGE: &str = "cargo xtask build | build-unsigned | check | licenses | test-e2e | test-setup-e2e | test-setup-velopack-e2e | velopack-pack --work <dir> [--sign] [--binary <exe>] [--pack-id <id> --version <x.y.z>] | velopack-publish --packages <dir> [--channel win] [--dry-run] | artifact-upload | artifact-download | ci-<command>";
 
 #[cfg(test)]
 mod artifact_tests {
@@ -647,46 +463,6 @@ mod artifact_tests {
             normalize_license_newlines("first\r\nsecond\r\n"),
             normalize_license_newlines("first\nsecond\n")
         );
-    }
-
-    fn elf(machine: u16) -> Vec<u8> {
-        let mut bytes = vec![0; 192];
-        bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
-        bytes[16..18].copy_from_slice(&2u16.to_le_bytes());
-        bytes[18..20].copy_from_slice(&machine.to_le_bytes());
-        bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
-        bytes[32..40].copy_from_slice(&64u64.to_le_bytes());
-        bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
-        bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
-        bytes[56..58].copy_from_slice(&1u16.to_le_bytes());
-        bytes[64..68].copy_from_slice(&1u32.to_le_bytes());
-        bytes[68..72].copy_from_slice(&5u32.to_le_bytes());
-        bytes[96..104].copy_from_slice(&192u64.to_le_bytes());
-        bytes
-    }
-
-    #[test]
-    fn vps_elf_requires_expected_machine_and_no_dynamic_loader_or_dependencies() {
-        for machine in [62, 183] {
-            let bytes = elf(machine);
-            validate_vps_elf(&bytes, machine).unwrap();
-            assert!(validate_vps_elf(&bytes, if machine == 62 { 183 } else { 62 }).is_err());
-            assert!(validate_vps_elf(&bytes[..100], machine).is_err());
-            let mut dynamic = bytes.clone();
-            dynamic[16..18].copy_from_slice(&3u16.to_le_bytes());
-            dynamic[56..58].copy_from_slice(&2u16.to_le_bytes());
-            dynamic[120..124].copy_from_slice(&2u32.to_le_bytes());
-            dynamic[128..136].copy_from_slice(&176u64.to_le_bytes());
-            dynamic[152..160].copy_from_slice(&16u64.to_le_bytes());
-            validate_vps_elf(&dynamic, machine).unwrap();
-            dynamic[176..184].copy_from_slice(&1u64.to_le_bytes());
-            assert!(validate_vps_elf(&dynamic, machine).is_err());
-            dynamic[120..124].copy_from_slice(&3u32.to_le_bytes());
-            assert!(validate_vps_elf(&dynamic, machine).is_err());
-            let mut overflowing = bytes;
-            overflowing[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
-            assert!(validate_vps_elf(&overflowing, machine).is_err());
-        }
     }
 
     fn artifact(name: &str, executable: &str) -> Value {

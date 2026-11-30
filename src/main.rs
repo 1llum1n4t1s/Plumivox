@@ -4,7 +4,7 @@
 //! [`plumivox::app_update::startup`] を全サブコマンドの最初に呼ぶ（フック引数 `--veloapp-*` の処理と、
 //! 起動時の自動適用の停止。Velopack は環境変数を書き換えるため、スレッドを作る前に行う）。
 //! 以前の `#[tokio::main]` では `--veloapp-*` が使い方の誤りとして終了コード 1 になっていた。
-use std::io::{IsTerminal, Read};
+use std::io::IsTerminal;
 
 /// 引数の解析結果。分岐を純関数にして単体テストで確かめる。
 #[derive(Debug, PartialEq, Eq)]
@@ -17,8 +17,6 @@ enum Mode {
     Setup(Vec<String>),
     /// `--version`。
     Version,
-    /// `--proxy-daemon`。MCP が起動する共有中継 daemon。
-    ProxyDaemon,
     /// `--update-apply`。ログオン時に保留中の更新を、他のプロセスが無いときだけ適用する。
     UpdateApply,
     /// `--uninstall-setup [--apply]`。Setup 版の登録の解除。
@@ -27,8 +25,8 @@ enum Mode {
     RejectionLog(Vec<String>),
     /// `--post-guard <status|clear [--account 設定名 | --user Xユーザー名]>`。投稿の冷却の確認と解除。
     PostGuard(Vec<String>),
-    /// `--relay-log show`。管理プロキシの中継の出来事の記録の表示。
-    RelayLog(Vec<String>),
+    /// `--login [--account 設定名]`。専用プロファイルの Chrome で X へのログインを利用者に手で行ってもらう。
+    Login(Vec<String>),
     /// `--help` / `-h`。使い方の表示（利用者の言語）。
     Help,
     /// 不明な引数。
@@ -42,10 +40,9 @@ fn parse(args: &[String]) -> Mode {
         [arg, rest @ ..] if arg == "--uninstall-setup" => Mode::UninstallSetup(rest.to_vec()),
         [arg, rest @ ..] if arg == "--rejection-log" => Mode::RejectionLog(rest.to_vec()),
         [arg, rest @ ..] if arg == "--post-guard" => Mode::PostGuard(rest.to_vec()),
-        [arg, rest @ ..] if arg == "--relay-log" => Mode::RelayLog(rest.to_vec()),
+        [arg, rest @ ..] if arg == "--login" => Mode::Login(rest.to_vec()),
         [arg] if arg == "--stdio" => Mode::Stdio,
         [arg] if arg == "--version" => Mode::Version,
-        [arg] if arg == "--proxy-daemon" => Mode::ProxyDaemon,
         [arg] if arg == "--update-apply" => Mode::UpdateApply,
         [arg] if arg == "--help" || arg == "-h" => Mode::Help,
         _ => Mode::Usage,
@@ -93,7 +90,7 @@ fn main() {
     match parse(&args) {
         Mode::RejectionLog(rest) => std::process::exit(plumivox::rejection_log::run_cli(&rest)),
         Mode::PostGuard(rest) => std::process::exit(plumivox::post_guard_cli::run_cli(&rest)),
-        Mode::RelayLog(rest) => std::process::exit(plumivox::relay_log::run_cli(&rest)),
+        Mode::Login(rest) => std::process::exit(plumivox::login_cli::run_cli(&rest)),
         _ => {}
     }
     let success = match parse(&args) {
@@ -126,23 +123,6 @@ fn main() {
         Mode::Version => {
             println!("plumivox {}", version());
             true
-        }
-        Mode::ProxyDaemon => {
-            // 専用の子プロセスだけで設定し、Unix socketを生成時から本人専用にする。
-            #[cfg(unix)]
-            unsafe {
-                libc::umask(0o077);
-            }
-            let mut bytes = Vec::new();
-            let input = std::io::stdin().take(8193).read_to_end(&mut bytes);
-            if input.is_err() || bytes.len() > 8192 {
-                false
-            } else if let Ok(bootstrap) = serde_json::from_slice(&bytes) {
-                block_on(plumivox::proxy::run_daemon(bootstrap))
-                    .is_some_and(|result| result.is_ok())
-            } else {
-                false
-            }
         }
         // ログオン時に起動される。適用しなかった理由（実行中のプロセスなど）は終了コード 0 の通常の結果として
         // 返し、署名者の検証に通らなかった場合（2）と実行の失敗（1）だけを非 0 にする。
@@ -181,7 +161,7 @@ fn main() {
             true
         }
         // 上で処理して終了済み。
-        Mode::RejectionLog(_) | Mode::PostGuard(_) | Mode::RelayLog(_) => true,
+        Mode::RejectionLog(_) | Mode::PostGuard(_) | Mode::Login(_) => true,
         Mode::Usage => {
             eprintln!("{}", plumivox::locale::tr("cli.usage"));
             false
@@ -205,7 +185,6 @@ mod tests {
         assert_eq!(parse(&[]), Mode::Default);
         assert_eq!(parse(&args(&["--stdio"])), Mode::Stdio);
         assert_eq!(parse(&args(&["--version"])), Mode::Version);
-        assert_eq!(parse(&args(&["--proxy-daemon"])), Mode::ProxyDaemon);
         assert_eq!(parse(&args(&["--update-apply"])), Mode::UpdateApply);
         assert_eq!(parse(&args(&["--help"])), Mode::Help);
         assert_eq!(
@@ -213,9 +192,10 @@ mod tests {
             Mode::PostGuard(args(&["status"]))
         );
         assert_eq!(
-            parse(&args(&["--relay-log", "show"])),
-            Mode::RelayLog(args(&["show"]))
+            parse(&args(&["--login", "--account", "main"])),
+            Mode::Login(args(&["--account", "main"]))
         );
+        assert_eq!(parse(&args(&["--login"])), Mode::Login(vec![]));
         assert_eq!(parse(&args(&["-h"])), Mode::Help);
         assert_eq!(
             parse(&args(&["--setup", "--check"])),
@@ -235,6 +215,9 @@ mod tests {
             &["--version", "--stdio"],
             &["--help", "--stdio"],
             &["mcp"],
+            // 撤去した管理プロキシの引数は、不明な引数として扱う。
+            &["--proxy-daemon"],
+            &["--relay-log", "show"],
             // Velopack のフック引数は startup() が先に処理して終了するため、ここまで来たら不明な引数。
             &["--veloapp-install", "1.0.0"],
         ] {

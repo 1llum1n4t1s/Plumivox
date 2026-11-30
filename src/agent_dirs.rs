@@ -6,13 +6,13 @@
 //! 各保存先の検査はここで定義した禁止先（ホストの設定フォルダー名・環境変数）を共通で使う。
 //! ホストを追加するときは下の定数へ追記し、テスト側の同等リスト（tests/support/suite.rs など）も揃える。
 //! プラグインルートの判定だけは用途で異なる：セットアップは実行ファイルの祖先から
-//! いずれかのマニフェストを探す（executable_plugin_root）が、セッション保存先は
+//! いずれかのマニフェストを探す（executable_plugin_root）が、状態ルートの検査は
 //! `dist/` の親に `mcp.json` と `plugin.json` が両方ある場合だけを対象にする
-//! （session.rs の runtime_plugin_root）。拒否範囲を変えないため統一していない。
+//! （storage.rs の runtime_plugin_root）。拒否範囲を変えないため統一していない。
 use std::path::{Path, PathBuf};
 
 /// ホームディレクトリ直下にある各ホストの既定ユーザー設定フォルダー名。
-/// session.rs ではパスの途中にこの名前の階層がある場合も拒否する。
+/// storage.rs ではパスの途中にこの名前の階層がある場合も拒否する。
 pub(crate) const AGENT_DIR_NAMES: [&str; 2] = [".codex", ".claude"];
 
 /// 各ホストのユーザー設定フォルダーを移動する環境変数。

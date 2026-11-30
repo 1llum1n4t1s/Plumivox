@@ -1,10 +1,10 @@
 # Suche nach Stichwort und Zeitraum
 
-Sie können zum Beispiel sagen: „Suche auf ganz X nach Beiträgen zur Spracherkennung vom 1. bis 7. Oktober“ oder „Suche mit denselben Bedingungen bei den Konten, denen blog_posting folgt“. Die Suche wird auf API-Seite eingegrenzt und liefert Text, Autor, Zeitpunkt und URL der Beiträge. Eine semantische Suche findet nicht statt.
+Sie können bitten: „Durchsuche ganz X nach Posts über Spracherkennung vom 1. bis 7. Oktober“ oder „Durchsuche die Konten, denen ich folge, mit denselben Bedingungen“. `search_tweets` verwendet die X-Suchseite (Tab „Neueste“) im dedizierten, angemeldeten Chrome-Profil und gibt Text, Autor, Datum und Uhrzeit sowie URL jedes Posts zurück. Eine semantische Suche findet nicht statt.
 
-`scope` von `search_tweets` ist `all` (Standard, öffentliche Suche auf ganz X) oder `following` (die gefolgten Konten des angegebenen Kontos). `keyword` ist erforderlich; der Ausdruck ohne führende und abschließende Leerzeichen wird als Phrase gesucht. Auch enthaltene `OR` oder `from:` werden nicht als Suchoperatoren behandelt. Ausdrücke mit Anführungszeichen, Backslashes oder Steuerzeichen werden abgelehnt.
+`scope` ist `all` (Standard, Posts auf ganz X) oder `following` (der Filter „Personen, denen du folgst“ der X-Suche). `keyword` ist Pflicht und wird als Wortgruppe in Anführungszeichen gesucht; die Angabe von `OR` oder `from:` macht daraus keine Suchoperatoren.
 
-`startTime` und `endTime` sind optionale Zeitpunkte im ISO-8601-Format mit Zeitzone und Sekundengenauigkeit. Gesucht wird in einem Zeitraum, der den Beginn einschließt und das Ende ausschließt. Ein reines Datum wird nicht angegeben; Codex wandelt Datum und Zeitzone der Anfrage in Zeitpunkte um. Für den 1. bis 7. Oktober in japanischer Zeit lauten die Bedingungen beispielsweise:
+`startTime` und `endTime` sind optionale ISO-8601-Datums- und Zeitangaben mit Zeitzone, sekundengenau. Der Zeitraum schließt den Beginn ein und das Ende aus. Geben Sie nicht nur Datumsangaben an; rechnen Sie die gewünschten Daten und die Zeitzone in Datums- und Zeitangaben um. Der 1. bis 7. Oktober in japanischer Zeit lautet zum Beispiel:
 
 ```json
 {
@@ -16,8 +16,6 @@ Sie können zum Beispiel sagen: „Suche auf ganz X nach Beiträgen zur Spracher
 }
 ```
 
-Die Suche ruft zuerst die neuesten Beiträge ab. Übergeben Sie `nextCursor` an `cursor` des nächsten Aufrufs, um die Fortsetzung mit denselben Bedingungen abzurufen. Wenn Sie Konto, Ziel, Stichwort, Zeitraum oder die Obergrenze der gefolgten Konten ändern, lassen Sie den Cursor weg und beginnen eine neue Suche. Auch nach einer Änderung des API-Schlüssels sind vorhandene Such-Cursor nicht verwendbar.
+Ein Aufruf scrollt die Ergebnisse einige Male und gibt bis zu `limit` Posts (Standard 20, höchstens 50) mit `coverage` zurück, wie unter [Den Following-Feed lesen](following-feed-coverage.md) beschrieben. Um fortzufahren, übergeben Sie dieselben Werte für `scope`, `keyword` und Zeitraum zusammen mit `nextCursor` als `cursor`; die Suche wird für den früheren Teil des Zeitraums erneut geöffnet. Um Konto, Bereich, Stichwort oder Zeitraum zu ändern, verwerfen Sie den Cursor und starten eine neue Suche. Eine Abdeckung aller Posts im Zeitraum ist nicht garantiert.
 
-`following` kann `maxAccounts` (20 bis 200, Standard 100) und `followingCursor` verwenden. Wenn Sie `coverage.followingNextCursor` übergeben, wird die nächste Liste gefolgter Konten mit denselben Bedingungen durchsucht. Gleichzeitig mit `cursor` der Beitragssuche kann dies nicht angegeben werden. Bei `all` werden diese beiden Argumente nicht angegeben. Cursor des vorhandenen `get_following_feed` und der Suche sind nicht untereinander austauschbar. Auch Such-Cursor älterer Versionen für gefolgte Konten, die einen alten unsignierten Feed-Cursor enthalten, sind nicht verwendbar; lassen Sie den Cursor weg und suchen Sie erneut.
-
-Die Suche auf ganz X benötigt eine API-Anfrage pro Seite, die Suche bei gefolgten Konten wie der vorhandene Feed höchstens 6 (100 Personen) bzw. 11 (200 Personen) API-Anfragen. Die Vollständigkeit geschützter Beiträge oder aller Beiträge im Suchzeitraum ist nicht garantiert; der Abrufumfang wird in `coverage` zurückgegeben. Die Zeitraumoperatoren werden gemäß der [Beschreibung von TwitterAPI.io](https://twitterapi.io/blog/search-a-tweet) in UTC umgerechnet.
+Die Argumente `maxAccounts` und `followingCursor` gibt es nicht mehr. Die Fehler sind dieselben wie beim Lesen: `SESSION_REQUIRED`, `ACCOUNT_MISMATCH`, `RATE_LIMITED` und `BROWSER_UNEXPECTED_SCREEN`.

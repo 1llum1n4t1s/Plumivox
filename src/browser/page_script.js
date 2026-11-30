@@ -1,0 +1,343 @@
+// Plumivox page script (hand-written plain JavaScript, ES2020, no build step).
+//
+// Embedded with include_str! and run through Runtime.callFunctionOn with `this` = document.
+// The single argument is an options object passed by CDP "arguments" (never spliced into this text):
+//   { limit, nameMax, valueMax }
+// It only COLLECTS candidate elements and returns plain JSON. It never clicks, types or navigates,
+// and it never reads password values. Selection, masking and decisions are made on the Rust side.
+//
+// Collected: visible elements of the top frame that intersect the viewport and have a role or a
+// data-testid. Not collected: input[type=hidden], iframes and their content, zero-size or
+// off-screen elements, elements with visibility:hidden.
+// Each candidate also carries `hitTarget`: the nearest operable element at its centre point (what a
+// click there would really reach), and `containsArticle`. Probe mode ({ probe: { x, y } }) returns
+// only { v: 1, hitTarget } for one point.
+function (opts) {
+  "use strict";
+
+  var o = opts || {};
+  var limit = num(o.limit, 1, 1500, 700);
+  var nameMax = num(o.nameMax, 20, 4000, 1000);
+  var valueMax = num(o.valueMax, 20, 100000, 600);
+
+  var SELECTOR =
+    "a[href], button, input, textarea, select, [role], [data-testid], [contenteditable], h1, h2, h3, article, dialog";
+  var NAME_FROM_CONTENT = {
+    button: 1, link: 1, heading: 1, tab: 1, menuitem: 1, option: 1, checkbox: 1, radio: 1,
+    switch: 1, alert: 1, status: 1, dialog: 1, alertdialog: 1, tooltip: 1
+  };
+  var IMPLICIT_ROLE = {
+    button: "button", textarea: "textbox", dialog: "dialog", nav: "navigation", main: "main",
+    header: "banner", footer: "contentinfo", aside: "complementary", form: "form", ul: "list",
+    ol: "list", li: "listitem", article: "article", img: "img", option: "option",
+    h1: "heading", h2: "heading", h3: "heading", h4: "heading", h5: "heading", h6: "heading"
+  };
+  var INPUT_ROLE = {
+    button: "button", submit: "button", reset: "button", image: "button", checkbox: "checkbox",
+    radio: "radio", range: "slider", number: "spinbutton", file: "file-input", search: "searchbox"
+  };
+  // What a real click on the page would reach: the nearest operable ancestor of the element under the point.
+  var OPERABLE =
+    "button, a[href], input, textarea, select, summary, iframe, frame, object, embed, article, " +
+    "[contenteditable], [data-testid], [role~=button], [role~=link], [role~=menuitem], " +
+    "[role~=menuitemcheckbox], [role~=menuitemradio], [role~=tab], [role~=checkbox], [role~=switch], " +
+    "[role~=option], [role~=radio], [role~=textbox], [role~=searchbox], [role~=combobox], [role~=slider]";
+  var NO_VALUE_TYPES = {
+    password: 1, checkbox: 1, radio: 1, button: 1, submit: 1, reset: 1, image: 1, file: 1
+  };
+
+  var width = window.innerWidth || document.documentElement.clientWidth || 0;
+  var height = window.innerHeight || document.documentElement.clientHeight || 0;
+  var authors = new Map();
+  var hitCache = new Map();
+
+  // Probe mode: only re-read what is on top at one point (used right before a click). Nothing else is collected.
+  if (o.probe && typeof o.probe.x === "number" && typeof o.probe.y === "number") {
+    return { v: 1, hitTarget: hitTargetAt(Math.round(o.probe.x), Math.round(o.probe.y)) };
+  }
+
+  var composerRoots = findComposerRoots();
+
+  var candidates = [];
+  var truncated = false;
+  var nodes = document.querySelectorAll(SELECTOR);
+  for (var i = 0; i < nodes.length; i++) {
+    var c = describe(nodes[i], candidates.length);
+    if (!c) continue;
+    if (candidates.length >= limit) {
+      truncated = true;
+      break;
+    }
+    candidates.push(c);
+  }
+
+  return {
+    v: 1,
+    page: {
+      host: location.host,
+      path: location.pathname,
+      width: width,
+      height: height,
+      ready: document.readyState
+    },
+    truncated: truncated,
+    candidates: candidates
+  };
+
+  // ---- helpers (function declarations are hoisted) ----
+
+  function num(v, lo, hi, d) {
+    return typeof v === "number" && isFinite(v) ? Math.min(hi, Math.max(lo, Math.floor(v))) : d;
+  }
+
+  function oneLine(s) {
+    return String(s == null ? "" : s).replace(/\s+/g, " ").trim();
+  }
+
+  function clip(s, n) {
+    return s.length > n ? s.slice(0, n) : s;
+  }
+
+  function lower(el, attr) {
+    return (el.getAttribute(attr) || "").trim().toLowerCase();
+  }
+
+  function triState(v) {
+    if (v === "true") return true;
+    if (v === "false") return false;
+    return null;
+  }
+
+  // The post composer root = the nearest ancestor of a compose text area that also holds a post button.
+  function findComposerRoots() {
+    var roots = [];
+    var areas = document.querySelectorAll('[data-testid^="tweetTextarea_"]');
+    for (var a = 0; a < areas.length; a++) {
+      var node = areas[a].parentElement;
+      while (node && node !== document.body) {
+        if (node.querySelector('[data-testid="tweetButton"],[data-testid="tweetButtonInline"]')) {
+          roots.push(node);
+          break;
+        }
+        node = node.parentElement;
+      }
+    }
+    return roots;
+  }
+
+  function inComposer(el) {
+    for (var r = 0; r < composerRoots.length; r++) {
+      if (composerRoots[r].contains(el)) return true;
+    }
+    return false;
+  }
+
+  // "@name" of the article's author, taken from the User-Name block's profile link.
+  function authorOf(article) {
+    if (!article) return null;
+    if (authors.has(article)) return authors.get(article);
+    var link = article.querySelector('[data-testid="User-Name"] a[href^="/"]');
+    var m = link ? /^\/([A-Za-z0-9_]{1,15})(?:[/?#]|$)/.exec(link.getAttribute("href") || "") : null;
+    var author = m ? "@" + m[1] : null;
+    authors.set(article, author);
+    return author;
+  }
+
+  function roleOf(el) {
+    var explicit = lower(el, "role").split(/\s+/)[0];
+    if (explicit && explicit !== "presentation" && explicit !== "none" && explicit !== "generic") {
+      return explicit;
+    }
+    var tag = el.tagName.toLowerCase();
+    if (tag === "a") return el.hasAttribute("href") ? "link" : "";
+    if (tag === "input") {
+      var type = lower(el, "type") || "text";
+      return INPUT_ROLE[type] || "textbox";
+    }
+    if (tag === "select") return el.multiple ? "listbox" : "combobox";
+    var ce = el.getAttribute("contenteditable");
+    if (ce !== null && ce.toLowerCase() !== "false") return "textbox";
+    return IMPLICIT_ROLE[tag] || "";
+  }
+
+  function labelledBy(el) {
+    var ids = el.getAttribute("aria-labelledby");
+    if (!ids) return "";
+    var parts = [];
+    var list = ids.split(/\s+/);
+    for (var k = 0; k < list.length; k++) {
+      var ref = list[k] ? document.getElementById(list[k]) : null;
+      var t = ref ? oneLine(ref.textContent) : "";
+      if (t) parts.push(t);
+    }
+    return parts.join(" ");
+  }
+
+  // True when a post (article) is inside the element (an article itself is not "containing" one).
+  function holdsArticle(el, tag, inArticle) {
+    return tag !== "article" && !inArticle && !!el.querySelector("article");
+  }
+
+  // The nearest operable element at a point (see OPERABLE) as plain facts, or null when nothing is there.
+  // `opaque` = the point is inside an iframe or a shadow host, so the real target cannot be read.
+  function hitTargetAt(x, y) {
+    var top = document.elementFromPoint(x, y);
+    if (!top) return null;
+    if (hitCache.has(top)) return hitCache.get(top);
+    var topTag = top.tagName.toLowerCase();
+    var opaque = topTag === "iframe" || topTag === "frame" || topTag === "object" || topTag === "embed" || !!top.shadowRoot;
+    var el = top.closest(OPERABLE) || top;
+    var tag = el.tagName.toLowerCase();
+    var testid = el.getAttribute("data-testid") || "";
+    var role = roleOf(el);
+    var inArticle = tag !== "article" && !!el.closest("article");
+    var href = hrefParts(el);
+    var found = {
+      tag: tag,
+      testid: testid,
+      role: role,
+      name: clip(nameOf(el, role, tag, testid, inArticle, holdsArticle(el, tag, inArticle)), nameMax),
+      inArticle: inArticle,
+      hrefHost: href.host,
+      hrefPath: href.path,
+      inDialog: !!el.closest('[role="dialog"],[role="alertdialog"],[aria-modal="true"]'),
+      inSheet: !!el.closest('[data-testid="sheetDialog"]'),
+      opaque: opaque
+    };
+    hitCache.set(top, found);
+    return found;
+  }
+
+  // Inside an article only aria-label is used: the visible text is the post body and must not leave the page.
+  // An element that holds an article (a timeline cell, a dialog showing a post) is treated the same way.
+  function nameOf(el, role, tag, testid, inArticle, hasArticle) {
+    var label = oneLine(el.getAttribute("aria-label"));
+    if (hasArticle) return label;
+    var contentFirst = role === "alert" || role === "status" || role === "dialog" || role === "alertdialog";
+    if (label && !(contentFirst && !inArticle && !!oneLine(el.textContent))) return label;
+    if (inArticle) return "";
+    var by = labelledBy(el);
+    if (by) return by;
+    if (el.labels && el.labels.length > 0) {
+      var texts = [];
+      for (var k = 0; k < el.labels.length; k++) texts.push(oneLine(el.labels[k].textContent));
+      var joined = oneLine(texts.join(" "));
+      if (joined) return joined;
+    }
+    if (tag === "img") return oneLine(el.getAttribute("alt"));
+    if (NAME_FROM_CONTENT[role] === 1) {
+      var t = oneLine(el.textContent);
+      if (t) return t;
+    } else if (!role && testid) {
+      var brief = oneLine(el.textContent);
+      if (brief && brief.length <= 120) return brief;
+    }
+    return oneLine(el.getAttribute("aria-placeholder") || el.getAttribute("placeholder") || el.getAttribute("title"));
+  }
+
+  // The current value of a form control. Never read for password / checkbox / button-like inputs.
+  function valueOf(el, tag, type, role) {
+    if (tag === "input") {
+      if (NO_VALUE_TYPES[type] === 1) return null;
+      return String(el.value);
+    }
+    if (tag === "textarea") return String(el.value);
+    if (tag === "select") {
+      var picked = [];
+      for (var k = 0; k < el.selectedOptions.length; k++) picked.push(oneLine(el.selectedOptions[k].textContent));
+      return picked.join(", ");
+    }
+    if (role === "textbox" || role === "searchbox") {
+      var ce = el.getAttribute("contenteditable");
+      if (ce !== null && ce.toLowerCase() !== "false") return String(el.innerText || el.textContent || "");
+    }
+    return null;
+  }
+
+  function hrefParts(el) {
+    var out = { path: null, host: null };
+    if (el.tagName !== "A" || !el.hasAttribute("href")) return out;
+    try {
+      var u = new URL(el.href, location.href);
+      if (u.protocol === "http:" || u.protocol === "https:") {
+        out.path = u.pathname;
+        out.host = u.host === location.host ? null : u.host;
+      } else {
+        out.path = "";
+        out.host = u.protocol;
+      }
+    } catch (e) {
+      out.path = "";
+      out.host = "invalid:";
+    }
+    return out;
+  }
+
+  function describe(el, index) {
+    var tag = el.tagName.toLowerCase();
+    var type = tag === "input" ? lower(el, "type") || "text" : "";
+    if (type === "hidden") return null;
+    var testid = el.getAttribute("data-testid") || "";
+    var role = roleOf(el);
+    if (!role && !testid) return null;
+
+    var rect = el.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0)) return null;
+    var x0 = Math.max(0, rect.left);
+    var y0 = Math.max(0, rect.top);
+    var x1 = Math.min(width, rect.right);
+    var y1 = Math.min(height, rect.bottom);
+    if (!(x1 > x0 && y1 > y0)) return null;
+    var style = getComputedStyle(el);
+    if (style.visibility === "hidden" || style.display === "none") return null;
+
+    var article = tag === "article" ? el : el.closest("article");
+    var inArticle = tag !== "article" && !!article;
+    var cx = Math.round((x0 + x1) / 2);
+    var cy = Math.round((y0 + y1) / 2);
+    var top = document.elementFromPoint(cx, cy);
+    var hit = !!top && (top === el || el.contains(top));
+    var coveredBy = null;
+    if (!hit && top) {
+      coveredBy = { tag: top.tagName.toLowerCase(), testid: top.getAttribute("data-testid") || "", role: roleOf(top) };
+    }
+    var hitTarget = hit ? hitTargetAt(cx, cy) : null;
+    var hasArticle = holdsArticle(el, tag, inArticle);
+
+    var rawValue = inArticle ? null : valueOf(el, tag, type, role);
+    var href = hrefParts(el);
+    var selected = tag === "option" ? !!el.selected : triState(el.getAttribute("aria-selected"));
+    var checked = type === "checkbox" || type === "radio" ? !!el.checked : triState(el.getAttribute("aria-checked"));
+
+    return {
+      idx: index,
+      tag: tag,
+      testid: testid,
+      role: role,
+      name: clip(nameOf(el, role, tag, testid, inArticle, hasArticle), nameMax),
+      value: rawValue === null ? null : clip(rawValue, valueMax),
+      valueLength: rawValue === null ? 0 : Array.from(rawValue).length,
+      inputType: type,
+      hrefPath: href.path,
+      hrefHost: href.host,
+      disabled: !!el.disabled || el.getAttribute("aria-disabled") === "true",
+      checked: checked,
+      expanded: triState(el.getAttribute("aria-expanded")),
+      selected: selected,
+      focused: document.activeElement === el,
+      visible: parseFloat(style.opacity) > 0,
+      rect: { x: Math.round(rect.left), y: Math.round(rect.top), w: Math.round(rect.width), h: Math.round(rect.height) },
+      center: { x: cx, y: cy },
+      hit: hit,
+      coveredBy: coveredBy,
+      hitTarget: hitTarget,
+      containsArticle: hasArticle,
+      inArticle: inArticle,
+      author: authorOf(article),
+      inDialog: !!el.closest('[role="dialog"],[role="alertdialog"],[aria-modal="true"]'),
+      inAlert: !!el.closest('[role="alert"]'),
+      inSheet: !!el.closest('[data-testid="sheetDialog"]'),
+      inComposer: inComposer(el)
+    };
+  }
+}

@@ -1,0 +1,1426 @@
+//! 読み取り手順（検索・プロフィール・フォロー中・投稿 ID 指定）。
+//!
+//! 1 回の呼び出しは `BrowserHost::with_page(.., Purpose::Read, ..)` の中で完結する。
+//! ページ自身が出した GraphQL 要求の応答（`NetworkObserver`）を読み、スクロールで続きを出させる。
+//! 製品が X の内部 API を直接呼ぶことはなく、要求ヘッダー・Cookie も読まない。
+//! 応答本文が取れないときだけ DOM 方式（`dom_timeline`）で補う。返す本文は信頼できない外部データ。
+//!
+//! 本人確認（`x::account_check`）は [`ReadContext::verify_account`] で受ける（`server` が必ず渡す）。
+//! URL の組み立ては `x::urls` が正本。
+
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, SecondsFormat};
+use regex::Regex;
+use serde_json::{Value, json};
+
+use crate::browser::BrowserError;
+use crate::browser::cancel::CancelSignal;
+use crate::browser::host::{BrowserHost, Purpose};
+use crate::browser::network::{NetworkObserver, Observation};
+use crate::browser::page::CdpPage;
+use crate::browser::script::{self, ScriptOptions};
+use crate::browser::select::{self, Query, SelectError};
+use crate::error::{AppError, Result};
+use crate::x::cursor::{self, Binding, Boundary};
+use crate::x::dom_timeline;
+use crate::x::interactive::{self, KeptTab};
+use crate::x::timeline::{
+    self, DETAIL_OPERATIONS, FOLLOWING_OPERATIONS, PROFILE_OPERATIONS, Post, SEARCH_OPERATIONS,
+    compare_ids, is_post_id, parse_created_at,
+};
+use crate::x::urls;
+
+/// 1 回の既定の件数
+pub const DEFAULT_LIMIT: usize = 20;
+/// 1 回の最大件数
+pub const MAX_LIMIT: usize = 50;
+/// 一覧（検索・プロフィール・フォロー中）の全体の時間
+const TIMELINE_BUDGET: Duration = Duration::from_secs(45);
+/// スクロールの間隔（応答を待つ時間）
+const SCROLL_INTERVAL: Duration = Duration::from_millis(1500);
+/// スクロールの最大回数
+const MAX_SCROLLS: usize = 8;
+/// ページを開いてから最初の応答を待つ時間
+const FIRST_RESPONSE_WAIT: Duration = Duration::from_secs(15);
+/// 「フォロー中」へ切り替えた要求が出るのを待つ時間
+const TAB_SWITCH_WAIT: Duration = Duration::from_secs(10);
+/// `get_tweets` 全体の時間
+const DETAILS_BUDGET: Duration = Duration::from_secs(90);
+/// `get_tweets` で 1 件の最初の応答を待つ時間
+const DETAIL_FIRST_WAIT: Duration = Duration::from_secs(12);
+/// `get_tweets` で目的の投稿が無かったときに、別の操作の応答を待つ時間
+const DETAIL_SECOND_WAIT: Duration = Duration::from_secs(3);
+
+/// 応答を待つ時間。試験用ビルドだけが環境変数 `PLUMIVOX_READ_WAIT_MS` で上限を短くできる
+/// （応答なし・切り替え失敗の場面を待たせないため。製品のビルドでは既定のまま）
+fn wait_limit(default: Duration) -> Duration {
+    #[cfg(feature = "test-fixture")]
+    if let Some(ms) = std::env::var("PLUMIVOX_READ_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return default.min(Duration::from_millis(ms));
+    }
+    default
+}
+
+const TOOL_SEARCH: &str = "search_tweets";
+const TOOL_PROFILE: &str = "get_my_posts";
+const TOOL_FOLLOWING: &str = "get_following_feed";
+
+/// 画面の最下部へスクロールして、そのときの高さを返す（定数）
+const SCROLL_TO_BOTTOM: &str = "(function () { window.scrollTo(0, document.documentElement.scrollHeight); return document.documentElement.scrollHeight; })()";
+/// 今の画面の高さ（定数）
+const PAGE_HEIGHT: &str = "document.documentElement.scrollHeight";
+/// 「Rate limit exceeded」の画面か（真偽だけを返す定数。本文は持ち出さない）
+const RATE_LIMIT_PROBE: &str =
+    r#"/rate limit exceeded/i.test((document.body && document.body.innerText) || "")"#;
+
+/// 本人確認の口（S4 の `account_check` を包む）。失敗は `SESSION_REQUIRED`・`ACCOUNT_MISMATCH` など
+pub type AccountVerifier<'a> = &'a dyn Fn(&CdpPage, &CancelSignal) -> Result<()>;
+
+/// 読み取りの呼び出しに共通する文脈
+pub struct ReadContext<'a> {
+    pub host: &'a BrowserHost,
+    pub cancel: &'a CancelSignal,
+    /// アカウントの設定名（出力の `account`・cursor の束縛に使う）
+    pub account: &'a str,
+    /// X のユーザー名（プロファイルの選択・プロフィール URL に使う）
+    pub user_name: &'a str,
+    /// ページを開く前の本人確認。`None` なら確認しない（S4 の接続前の暫定）
+    pub verify_account: Option<AccountVerifier<'a>>,
+    /// 想定外の画面で止まったときに残したタブ（呼び出し側が `browserSession` にする）
+    pub kept: &'a std::sync::Mutex<Option<KeptTab>>,
+}
+
+// ---------------------------------------------------------------- 入力 ----
+
+/// `search_tweets` の入力
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchRequest {
+    pub keyword: String,
+    pub following: bool,
+    /// 開始（エポック秒, ISO 8601）
+    pub start: Option<(i64, String)>,
+    /// 終了（エポック秒, ISO 8601）
+    pub end: Option<(i64, String)>,
+    pub limit: usize,
+    pub cursor: Option<String>,
+}
+
+/// `get_my_posts` の入力
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileRequest {
+    pub include_replies: bool,
+    pub limit: usize,
+    pub cursor: Option<String>,
+}
+
+/// `get_following_feed` の入力
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowingRequest {
+    pub limit: usize,
+    pub cursor: Option<String>,
+}
+
+/// `get_tweets` の入力
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TweetsRequest {
+    /// 重複を除いた投稿 ID（指定順）
+    pub ids: Vec<String>,
+}
+
+fn bad(code: &str, message: &str) -> AppError {
+    AppError::new(code, message)
+}
+
+fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+fn read_limit(input: &Value) -> Result<usize> {
+    match input.get("limit") {
+        None | Some(Value::Null) => Ok(DEFAULT_LIMIT),
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (1..=MAX_LIMIT as u64).contains(n))
+            .map(|n| n as usize)
+            .ok_or_else(|| bad("INVALID_INPUT", "limit must be an integer from 1 to 50.")),
+    }
+}
+
+fn read_cursor(input: &Value) -> Result<Option<String>> {
+    match input.get("cursor") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
+        Some(_) => Err(bad(
+            "INVALID_CURSOR",
+            "The cursor must be a non-empty string.",
+        )),
+    }
+}
+
+/// 検索語の検証（語句は引用符で囲んで渡すので、引用符・バックスラッシュ・制御文字は拒否する）
+fn validate_keyword(keyword: &str) -> Result<String> {
+    let keyword = keyword.trim();
+    let invalid = keyword.is_empty()
+        || utf16_len(keyword) > 512
+        || keyword
+            .chars()
+            .any(|c| c == '"' || c == '\\' || c.is_control() || c == '\u{2028}' || c == '\u{2029}');
+    if invalid {
+        return Err(bad(
+            "INVALID_SEARCH",
+            "The keyword must be a non-empty phrase of at most 512 characters. Quotes, backslashes and control characters are not allowed.",
+        ));
+    }
+    Ok(keyword.to_string())
+}
+
+/// 検索の日時（ISO 8601・秒まで・タイムゾーン付き）を `(エポック秒, UTC の ISO 8601)` にする
+fn search_time(v: Option<&Value>) -> Result<Option<(i64, String)>> {
+    static FORMAT: OnceLock<Regex> = OnceLock::new();
+    let Some(v) = v.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let s = v.as_str().unwrap_or("");
+    let format = FORMAT.get_or_init(|| {
+        Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(Z|[+-]\d{2}:\d{2})$").unwrap()
+    });
+    if !format.is_match(s) {
+        return Err(bad(
+            "INVALID_SEARCH",
+            "Specify date-times in ISO 8601 with seconds precision and a time zone.",
+        ));
+    }
+    let missing = || {
+        bad(
+            "INVALID_SEARCH",
+            "The search date-time is invalid. Specify a date and time that exist.",
+        )
+    };
+    let t = DateTime::parse_from_rfc3339(s).map_err(|_| missing())?;
+    if s.get(17..19) == Some("60") {
+        return Err(missing());
+    }
+    Ok(Some((
+        t.timestamp(),
+        t.to_utc().to_rfc3339_opts(SecondsFormat::Secs, true),
+    )))
+}
+
+impl SearchRequest {
+    /// MCP の入力（`keyword`・`scope`・`startTime`・`endTime`・`limit`・`cursor`）を検証する
+    pub fn from_input(input: &Value) -> Result<Self> {
+        let keyword = validate_keyword(input["keyword"].as_str().unwrap_or(""))?;
+        let following = match input.get("scope").and_then(Value::as_str).unwrap_or("all") {
+            "all" => false,
+            "following" => true,
+            _ => return Err(bad("INVALID_SEARCH", "Set scope to all or following.")),
+        };
+        if input.get("maxAccounts").is_some() || input.get("followingCursor").is_some() {
+            return Err(bad(
+                "INVALID_SEARCH",
+                "maxAccounts and followingCursor are no longer supported.",
+            ));
+        }
+        let start = search_time(input.get("startTime"))?;
+        let end = search_time(input.get("endTime"))?;
+        if let (Some(s), Some(e)) = (&start, &end)
+            && s.0 >= e.0
+        {
+            return Err(bad(
+                "INVALID_SEARCH",
+                "The start time must be earlier than the end time.",
+            ));
+        }
+        Ok(SearchRequest {
+            keyword,
+            following,
+            start,
+            end,
+            limit: read_limit(input)?,
+            cursor: read_cursor(input)?,
+        })
+    }
+
+    fn scope(&self) -> &'static str {
+        if self.following { "following" } else { "all" }
+    }
+
+    fn conditions(&self) -> String {
+        let epoch =
+            |t: &Option<(i64, String)>| t.as_ref().map(|t| t.0.to_string()).unwrap_or_default();
+        cursor::condition_hash(
+            TOOL_SEARCH,
+            &[
+                &self.keyword,
+                self.scope(),
+                &epoch(&self.start),
+                &epoch(&self.end),
+            ],
+        )
+    }
+}
+
+impl ProfileRequest {
+    /// MCP の入力（`includeReplies`・`limit`・`cursor`）を検証する
+    pub fn from_input(input: &Value) -> Result<Self> {
+        let include_replies = match input.get("includeReplies") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(bad("INVALID_INPUT", "includeReplies must be a boolean.")),
+        };
+        Ok(ProfileRequest {
+            include_replies,
+            limit: read_limit(input)?,
+            cursor: read_cursor(input)?,
+        })
+    }
+}
+
+impl FollowingRequest {
+    /// MCP の入力（`limit`・`cursor`）を検証する
+    pub fn from_input(input: &Value) -> Result<Self> {
+        if input.get("maxAccounts").is_some() || input.get("followingCursor").is_some() {
+            return Err(bad(
+                "INVALID_INPUT",
+                "maxAccounts and followingCursor are no longer supported.",
+            ));
+        }
+        Ok(FollowingRequest {
+            limit: read_limit(input)?,
+            cursor: read_cursor(input)?,
+        })
+    }
+}
+
+impl TweetsRequest {
+    /// MCP の入力（`tweetIds`: 1〜20 件の数字の文字列）を検証する
+    pub fn from_input(input: &Value) -> Result<Self> {
+        let items = input["tweetIds"]
+            .as_array()
+            .filter(|a| (1..=20).contains(&a.len()))
+            .ok_or_else(|| bad("INVALID_INPUT", "Specify 1 to 20 post IDs."))?;
+        let mut seen = HashSet::new();
+        let mut ids = Vec::new();
+        for item in items {
+            let id = item
+                .as_str()
+                .filter(|s| is_post_id(s))
+                .ok_or_else(|| bad("INVALID_INPUT", "Post IDs must be numeric strings."))?;
+            if seen.insert(id) {
+                ids.push(id.to_string());
+            }
+        }
+        Ok(TweetsRequest { ids })
+    }
+}
+
+// ------------------------------------------------------------------ URL ----
+
+/// 検索の URL（組み立ては `x::urls`）
+fn search_target(req: &SearchRequest, since: Option<i64>, until: Option<i64>) -> String {
+    urls::search_url(
+        &urls::search_query(&req.keyword, since, until),
+        req.following,
+    )
+}
+
+/// プロフィールの URL。設定のユーザー名の形が不正なら失敗
+fn profile_target(user_name: &str, include_replies: bool) -> Result<String> {
+    urls::profile_url(user_name, include_replies)
+        .ok_or_else(|| bad("INVALID_INPUT", "The configured X user name is invalid."))
+}
+
+/// 個別の投稿の URL。ID の形は入力の検証で済んでいるが、念のため失敗を返す
+fn status_target(id: &str) -> Result<String> {
+    urls::status_url(id).ok_or_else(|| bad("INVALID_INPUT", "Post IDs must be numeric strings."))
+}
+
+// ------------------------------------------------------ 失敗の種類・解釈 ----
+
+enum Fail {
+    Browser(BrowserError),
+    App(AppError),
+}
+
+impl From<BrowserError> for Fail {
+    fn from(e: BrowserError) -> Self {
+        Fail::Browser(e)
+    }
+}
+
+impl From<AppError> for Fail {
+    fn from(e: AppError) -> Self {
+        Fail::App(e)
+    }
+}
+
+impl From<SelectError> for Fail {
+    fn from(e: SelectError) -> Self {
+        Fail::App(e.into())
+    }
+}
+
+fn unexpected_screen(message: &str) -> AppError {
+    AppError::new("BROWSER_UNEXPECTED_SCREEN", message)
+}
+
+fn rate_limited() -> AppError {
+    AppError::new(
+        "RATE_LIMITED",
+        "X rate-limited this read. It was not retried automatically. Wait before reading again.",
+    )
+}
+
+/// 応答の本文が X のレート制限（コード 88・「Rate limit exceeded」）を示しているか
+fn body_is_rate_limited(body: &Value) -> bool {
+    body["errors"].as_array().is_some_and(|errors| {
+        errors.iter().any(|e| {
+            e["code"] == 88
+                || e["message"]
+                    .as_str()
+                    .is_some_and(|m| m.to_ascii_lowercase().contains("rate limit exceeded"))
+        })
+    })
+}
+
+/// 観測 1 件の解釈
+enum Parsed {
+    Body(timeline::Extracted),
+    /// 本文が取れなかった（DOM 方式で補う）
+    NoBody,
+    /// X のエラーだけの本文（タイムラインを含まない）
+    ErrorsOnly,
+}
+
+fn interpret(obs: &Observation) -> Result<Parsed> {
+    if obs.status == Some(429) {
+        return Err(rate_limited());
+    }
+    let ok = !obs.failed && obs.status.is_some_and(|s| (200..300).contains(&s));
+    if !ok {
+        return Err(unexpected_screen("The timeline request did not succeed."));
+    }
+    let Some(body) = &obs.body else {
+        return Ok(Parsed::NoBody);
+    };
+    if body_is_rate_limited(body) {
+        return Err(rate_limited());
+    }
+    let extracted = timeline::extract(body);
+    match extracted.shape {
+        timeline::Shape::Timeline => Ok(Parsed::Body(extracted)),
+        // X のエラー本文。文面・コードは応答にも診断にも出さない。扱いは呼び出し側が決める
+        // （一覧は失敗、詳細は「その ID は見つからない」）
+        timeline::Shape::ErrorsOnly => Ok(Parsed::ErrorsOnly),
+        // 形が認識できない本文は、0 件の末尾とは扱わず DOM の方式で補う
+        timeline::Shape::Unrecognized => Ok(Parsed::NoBody),
+    }
+}
+
+// ------------------------------------------------------------ 収集の状態 ----
+
+/// 続きの読み飛ばし規則
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Skip {
+    Off,
+    /// 検索の続き: 境界の ID 以上（既に返した側）を落とす
+    AtOrAbove(String),
+    /// プロフィール・フォロー中の続き: 境界の投稿まで読み飛ばす
+    UntilBoundary {
+        id: String,
+        /// 境界より新しい投稿を見た（先頭の古い固定投稿を境界と取り違えない）
+        newer_seen: bool,
+        passed: bool,
+    },
+}
+
+struct Collector {
+    limit: usize,
+    seen: HashSet<String>,
+    posts: Vec<Post>,
+    skipped_promoted: usize,
+    /// 上限を超える投稿があった（続きがある）
+    overflow: bool,
+    skip: Skip,
+}
+
+impl Collector {
+    fn new(limit: usize, skip: Skip) -> Self {
+        Collector {
+            limit,
+            seen: HashSet::new(),
+            posts: Vec::new(),
+            skipped_promoted: 0,
+            overflow: false,
+            skip,
+        }
+    }
+
+    fn ingest(&mut self, posts: Vec<Post>, promoted: usize) {
+        self.skipped_promoted += promoted;
+        for post in posts {
+            if !self.seen.insert(post.id.clone()) || self.skipped(&post.id) {
+                continue;
+            }
+            if self.posts.len() < self.limit {
+                self.posts.push(post);
+            } else {
+                self.overflow = true;
+            }
+        }
+    }
+
+    fn skipped(&mut self, id: &str) -> bool {
+        match &mut self.skip {
+            Skip::Off => false,
+            Skip::AtOrAbove(boundary) => compare_ids(id, boundary) != Ordering::Less,
+            Skip::UntilBoundary {
+                id: boundary,
+                newer_seen,
+                passed,
+            } => {
+                if *passed {
+                    return false;
+                }
+                match compare_ids(id, boundary) {
+                    Ordering::Equal => {
+                        *passed = true;
+                        true
+                    }
+                    Ordering::Greater => {
+                        *newer_seen = true;
+                        true
+                    }
+                    Ordering::Less if *newer_seen => {
+                        *passed = true;
+                        false
+                    }
+                    Ordering::Less => true,
+                }
+            }
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.posts.len() >= self.limit
+    }
+
+    fn awaiting_boundary(&self) -> bool {
+        matches!(self.skip, Skip::UntilBoundary { passed: false, .. })
+    }
+}
+
+/// 一覧 1 回分の結果
+struct Outcome {
+    posts: Vec<Post>,
+    skipped_promoted: usize,
+    scrolls: usize,
+    reached_end: bool,
+    overflow: bool,
+    dom: bool,
+    /// 境界まで届かなかった
+    boundary_missed: bool,
+}
+
+impl Outcome {
+    fn stopped_by(&self, limit: usize) -> &'static str {
+        if self.reached_end && !self.overflow {
+            "end"
+        } else if self.posts.len() >= limit {
+            "limit"
+        } else {
+            "timeout"
+        }
+    }
+}
+
+/// 投稿の時刻（日時が無ければ ID（Snowflake）から）
+fn post_time(post: &Post) -> i64 {
+    post.created_at
+        .as_deref()
+        .and_then(parse_created_at)
+        .or_else(|| {
+            let id: u64 = post.id.parse().ok()?;
+            i64::try_from((id >> 22).checked_add(1_288_834_974_657)? / 1000).ok()
+        })
+        .unwrap_or(0)
+}
+
+fn next_boundary(out: &Outcome) -> Option<Boundary> {
+    out.posts.last().map(|p| Boundary {
+        oldest_id: p.id.clone(),
+        time: post_time(p),
+    })
+}
+
+/// 一覧の応答 JSON。`has_next` は「まだ先がありうる」こと
+fn page_json(ctx: &ReadContext, out: &Outcome, limit: usize, binding: &Binding) -> Value {
+    let stopped_by = out.stopped_by(limit);
+    let has_next = out.boundary_missed || (stopped_by != "end" && !out.posts.is_empty());
+    let boundary = if has_next { next_boundary(out) } else { None };
+    let next = boundary.and_then(|b| cursor::encode(binding, &b));
+    let mut coverage = json!({
+        "source": if out.dom { "dom" } else { "network" },
+        "scrolls": out.scrolls,
+        "reachedEnd": stopped_by == "end",
+        "stoppedBy": stopped_by,
+        "skippedPromoted": out.skipped_promoted,
+        "tweetContinuationAvailable": next.is_some(),
+    });
+    if out.boundary_missed {
+        coverage["tweetContinuationUnavailableReason"] = json!("scroll_limit");
+    } else if has_next && next.is_none() {
+        coverage["tweetContinuationUnavailableReason"] = json!("cursor_unavailable");
+    }
+    json!({
+        "account": ctx.account,
+        "tweets": out.posts.iter().map(Post::to_json).collect::<Vec<_>>(),
+        "hasNextPage": has_next,
+        "nextCursor": next,
+        "coverage": coverage,
+    })
+}
+
+// ------------------------------------------------------- ページの操作 ----
+
+/// `with_page` の中の処理を `Fail` で書けるようにする。アプリの失敗はタブを閉じてから返す
+fn run<T>(
+    ctx: &ReadContext,
+    f: impl FnOnce(&CdpPage) -> std::result::Result<T, Fail>,
+) -> Result<T> {
+    let launched = ctx
+        .host
+        .with_page_kept(ctx.user_name, Purpose::Read, ctx.cancel, |page| {
+            match f(page) {
+                Ok(v) => Ok((Ok(v), None)),
+                Err(Fail::Browser(e)) => Err(e),
+                // 想定外の画面で止まったら、タブを残して AI が `browser_snapshot` で見られるようにする
+                Err(Fail::App(e)) if e.code == "BROWSER_UNEXPECTED_SCREEN" => {
+                    let kept = interactive::keep_tab(page, &[], ctx.cancel);
+                    let ttl = kept.as_ref().map(|_| interactive::idle_ttl());
+                    if let Ok(mut slot) = ctx.kept.lock() {
+                        *slot = kept;
+                    }
+                    Ok((Err(e), ttl))
+                }
+                Err(Fail::App(e)) => Ok((Err(e), None)),
+            }
+        });
+    // 残すタブを記録できずに閉じた（`with_page_kept` が失敗を返した）ときは、実在しないタブの
+    // セッションを登録しないよう、残す指定を空に戻す
+    if launched.is_err()
+        && let Ok(mut slot) = ctx.kept.lock()
+    {
+        *slot = None;
+    }
+    launched?
+}
+
+/// Page・Network を有効にして観測を始め、本人確認をする
+fn prepare(
+    page: &CdpPage,
+    ctx: &ReadContext,
+    operations: &[&str],
+) -> std::result::Result<NetworkObserver, Fail> {
+    page.enable(ctx.cancel)?;
+    let observer = NetworkObserver::start(page, operations, ctx.cancel)?;
+    if let Some(verify) = ctx.verify_account {
+        verify(page, ctx.cancel)?;
+    }
+    Ok(observer)
+}
+
+/// 溜まっている観測を捨てる（前のページの要求を今回のものと混ぜない）
+fn drain(
+    observer: &mut NetworkObserver,
+    page: &CdpPage,
+    cancel: &CancelSignal,
+) -> std::result::Result<(), BrowserError> {
+    for _ in 0..50 {
+        if !observer.pump(page, Duration::from_millis(100), cancel)? {
+            break;
+        }
+    }
+    observer.take_done();
+    Ok(())
+}
+
+/// 今回のページで出た要求の観測を、時間内に 1 件待つ（古いものは読み飛ばす）
+fn wait_observation(
+    observer: &mut NetworkObserver,
+    page: &CdpPage,
+    operations: &[&str],
+    started: Instant,
+    timeout: Duration,
+    cancel: &CancelSignal,
+) -> std::result::Result<Option<Observation>, BrowserError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match observer.wait_for(page, operations, started, left, cancel)? {
+            Some(o) if o.requested_at >= started => return Ok(Some(o)),
+            Some(_) => {}
+            None => return Ok(None),
+        }
+    }
+}
+
+/// 最初の応答が来なかったときの失敗（レート制限の画面か、想定外の画面か）
+fn no_response(page: &CdpPage, cancel: &CancelSignal) -> Fail {
+    match page.evaluate(RATE_LIMIT_PROBE, cancel) {
+        Ok(Value::Bool(true)) => Fail::App(rate_limited()),
+        Err(e) => Fail::Browser(e),
+        Ok(_) => Fail::App(unexpected_screen(
+            "The expected timeline response did not arrive.",
+        )),
+    }
+}
+
+struct Run {
+    collector: Collector,
+    reached_end: bool,
+    dom: bool,
+    scrolls: usize,
+    /// 直前に見た Bottom cursor
+    last_cursor: Option<String>,
+}
+
+impl Run {
+    fn handle(&mut self, obs: &Observation) -> Result<()> {
+        match interpret(obs)? {
+            Parsed::Body(e) => {
+                // 末尾: 正しい形で投稿も広告も 0 件、かつ Bottom cursor が無いか前回と同じ
+                let empty = e.posts.is_empty() && e.skipped_promoted == 0;
+                if empty && (e.bottom_cursor.is_none() || e.bottom_cursor == self.last_cursor) {
+                    self.reached_end = true;
+                }
+                if e.bottom_cursor.is_some() {
+                    self.last_cursor.clone_from(&e.bottom_cursor);
+                }
+                self.collector.ingest(e.posts, e.skipped_promoted);
+            }
+            Parsed::NoBody => self.dom = true,
+            Parsed::ErrorsOnly => {
+                return Err(unexpected_screen(
+                    "The timeline response did not contain a timeline.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Outcome {
+        Outcome {
+            boundary_missed: self.collector.awaiting_boundary(),
+            overflow: self.collector.overflow,
+            skipped_promoted: self.collector.skipped_promoted,
+            posts: self.collector.posts,
+            scrolls: self.scrolls,
+            reached_end: self.reached_end,
+            dom: self.dom,
+        }
+    }
+}
+
+/// スクロールの 1 周: 最下部へ送り、間隔の間に届く応答を取り込む。応答が来たか、画面の高さが変わったかを返す
+fn scroll_once(
+    run: &mut Run,
+    observer: &mut NetworkObserver,
+    page: &CdpPage,
+    operations: &[&str],
+    started: Instant,
+    cancel: &CancelSignal,
+) -> std::result::Result<bool, Fail> {
+    let before = page.evaluate(SCROLL_TO_BOTTOM, cancel)?;
+    run.scrolls += 1;
+    let deadline = Instant::now() + wait_limit(SCROLL_INTERVAL);
+    let mut responded = false;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match wait_observation(observer, page, operations, started, left, cancel)? {
+            Some(o) => {
+                responded = true;
+                run.handle(&o)?;
+            }
+            None => break,
+        }
+    }
+    if run.dom {
+        run.collector
+            .ingest(dom_timeline::collect(page, cancel)?, 0);
+    }
+    let after = page.evaluate(PAGE_HEIGHT, cancel)?;
+    Ok(responded || after != before)
+}
+
+/// 最初の応答の後、件数・時間・回数の上限か末尾までスクロールする。
+/// `first` は、呼び出し側が既に受け取った最初の応答（無ければここで待つ）
+fn collect_timeline(
+    page: &CdpPage,
+    ctx: &ReadContext,
+    observer: &mut NetworkObserver,
+    operations: &[&str],
+    started: Instant,
+    collector: Collector,
+    first: Option<Observation>,
+) -> std::result::Result<Outcome, Fail> {
+    let cancel = ctx.cancel;
+    let first = match first {
+        Some(first) => first,
+        None => wait_observation(
+            observer,
+            page,
+            operations,
+            started,
+            wait_limit(FIRST_RESPONSE_WAIT),
+            cancel,
+        )?
+        .ok_or_else(|| no_response(page, cancel))?,
+    };
+    let mut run = Run {
+        collector,
+        reached_end: false,
+        dom: false,
+        scrolls: 0,
+        last_cursor: None,
+    };
+    run.handle(&first)?;
+    if run.dom {
+        run.collector
+            .ingest(dom_timeline::collect(page, cancel)?, 0);
+    }
+    let deadline = started + TIMELINE_BUDGET;
+    let mut extra_wait_used = false;
+    while !run.reached_end
+        && !(run.collector.full() && !run.collector.awaiting_boundary())
+        && run.scrolls < MAX_SCROLLS
+        && Instant::now() < deadline
+    {
+        cancel.check()?;
+        if !scroll_once(&mut run, observer, page, operations, started, cancel)? {
+            // 0 件のまま、次のページの cursor がある（ネットワークの方式）間は、遅れて届くだけかもしれない。
+            // 末尾と断定する前に 1 回だけ追加で待ち、それでも来なければ末尾とは言わない
+            let empty_with_cursor =
+                !run.dom && run.collector.posts.is_empty() && run.last_cursor.is_some();
+            if empty_with_cursor && !extra_wait_used {
+                extra_wait_used = true;
+                continue;
+            }
+            // DOM 方式で 1 件も取れていない間は、動きが無いだけでは末尾と断定しない
+            run.reached_end = !empty_with_cursor && (!run.dom || !run.collector.posts.is_empty());
+            break;
+        }
+    }
+    Ok(run.finish())
+}
+
+/// URL を開いて一覧を集める
+fn read_url(
+    ctx: &ReadContext,
+    operations: &'static [&'static str],
+    url: &str,
+    collector: Collector,
+) -> Result<Outcome> {
+    run(ctx, |page| {
+        let mut observer = prepare(page, ctx, operations)?;
+        drain(&mut observer, page, ctx.cancel)?;
+        let started = Instant::now();
+        page.navigate(url, ctx.cancel)?;
+        collect_timeline(
+            page,
+            ctx,
+            &mut observer,
+            operations,
+            started,
+            collector,
+            None,
+        )
+    })
+}
+
+/// ホームを開いて「フォロー中」（タブ一覧の 2 番目）へ切り替え、切り替え後に出た HomeLatestTimeline の
+/// 最初の応答を返す。
+///
+/// 本人確認でホームを開いたときに同じ操作の要求が先に出ていることがあるので、「出たことがある」ではなく、
+/// 切り替えの操作より後（既に選ばれていて押さないときは、ホームを開く直前より後）に出た要求の観測だけを見る。
+fn open_following_tab(
+    page: &CdpPage,
+    observer: &mut NetworkObserver,
+    cancel: &CancelSignal,
+) -> std::result::Result<Observation, Fail> {
+    let mut since = Instant::now();
+    page.navigate(&urls::home_url(), cancel)?;
+    let view = script::collect(page, &ScriptOptions::default(), cancel)?;
+    let tabs = select::find(&view.candidates, &Query::new().role("tab").in_dialog(false));
+    let second = tabs
+        .get(1)
+        .ok_or_else(|| unexpected_screen("The home timeline tabs were not found."))?;
+    if second.selected != Some(true) {
+        let point = select::clickable_point(second)?;
+        page.prepare_for_input(cancel)?;
+        since = Instant::now();
+        page.click_at(point.x, point.y, cancel)?;
+    }
+    wait_observation(
+        observer,
+        page,
+        FOLLOWING_OPERATIONS,
+        since,
+        wait_limit(TAB_SWITCH_WAIT),
+        cancel,
+    )?
+    .ok_or_else(|| match page.evaluate(RATE_LIMIT_PROBE, cancel) {
+        Ok(Value::Bool(true)) => Fail::App(rate_limited()),
+        Err(e) => Fail::Browser(e),
+        Ok(_) => {
+            unexpected_screen("Switching to the Following timeline could not be confirmed.").into()
+        }
+    })
+}
+
+fn read_following_tab(ctx: &ReadContext, collector: Collector) -> Result<Outcome> {
+    run(ctx, |page| {
+        let mut observer = prepare(page, ctx, FOLLOWING_OPERATIONS)?;
+        drain(&mut observer, page, ctx.cancel)?;
+        let started = Instant::now();
+        let first = open_following_tab(page, &mut observer, ctx.cancel)?;
+        collect_timeline(
+            page,
+            ctx,
+            &mut observer,
+            FOLLOWING_OPERATIONS,
+            started,
+            collector,
+            Some(first),
+        )
+    })
+}
+
+// -------------------------------------------------------- 公開の入口 ----
+
+/// `search_tweets`。出力は `{account, scope, keyword, startTime, endTime, tweets, hasNextPage, nextCursor, coverage}`
+pub fn search_tweets(ctx: &ReadContext, req: &SearchRequest) -> Result<Value> {
+    let conditions = req.conditions();
+    let binding = Binding {
+        tool: TOOL_SEARCH,
+        account: ctx.account,
+        user_name: ctx.user_name,
+        conditions: &conditions,
+    };
+    let (skip, until) = match &req.cursor {
+        None => (Skip::Off, req.end.as_ref().map(|e| e.0)),
+        Some(c) => {
+            let b = cursor::decode(c, &binding)?;
+            let resume = b.time.saturating_add(1);
+            // 境界の秒に残りがありうるので 1 秒進め、既に返した側は ID で落とす
+            (
+                Skip::AtOrAbove(b.oldest_id),
+                Some(req.end.as_ref().map_or(resume, |e| e.0.min(resume))),
+            )
+        }
+    };
+    let since = req.start.as_ref().map(|s| s.0);
+    let mut response = if until.is_some_and(|u| since.is_some_and(|s| u <= s)) {
+        let empty = Outcome {
+            posts: Vec::new(),
+            skipped_promoted: 0,
+            scrolls: 0,
+            reached_end: true,
+            overflow: false,
+            dom: false,
+            boundary_missed: false,
+        };
+        page_json(ctx, &empty, req.limit, &binding)
+    } else {
+        let url = search_target(req, since, until);
+        let out = read_url(
+            ctx,
+            SEARCH_OPERATIONS,
+            &url,
+            Collector::new(req.limit, skip),
+        )?;
+        page_json(ctx, &out, req.limit, &binding)
+    };
+    response["scope"] = json!(req.scope());
+    response["keyword"] = json!(req.keyword);
+    response["startTime"] = json!(req.start.as_ref().map(|s| &s.1));
+    response["endTime"] = json!(req.end.as_ref().map(|e| &e.1));
+    Ok(response)
+}
+
+/// `get_my_posts`。出力は `{account, tweets, hasNextPage, nextCursor, coverage}`
+pub fn get_my_posts(ctx: &ReadContext, req: &ProfileRequest) -> Result<Value> {
+    let url = profile_target(ctx.user_name, req.include_replies)?;
+    let conditions = cursor::condition_hash(
+        TOOL_PROFILE,
+        &[if req.include_replies {
+            "replies"
+        } else {
+            "posts"
+        }],
+    );
+    let binding = Binding {
+        tool: TOOL_PROFILE,
+        account: ctx.account,
+        user_name: ctx.user_name,
+        conditions: &conditions,
+    };
+    let skip = resume_skip(req.cursor.as_deref(), &binding)?;
+    let out = read_url(
+        ctx,
+        PROFILE_OPERATIONS,
+        &url,
+        Collector::new(req.limit, skip),
+    )?;
+    Ok(page_json(ctx, &out, req.limit, &binding))
+}
+
+/// `get_following_feed`。出力は `{account, tweets, hasNextPage, nextCursor, coverage}`
+pub fn get_following_feed(ctx: &ReadContext, req: &FollowingRequest) -> Result<Value> {
+    let conditions = cursor::condition_hash(TOOL_FOLLOWING, &[]);
+    let binding = Binding {
+        tool: TOOL_FOLLOWING,
+        account: ctx.account,
+        user_name: ctx.user_name,
+        conditions: &conditions,
+    };
+    let skip = resume_skip(req.cursor.as_deref(), &binding)?;
+    let out = read_following_tab(ctx, Collector::new(req.limit, skip))?;
+    Ok(page_json(ctx, &out, req.limit, &binding))
+}
+
+fn resume_skip(cursor_text: Option<&str>, binding: &Binding) -> Result<Skip> {
+    Ok(match cursor_text {
+        None => Skip::Off,
+        Some(c) => Skip::UntilBoundary {
+            id: cursor::decode(c, binding)?.oldest_id,
+            newer_seen: false,
+            passed: false,
+        },
+    })
+}
+
+/// `get_tweets`。出力は `{account, tweets, unfetchedIds, coverage:{source, skippedPromoted}}`。
+/// 全体 90 秒を超えた分は `unfetchedIds`。見つからなかった ID は、削除と断定せず単に含めない
+pub fn get_tweets(ctx: &ReadContext, req: &TweetsRequest) -> Result<Value> {
+    let (posts, unfetched, dom) = run(ctx, |page| fetch_details(page, ctx, &req.ids))?;
+    Ok(json!({
+        "account": ctx.account,
+        "tweets": posts.iter().map(Post::to_json).collect::<Vec<_>>(),
+        "unfetchedIds": unfetched,
+        "coverage": {"source": if dom { "dom" } else { "network" }, "skippedPromoted": 0},
+    }))
+}
+
+fn fetch_details(
+    page: &CdpPage,
+    ctx: &ReadContext,
+    ids: &[String],
+) -> std::result::Result<(Vec<Post>, Vec<String>, bool), Fail> {
+    let cancel = ctx.cancel;
+    let mut observer = prepare(page, ctx, DETAIL_OPERATIONS)?;
+    let deadline = Instant::now() + DETAILS_BUDGET;
+    let (mut posts, mut unfetched, mut dom) = (Vec::new(), Vec::new(), false);
+    for id in ids {
+        cancel.check()?;
+        if Instant::now() >= deadline {
+            unfetched.push(id.clone());
+            continue;
+        }
+        drain(&mut observer, page, cancel)?;
+        let started = Instant::now();
+        page.navigate(&status_target(id)?, cancel)?;
+        let (found, used_dom) = fetch_one(page, &mut observer, id, started, deadline, cancel)?;
+        dom |= used_dom;
+        posts.extend(found);
+    }
+    Ok((posts, unfetched, dom))
+}
+
+/// 1 件の投稿を、詳細の応答（無ければ DOM）から探す
+fn fetch_one(
+    page: &CdpPage,
+    observer: &mut NetworkObserver,
+    id: &str,
+    started: Instant,
+    deadline: Instant,
+    cancel: &CancelSignal,
+) -> std::result::Result<(Option<Post>, bool), Fail> {
+    let left = |cap: Duration| cap.min(deadline.saturating_duration_since(Instant::now()));
+    let mut wait = left(wait_limit(DETAIL_FIRST_WAIT));
+    let mut used_dom = false;
+    let mut first = true;
+    while let Some(obs) =
+        wait_observation(observer, page, DETAIL_OPERATIONS, started, wait, cancel)?
+    {
+        match interpret(&obs)? {
+            Parsed::Body(e) => {
+                if let Some(post) = e.posts.into_iter().find(|p| p.id == id) {
+                    return Ok((Some(post), used_dom));
+                }
+            }
+            Parsed::NoBody => {
+                used_dom = true;
+                let found = dom_timeline::collect(page, cancel)?;
+                if let Some(post) = found.into_iter().find(|p| p.id == id) {
+                    return Ok((Some(post), true));
+                }
+            }
+            // 存在しない・削除済み・凍結など。この ID は「見つからない」として次へ進む
+            Parsed::ErrorsOnly => return Ok((None, used_dom)),
+        }
+        first = false;
+        wait = left(wait_limit(DETAIL_SECOND_WAIT));
+    }
+    if first {
+        return Err(no_response(page, cancel));
+    }
+    Ok((None, used_dom))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn post(id: &str) -> Post {
+        Post {
+            id: id.to_string(),
+            ..Post::default()
+        }
+    }
+
+    fn posts(ids: &[&str]) -> Vec<Post> {
+        ids.iter().map(|i| post(i)).collect()
+    }
+
+    fn ids(c: &Collector) -> Vec<&str> {
+        c.posts.iter().map(|p| p.id.as_str()).collect()
+    }
+
+    fn observation(status: Option<u16>, body: Option<Value>, failed: bool) -> Observation {
+        Observation {
+            request_id: "1".into(),
+            kind: crate::browser::network::RequestKind::Graphql,
+            operation: "SearchTimeline".into(),
+            status,
+            body,
+            body_issue: None,
+            failed,
+            requested_at: Instant::now(),
+            wall_time: None,
+        }
+    }
+
+    #[test]
+    fn keyword_rules_are_kept() {
+        assert_eq!(validate_keyword("  hello world ").unwrap(), "hello world");
+        for no in [
+            "",
+            "   ",
+            "a\"b",
+            "a\\b",
+            "a\nb",
+            "a\u{2028}b",
+            &"x".repeat(513),
+        ] {
+            assert_eq!(
+                validate_keyword(no).unwrap_err().code,
+                "INVALID_SEARCH",
+                "{no:?}"
+            );
+        }
+        assert!(validate_keyword(&"x".repeat(512)).is_ok());
+    }
+
+    #[test]
+    fn search_time_needs_iso_with_zone() {
+        let (epoch, text) = search_time(Some(&json!("2026-10-01T00:00:00+09:00")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(epoch, 1_790_780_400);
+        assert_eq!(text, "2026-09-30T15:00:00Z");
+        assert_eq!(search_time(None).unwrap(), None);
+        for no in [
+            "2026-10-01",
+            "2026-10-01T00:00:00",
+            "2026-13-01T00:00:00Z",
+            "2026-10-01T00:00:60Z",
+            "",
+        ] {
+            assert_eq!(
+                search_time(Some(&json!(no))).unwrap_err().code,
+                "INVALID_SEARCH",
+                "{no}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_input_is_validated() {
+        let ok = SearchRequest::from_input(&json!({"keyword":"rust","scope":"following","startTime":"2026-10-01T00:00:00Z","endTime":"2026-10-02T00:00:00Z","limit":5})).unwrap();
+        assert!(ok.following && ok.limit == 5 && ok.cursor.is_none());
+        for bad in [
+            json!({"keyword":"x","scope":"others"}),
+            json!({"keyword":"x","maxAccounts":50}),
+            json!({"keyword":"x","followingCursor":"c"}),
+            json!({"keyword":"x","startTime":"2026-10-02T00:00:00Z","endTime":"2026-10-01T00:00:00Z"}),
+            json!({"keyword":"x","limit":0}),
+            json!({"keyword":"x","limit":51}),
+            json!({"keyword":"x","cursor":""}),
+        ] {
+            assert!(SearchRequest::from_input(&bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            SearchRequest::from_input(&json!({"keyword":"x"}))
+                .unwrap()
+                .limit,
+            DEFAULT_LIMIT
+        );
+    }
+
+    #[test]
+    fn other_inputs_are_validated() {
+        assert!(ProfileRequest::from_input(&json!({"includeReplies":"yes"})).is_err());
+        assert!(
+            ProfileRequest::from_input(&json!({"includeReplies":true}))
+                .unwrap()
+                .include_replies
+        );
+        assert!(FollowingRequest::from_input(&json!({"maxAccounts":100})).is_err());
+        let t = TweetsRequest::from_input(&json!({"tweetIds":["1","2","1"]})).unwrap();
+        assert_eq!(t.ids, ["1", "2"]);
+        for bad in [
+            json!({}),
+            json!({"tweetIds":[]}),
+            json!({"tweetIds":["x"]}),
+            json!({"tweetIds":[1]}),
+        ] {
+            assert!(TweetsRequest::from_input(&bad).is_err(), "{bad}");
+        }
+        let many: Vec<String> = (1..=21).map(|n| n.to_string()).collect();
+        assert!(TweetsRequest::from_input(&json!({"tweetIds": many})).is_err());
+    }
+
+    #[test]
+    fn invalid_user_name_is_rejected_for_the_profile_url() {
+        assert_eq!(
+            profile_target("alice_1", true).unwrap(),
+            "https://x.com/alice_1/with_replies"
+        );
+        assert_eq!(
+            profile_target("a/b", false).unwrap_err().code,
+            "INVALID_INPUT"
+        );
+    }
+
+    #[test]
+    fn interpret_maps_statuses_and_rate_limits() {
+        let ok = observation(
+            Some(200),
+            Some(json!({"data": {"timeline": {"instructions": []}}})),
+            false,
+        );
+        assert!(matches!(interpret(&ok), Ok(Parsed::Body(_))));
+        let unrecognized = observation(Some(200), Some(json!({"data": {}})), false);
+        assert!(matches!(interpret(&unrecognized), Ok(Parsed::NoBody)));
+        let errors_only = observation(
+            Some(200),
+            Some(json!({"errors":[{"code":131,"message":"x"}]})),
+            false,
+        );
+        assert!(matches!(interpret(&errors_only), Ok(Parsed::ErrorsOnly)));
+        let mut run = Run {
+            collector: Collector::new(10, Skip::Off),
+            reached_end: false,
+            dom: false,
+            scrolls: 0,
+            last_cursor: None,
+        };
+        assert_eq!(
+            run.handle(&errors_only).err().unwrap().code,
+            "BROWSER_UNEXPECTED_SCREEN"
+        );
+        let no_body = observation(Some(200), None, false);
+        assert!(matches!(interpret(&no_body), Ok(Parsed::NoBody)));
+        let limited = observation(Some(429), None, false);
+        assert_eq!(interpret(&limited).err().unwrap().code, "RATE_LIMITED");
+        let by_code = observation(
+            Some(200),
+            Some(json!({"errors":[{"code":88,"message":"x"}]})),
+            false,
+        );
+        assert_eq!(interpret(&by_code).err().unwrap().code, "RATE_LIMITED");
+        let by_text = observation(
+            Some(200),
+            Some(json!({"errors":[{"message":"Rate limit exceeded"}]})),
+            false,
+        );
+        assert_eq!(interpret(&by_text).err().unwrap().code, "RATE_LIMITED");
+        for bad in [
+            observation(Some(500), None, false),
+            observation(None, None, true),
+            observation(Some(403), None, false),
+        ] {
+            assert_eq!(
+                interpret(&bad).err().unwrap().code,
+                "BROWSER_UNEXPECTED_SCREEN"
+            );
+        }
+    }
+
+    #[test]
+    fn collector_dedups_truncates_and_reports_overflow() {
+        let mut c = Collector::new(2, Skip::Off);
+        c.ingest(posts(&["5", "4", "4"]), 1);
+        c.ingest(posts(&["3", "5"]), 2);
+        assert_eq!(ids(&c), ["5", "4"]);
+        assert!(c.overflow && c.full());
+        assert_eq!(c.skipped_promoted, 3);
+    }
+
+    #[test]
+    fn search_resume_drops_already_returned_ids() {
+        let mut c = Collector::new(5, Skip::AtOrAbove("100".into()));
+        c.ingest(posts(&["101", "100", "99", "98"]), 0);
+        assert_eq!(ids(&c), ["99", "98"]);
+    }
+
+    #[test]
+    fn boundary_resume_skips_through_the_boundary() {
+        let skip = || Skip::UntilBoundary {
+            id: "100".into(),
+            newer_seen: false,
+            passed: false,
+        };
+        let mut c = Collector::new(5, skip());
+        c.ingest(posts(&["130", "120"]), 0);
+        assert!(c.awaiting_boundary() && c.posts.is_empty());
+        c.ingest(posts(&["100", "90", "80"]), 0);
+        assert_eq!(ids(&c), ["90", "80"]);
+        assert!(!c.awaiting_boundary());
+        // 境界の投稿が消えていても、それより古い最初の投稿から再開する
+        let mut gone = Collector::new(5, skip());
+        gone.ingest(posts(&["130", "95", "90"]), 0);
+        assert_eq!(ids(&gone), ["95", "90"]);
+        // 先頭の古い固定投稿を境界の通過と取り違えない
+        let mut pinned = Collector::new(5, skip());
+        pinned.ingest(posts(&["10", "130", "100", "90"]), 0);
+        assert_eq!(ids(&pinned), ["90"]);
+    }
+
+    #[test]
+    fn end_needs_a_timeline_with_no_posts_and_no_new_bottom_cursor() {
+        let page = |entries: Value| {
+            observation(
+                Some(200),
+                Some(json!({"data": {"timeline": {"instructions": [
+                    {"type": "TimelineAddEntries", "entries": entries}
+                ]}}})),
+                false,
+            )
+        };
+        let cursor = |value: &str| json!([{"content": {"cursorType": "Bottom", "value": value}}]);
+        let mut run = Run {
+            collector: Collector::new(5, Skip::Off),
+            reached_end: false,
+            dom: false,
+            scrolls: 0,
+            last_cursor: None,
+        };
+        // 空でも新しい Bottom cursor があれば、末尾ではない
+        run.handle(&page(cursor("a"))).unwrap();
+        assert!(!run.reached_end);
+        // 前回と同じ Bottom cursor の空ページは末尾
+        run.handle(&page(cursor("a"))).unwrap();
+        assert!(run.reached_end);
+        // cursor の無い空ページも末尾
+        run.reached_end = false;
+        run.handle(&page(json!([]))).unwrap();
+        assert!(run.reached_end);
+        // 形が認識できない本文は末尾ではなく DOM へ回す
+        run.reached_end = false;
+        run.handle(&observation(Some(200), Some(json!({"data": {}})), false))
+            .unwrap();
+        assert!(!run.reached_end && run.dom);
+    }
+
+    #[test]
+    fn page_json_reports_coverage_and_cursor() {
+        let outcome = |n: &[&str], reached_end: bool, overflow: bool, missed: bool| Outcome {
+            posts: posts(n),
+            skipped_promoted: 2,
+            scrolls: 3,
+            reached_end,
+            overflow,
+            dom: false,
+            boundary_missed: missed,
+        };
+        let host = BrowserHost::new(None);
+        let cancel = CancelSignal::never();
+        let kept = std::sync::Mutex::new(None);
+        let ctx = ReadContext {
+            host: &host,
+            cancel: &cancel,
+            account: "main",
+            user_name: "Alice",
+            verify_account: None,
+            kept: &kept,
+        };
+        let conditions = "h";
+        let binding = Binding {
+            tool: TOOL_PROFILE,
+            account: "main",
+            user_name: "Alice",
+            conditions,
+        };
+
+        let end = page_json(
+            &ctx,
+            &outcome(&["2", "1"], true, false, false),
+            20,
+            &binding,
+        );
+        assert_eq!(end["hasNextPage"], false);
+        assert_eq!(end["nextCursor"], Value::Null);
+        assert_eq!(end["coverage"]["stoppedBy"], "end");
+        assert_eq!(end["coverage"]["skippedPromoted"], 2);
+
+        let limit = page_json(
+            &ctx,
+            &outcome(&["2", "1"], false, false, false),
+            2,
+            &binding,
+        );
+        assert_eq!(limit["hasNextPage"], true);
+        assert_eq!(limit["coverage"]["stoppedBy"], "limit");
+        let next = limit["nextCursor"].as_str().unwrap();
+        assert_eq!(cursor::decode(next, &binding).unwrap().oldest_id, "1");
+
+        let missed = page_json(&ctx, &outcome(&[], false, false, true), 20, &binding);
+        assert_eq!(missed["hasNextPage"], true);
+        assert_eq!(missed["nextCursor"], Value::Null);
+        assert_eq!(
+            missed["coverage"]["tweetContinuationUnavailableReason"],
+            "scroll_limit"
+        );
+    }
+
+    #[test]
+    fn post_time_falls_back_to_the_snowflake() {
+        let mut p = post("1539202764000000000");
+        p.created_at = Some("Wed Oct 10 20:19:24 +0000 2018".into());
+        assert_eq!(post_time(&p), 1_539_202_764);
+        assert_eq!(post_time(&post("1")), 1_288_834_974);
+    }
+}

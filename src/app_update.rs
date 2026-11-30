@@ -5,13 +5,13 @@
 //! `D:\Dev\APP-DISTRIBUTION.md`（多プロセス型）、参考実装は Remnifold の `native/src/app_update.rs`。
 //!
 //! # 多プロセス型としての設計
-//! Plumivox は、Claude Code・Codex のセッションごとに stdio の MCP が常駐し、管理プロキシを使うと
-//! 共有中継 daemon（`--proxy-daemon`。MCP の `current_exe()` から起動するので導入先配下の実行ファイル）も動く。
+//! Plumivox は、Claude Code・Codex のセッションごとに stdio の MCP が常駐する（導入先配下の実行ファイルが
+//! 複数同時に動く）。
 //! Velopack の適用（`Update.exe apply`）は導入先の自分以外の全プロセスを強制終了するため、
-//! 日中に適用すると別セッションの MCP や中継を巻き込む。そこで次のように分ける。
+//! 日中に適用すると別セッションの MCP を巻き込む。そこで次のように分ける。
 //! - 起動時の自動適用は全サブコマンドで切る（[`startup`]）。
 //! - 確認と取得は、長く動く stdio MCP の別スレッドで行う（[`spawn_background`]）。取得だけで適用しない。
-//! - 適用はログオン時の `--update-apply`（[`update_apply`]）だけ。導入先に他のプロセス（daemon を含む）が
+//! - 適用はログオン時の `--update-apply`（[`update_apply`]）だけ。導入先に他のプロセス（別セッションの MCP など）が
 //!   無いことを確かめ、署名者を検証してから、再起動なしで適用する。
 //! - Claude Code・Codex への MCP 登録とログオン時の適用の登録は、全 OS で [`registration`] が状態ファイル
 //!   （`setup-registration.json`）とあわせて行う。Windows では Velopack のフック（install / updated /
@@ -24,7 +24,7 @@
 //! 設定（`auto_update`）と確認・失敗時刻・診断ログ・排他用ロック・登録状態は、データフォルダー
 //! （Windows `%LOCALAPPDATA%\Kagayoi\Plumivox`、macOS `~/Library/Application Support/Kagayoi/Plumivox`）の
 //! 子 `app-update\` に置く。Velopack の導入先（`current\`）は更新で入れ替わるため使わない。
-//! データフォルダー自体はセッション保存と同じ本人限定の手順（[`crate::session::private_data_root`]）で作る。
+//! データフォルダー自体はセッション保存と同じ本人限定の手順（[`crate::storage::private_data_root`]）で作る。
 //!
 //! # フィード
 //! 更新元の生成は [`update_source`] の1か所に閉じる。
@@ -261,9 +261,9 @@ fn manager() -> Result<UpdateManager> {
 pub(crate) fn state_dir() -> Option<PathBuf> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
-        let root = crate::session::private_data_root()?;
+        let root = crate::storage::private_data_root()?;
         let dir = root.join(STATE_DIR_NAME);
-        create_private_dir(&dir).ok()?;
+        create_private_dir(&dir, "update state").ok()?;
         Some(dir)
     })
     .clone()
@@ -271,13 +271,14 @@ pub(crate) fn state_dir() -> Option<PathBuf> {
 
 /// 状態フォルダーを作る。Windows は親（本人限定 DACL）を継承し、Unix は 0700 で作る
 /// （macOS のセットアップは他者が読める階層を `ACL_UNSAFE` として拒否するため）。
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+/// 新しく作ったときは `Ok(true)`、既にあるフォルダーなら `Ok(false)`。`what` は拒否時のログの主語。
+fn create_private_dir(dir: &Path, what: &str) -> std::io::Result<bool> {
     match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => return Ok(()),
+        Ok(meta) if meta.is_dir() && !crate::storage::is_link(&meta) => return Ok(false),
         Ok(_) => {
-            return Err(std::io::Error::other(
-                "the update state path is not a directory",
-            ));
+            return Err(std::io::Error::other(format!(
+                "the {what} path is not a directory"
+            )));
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
@@ -285,12 +286,13 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().mode(0o700).create(dir)
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
     }
     #[cfg(not(unix))]
     {
-        fs::create_dir(dir)
+        fs::create_dir(dir)?;
     }
+    Ok(true)
 }
 
 /// 診断ログへ1行足す。失敗は無視し（ログのために本処理を失敗させない）、肥大化したら作り直す。
@@ -363,7 +365,38 @@ fn register_everything(label: &str, fresh: bool) {
             "{label}: previous registration state not reset: {error}"
         ));
     }
+    ensure_browser_root(label);
     registration::ensure(&dir, &context, label);
+}
+
+/// 状態ルートの下の `browser` フォルダー（ブラウザのプロファイルの親）を、Setup の導入フックで先に作る。
+/// Claude デスクトップ（MSIX）の中のプロセスは、`AppData\Local` 直下の新規フォルダーが専用領域へ送られ、
+/// 外から見えなくなる。導入フックは Setup 自身のプロセスで動くので、ここで作れば本物の場所に入る
+/// （`--setup` や初回のログインが MSIX の中で動いても、既にある本物のフォルダーを使う）。
+/// 失敗は診断ログに残すだけで、登録は止めない。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ensure_browser_root(label: &str) {
+    // 状態ルートは `state_dir` と同じく既定の場所だけを使い（`PLUMIVOX_STATE_DIR` は見ない）、
+    // 検査と本人限定化を済ませたものを受け取る。
+    let Some(root) = crate::storage::private_data_root() else {
+        return;
+    };
+    let browser = root.join("browser");
+    let other = |message: &str| std::io::Error::other(message.to_owned());
+    let result = crate::storage::validate_directory(&browser)
+        .map_err(|_| other("the browser folder location is not allowed"))
+        .and_then(|()| create_private_dir(&browser, "browser folder"))
+        .and_then(|created| {
+            if created {
+                crate::storage::private_directory(&browser)
+                    .map_err(|_| other("the browser folder could not be made private"))
+            } else {
+                Ok(())
+            }
+        });
+    if let Err(error) = result {
+        log_line(&format!("{label}: browser folder not created: {error}"));
+    }
 }
 
 /// アンインストール前の解除。Claude Code・Codex の登録とログオン時の適用を外す。
@@ -592,7 +625,7 @@ pub enum ApplyOutcome {
     Disabled,
     /// 保留中の更新が無い。
     NothingPending,
-    /// 導入先から他のプロセス（MCP・中継 daemon など）が動いているため、適用しなかった（次のログオンに回す）。
+    /// 導入先から他のプロセス（別セッションの MCP など）が動いているため、適用しなかった（次のログオンに回す）。
     Busy(Vec<u32>),
     /// 署名者などの検証に通らず、適用しなかった。
     Untrusted(String),
@@ -633,7 +666,7 @@ pub fn update_apply() -> Result<ApplyOutcome> {
         return Ok(ApplyOutcome::NothingPending);
     };
     // 導入先から動いている自分以外のプロセスが1つでもあれば、適用しない。適用は全て強制終了してしまう。
-    // 中継 daemon も MCP の current_exe（導入先配下）から起動するので、ここで数えられる。
+    // 別セッションの MCP も current_exe（導入先配下）から動いているので、ここで数えられる。
     let root = locator.get_root_dir();
     let others = processes::others_in(&root, std::process::id())
         .map_err(|_| "The running processes could not be listed.".to_string())?;
@@ -938,9 +971,9 @@ mod tests {
     fn state_folder_is_created_private() {
         use std::os::unix::fs::MetadataExt;
         let dir = scratch("state-private").join(STATE_DIR_NAME);
-        create_private_dir(&dir).unwrap();
+        assert!(create_private_dir(&dir, "update state").unwrap());
         assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
         // 既存のフォルダーはそのまま使う。
-        create_private_dir(&dir).unwrap();
+        assert!(!create_private_dir(&dir, "update state").unwrap());
     }
 }

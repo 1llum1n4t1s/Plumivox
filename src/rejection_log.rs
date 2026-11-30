@@ -1,14 +1,17 @@
-//! 提供元の拒否文面のローカル記録（利用者が期限付きで有効にしたときだけ）。
+//! X の拒否文面（ブラウザが受け取った CreateTweet・upload の応答の `errors[].message`）のローカル記録
+//! （利用者が期限付きで有効にしたときだけ）。
 //!
 //! 伏字処理は `api_rejection` が行い、ここは保存・上限・排他・CLI（`--rejection-log`）だけを担う。
-//! 保存先は状態ルート（[`session::state_root`]）の下の `diagnostics\` で、本人だけが読める。
+//! 保存先のファイル名 `provider-rejections.jsonl` は旧方式から変えない（schema 1 の行が残っていても同じ
+//! ファイルに追記する。閲覧は行をそのまま出すので、schema の違いで読めなくなることはない）。
+//! 保存先は状態ルート（[`storage::state_root`]）の下の `diagnostics\` で、本人だけが読める。
 //! 記録は JSON Lines（1行1件）。古さ14日・200件・256KiB を超えたら古い順に消す。
 //! 記録の失敗は投稿・再試行の結果に影響させない（[`append`] は真偽値だけを返す）。
 //! 記録そのもの（`show` の出力）は人向けの辞書を通さない。
 use crate::{
     error::Result,
     locale::{tr, tr_with},
-    session,
+    storage,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Map, Value, json};
@@ -38,30 +41,30 @@ const WRITE_DEADLINE: Duration = Duration::from_secs(1);
 /// `create` が真なら、無ければ作り、作成後・既存のどちらでも本人限定にする。
 /// 状態ルート・フォルダーがリンク・検査失敗なら Err（書かない・消さない）。
 fn directory(root: &Path, create: bool) -> Result<Option<PathBuf>> {
-    session::validate_directory(root)?;
+    storage::validate_directory(root)?;
     let dir = root.join(DIRECTORY);
-    session::validate_directory(&dir)?;
+    storage::validate_directory(&dir)?;
     match fs::symlink_metadata(&dir) {
-        Ok(meta) if meta.is_dir() && !session::is_link(&meta) => {}
-        Ok(_) => return Err(session::storage()),
+        Ok(meta) if meta.is_dir() && !storage::is_link(&meta) => {}
+        Ok(_) => return Err(storage::storage()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if !create {
                 return Ok(None);
             }
-            fs::create_dir_all(&dir).map_err(|_| session::storage())?;
-            session::validate_directory(&dir)?;
+            fs::create_dir_all(&dir).map_err(|_| storage::storage())?;
+            storage::validate_directory(&dir)?;
         }
-        Err(_) => return Err(session::storage()),
+        Err(_) => return Err(storage::storage()),
     }
     if create {
-        session::private_directory(&session::normalized_canonical(&dir)?)?;
+        storage::private_directory(&storage::normalized_canonical(&dir)?)?;
     }
     Ok(Some(dir))
 }
 
 /// 排他ロック（`provider-rejections.lock`）。リンクは開かない。約500msまで待って取れなければ Err。
 fn lock(dir: &Path) -> Result<File> {
-    let mut options = session::read_options();
+    let mut options = storage::read_options();
     options.write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
@@ -70,37 +73,37 @@ fn lock(dir: &Path) -> Result<File> {
     }
     let file = options
         .open(dir.join(LOCK_FILE))
-        .map_err(|_| session::storage())?;
-    let meta = file.metadata().map_err(|_| session::storage())?;
-    if !meta.is_file() || session::is_link(&meta) {
-        return Err(session::storage());
+        .map_err(|_| storage::storage())?;
+    let meta = file.metadata().map_err(|_| storage::storage())?;
+    if !meta.is_file() || storage::is_link(&meta) {
+        return Err(storage::storage());
     }
     for _ in 0..LOCK_ATTEMPTS {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_STEP),
-            Err(TryLockError::Error(_)) => return Err(session::storage()),
+            Err(TryLockError::Error(_)) => return Err(storage::storage()),
         }
     }
-    Err(session::storage())
+    Err(storage::storage())
 }
 
 /// 同じフォルダーの一時ファイル（本人限定）へ書いてから置き換える。置換先が通常ファイル以外なら書かない。
 fn replace_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let destination = dir.join(name);
     match fs::symlink_metadata(&destination) {
-        Ok(meta) if meta.is_file() && !session::is_link(&meta) => {}
-        Ok(_) => return Err(session::storage()),
+        Ok(meta) if meta.is_file() && !storage::is_link(&meta) => {}
+        Ok(_) => return Err(storage::storage()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err(session::storage()),
+        Err(_) => return Err(storage::storage()),
     }
     let temporary = dir.join(format!(".rejection-{:016x}.tmp", rand::random::<u64>()));
     let written = (|| -> Result<()> {
-        let mut file = session::new_private_file(&temporary)?;
-        file.write_all(bytes).map_err(|_| session::storage())?;
-        file.sync_all().map_err(|_| session::storage())?;
+        let mut file = storage::new_private_file(&temporary)?;
+        file.write_all(bytes).map_err(|_| storage::storage())?;
+        file.sync_all().map_err(|_| storage::storage())?;
         drop(file);
-        fs::rename(&temporary, &destination).map_err(|_| session::storage())
+        fs::rename(&temporary, &destination).map_err(|_| storage::storage())
     })();
     if written.is_err() {
         let _ = fs::remove_file(&temporary);
@@ -112,9 +115,9 @@ fn replace_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
 fn read_log(dir: &Path) -> Result<Vec<u8>> {
     let path = dir.join(LOG_FILE);
     match fs::symlink_metadata(&path) {
-        Ok(_) => session::bounded_read(&path),
+        Ok(_) => storage::bounded_read(&path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(_) => Err(session::storage()),
+        Err(_) => Err(storage::storage()),
     }
 }
 
@@ -169,7 +172,7 @@ fn render(entries: &[Entry]) -> Vec<u8> {
 fn enabled_until(dir: &Path) -> Option<u64> {
     let path = dir.join(SETTING_FILE);
     fs::symlink_metadata(&path).ok()?;
-    let value: Value = serde_json::from_slice(&session::bounded_read(&path).ok()?).ok()?;
+    let value: Value = serde_json::from_slice(&storage::bounded_read(&path).ok()?).ok()?;
     let until = value.get("enabled_until")?.as_u64()?;
     let at = value.get("enabled_at")?.as_u64()?;
     (at < until && until - at <= MAX_DAYS * DAY_SECS).then_some(until)
@@ -184,7 +187,7 @@ fn is_enabled_in(root: &Path, now: DateTime<Utc>) -> bool {
 
 fn stamped(entry: Map<String, Value>, now: DateTime<Utc>) -> Option<String> {
     let mut out = Map::new();
-    out.insert("schema".into(), json!(1));
+    out.insert("schema".into(), json!(2));
     out.insert(
         "recordedAt".into(),
         json!(now.to_rfc3339_opts(SecondsFormat::Millis, true)),
@@ -237,7 +240,7 @@ fn remove_temporaries(dir: &Path) {
             continue;
         }
         let path = entry.path();
-        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && !session::is_link(&meta))
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && !storage::is_link(&meta))
         {
             let _ = fs::remove_file(&path);
         }
@@ -266,7 +269,7 @@ fn prune_in(root: &Path, now: DateTime<Utc>) -> Result<()> {
 }
 
 /// 記録が有効か（現在時刻で期限を判定する）。読めない・不正・期限切れ・リンクは無効。
-/// `root` は MCP サーバーが実際に使う状態ルート（`SessionStorage` と同じ値）。
+/// `root` は MCP サーバーが実際に使う状態ルート（`AccountStore::state_root` と同じ値）。
 pub(crate) fn is_enabled(root: &Path) -> bool {
     is_enabled_in(root, Utc::now())
 }
@@ -284,7 +287,7 @@ pub(crate) async fn append(root: PathBuf, entry: Value) -> bool {
 
 /// stdio の起動時に背景で呼ぶ。`diagnostics\` があるときだけ古いものを消す（失敗は無視する）。
 pub(crate) fn prune_on_startup() {
-    if let Some(root) = session::state_root(None) {
+    if let Some(root) = storage::state_root(None) {
         let _ = prune_in(&root, Utc::now());
     }
 }
@@ -329,7 +332,7 @@ fn parse_command(args: &[String]) -> std::result::Result<Command, Rejected> {
 
 fn write_setting(dir: &Path, until: u64, at: u64) -> Result<()> {
     let bytes = serde_json::to_vec(&json!({"enabled_until": until, "enabled_at": at}))
-        .map_err(|_| session::storage())?;
+        .map_err(|_| storage::storage())?;
     replace_file(dir, SETTING_FILE, &bytes)
 }
 
@@ -344,7 +347,7 @@ fn record_count(dir: &Path) -> Result<usize> {
 }
 
 fn cmd_on(root: &Path, days: u64, now: DateTime<Utc>, out: &mut dyn Write) -> Result<()> {
-    let dir = directory(root, true)?.ok_or_else(session::storage)?;
+    let dir = directory(root, true)?.ok_or_else(storage::storage)?;
     let at = now.timestamp().max(0) as u64;
     let until = at + days * DAY_SECS;
     write_setting(&dir, until, at)?;
@@ -417,12 +420,12 @@ fn cmd_clear(root: &Path, out: &mut dyn Write) -> Result<()> {
         remove_temporaries(&dir);
         let path = dir.join(LOG_FILE);
         match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() && !session::is_link(&meta) => {
-                fs::remove_file(&path).map_err(|_| session::storage())?;
+            Ok(meta) if meta.is_file() && !storage::is_link(&meta) => {
+                fs::remove_file(&path).map_err(|_| storage::storage())?;
             }
-            Ok(_) => return Err(session::storage()),
+            Ok(_) => return Err(storage::storage()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(session::storage()),
+            Err(_) => return Err(storage::storage()),
         }
     }
     let _ = writeln!(out, "{}", tr("cli.rejection_log.cleared"));
@@ -448,7 +451,7 @@ fn cli(
         }
     };
     let result = match root {
-        None => Err(session::storage()),
+        None => Err(storage::storage()),
         Some(root) => match command {
             Command::On(days) => cmd_on(&root, days, now, out),
             Command::Off => cmd_off(&root, now, out),
@@ -470,7 +473,7 @@ fn cli(
 /// 保存先の異常 1、引数の誤り 2。標準出力を使ってよい（stdio MCP ではない）。
 pub fn run_cli(args: &[String]) -> i32 {
     cli(
-        session::state_root(None),
+        storage::state_root(None),
         args,
         Utc::now(),
         &mut std::io::stdout().lock(),
@@ -481,6 +484,68 @@ pub fn run_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn enable(dir: &Path, now: DateTime<Utc>) {
+        let until = now.timestamp() as u64 + 3600;
+        let at = now.timestamp() as u64 - 1;
+        fs::write(
+            dir.join(SETTING_FILE),
+            serde_json::to_vec(&json!({"enabled_until": until, "enabled_at": at})).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "plumivox-rejection-link-{:016x}",
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_linked_diagnostics_directory_is_refused_without_writing() {
+        let base = scratch();
+        let real = base.join("real");
+        let root = base.join("state");
+        fs::create_dir_all(&real).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let now = Utc::now();
+        enable(&real, now);
+        storage::make_directory_link(&root.join(DIRECTORY), &real);
+        // 設定が有効でも、リンクのフォルダーには書かず、有効とも見なさない。
+        assert!(!is_enabled_in(&root, now));
+        assert!(!matches!(
+            append_in(&root, json!({"tool": "post_tweet"}), now),
+            Ok(true)
+        ));
+        // 書込み用の検査（フォルダーを作る側）も、リンクなら失敗する。
+        assert!(directory(&root, true).is_err());
+        let names: Vec<_> = fs::read_dir(&real)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        let _ = fs::remove_dir_all(&base);
+        assert_eq!(names, [std::ffi::OsString::from(SETTING_FILE)]);
+    }
+
+    #[test]
+    fn a_safe_ancestor_alias_is_accepted_and_writes_to_the_real_folder() {
+        let base = scratch();
+        let real = base.join("real-parent");
+        let alias = base.join("alias-parent");
+        let diagnostics = real.join("state").join(DIRECTORY);
+        fs::create_dir_all(&diagnostics).unwrap();
+        let now = Utc::now();
+        enable(&diagnostics, now);
+        storage::make_directory_link(&alias, &real);
+        let written = append_in(&alias.join("state"), json!({"tool": "post_tweet"}), now);
+        let logged = diagnostics.join(LOG_FILE).is_file();
+        let _ = fs::remove_dir_all(&base);
+        assert!(matches!(written, Ok(true)));
+        assert!(logged);
+    }
 
     #[test]
     fn remove_temporaries_deletes_only_regular_stale_temporaries() {

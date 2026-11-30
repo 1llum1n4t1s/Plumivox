@@ -47,8 +47,6 @@ impl Identity {
             match self.target.as_str() {
                 "windows-x64" => "plumivox.exe",
                 "macos-arm64" | "macos-universal" => "plumivox",
-                "vps-linux-x86_64" => "plumivox-vps-setup-x86_64",
-                "vps-linux-aarch64" => "plumivox-vps-setup-aarch64",
                 _ => return Err("targetが許可された配布対象ではありません".into()),
             },
             "THIRD-PARTY-LICENSES.txt",
@@ -62,11 +60,7 @@ impl Identity {
     }
 
     fn source(&self, repository: &Path, name: &str) -> std::path::PathBuf {
-        if self.target.starts_with("vps-linux-") && name != "THIRD-PARTY-LICENSES.txt" {
-            repository.join("setup/vps").join(name)
-        } else {
-            repository.join("dist").join(name)
-        }
+        repository.join("dist").join(name)
     }
 }
 
@@ -550,7 +544,7 @@ fn write_artifact(directory: &Path, name: &str, data: &[u8]) -> Result {
     #[cfg(windows)]
     windows_private::validate(&file, true)?;
     #[cfg(unix)]
-    if name == "plumivox" || crate::VPS_BINARIES.iter().any(|entry| entry.1 == name) {
+    if name == "plumivox" {
         set_executable(&file)?;
     }
     file.rewind()?;
@@ -1082,12 +1076,6 @@ pub(crate) mod tests {
             ("windows-x64", "plumivox.exe", "dist"),
             ("macos-arm64", "plumivox", "dist"),
             ("macos-universal", "plumivox", "dist"),
-            ("vps-linux-x86_64", "plumivox-vps-setup-x86_64", "setup/vps"),
-            (
-                "vps-linux-aarch64",
-                "plumivox-vps-setup-aarch64",
-                "setup/vps",
-            ),
         ] {
             let (id, m, files) = fixture_for(target);
             id.validate().unwrap();
@@ -1139,55 +1127,6 @@ pub(crate) mod tests {
                     .starts_with(&format!("GET /{}manifest.json ", id.prefix())),
                 "{target}"
             );
-        }
-    }
-
-    #[test]
-    fn vps_upload_reads_fixed_binary_and_license_and_rejects_other_arch_manifest() {
-        for target in ["vps-linux-x86_64", "vps-linux-aarch64"] {
-            let (id, m, files) = fixture_for(target);
-            let repository = directory(target);
-            fs::create_dir_all(repository.join("setup/vps")).unwrap();
-            fs::create_dir(repository.join("dist")).unwrap();
-            for (name, data) in id.names().unwrap().iter().zip(&files) {
-                fs::write(id.source(&repository, name), data).unwrap();
-            }
-            let (store, handle) = server(vec![
-                ("200 OK", vec![]),
-                ("200 OK", files[0].clone()),
-                ("200 OK", vec![]),
-                ("200 OK", files[1].clone()),
-                ("200 OK", vec![]),
-                ("200 OK", m.clone()),
-            ]);
-            transfer_from(&id, &store, None, &repository).unwrap();
-            let requests = handle.join().unwrap();
-            for index in [0, 2, 4] {
-                assert!(
-                    String::from_utf8_lossy(&requests[index])
-                        .to_ascii_lowercase()
-                        .contains("if-none-match: *")
-                );
-            }
-            assert!(requests[4].ends_with(&m));
-            let mut value: serde_json::Value = serde_json::from_slice(&m).unwrap();
-            for wrong in ["../plumivox-vps-setup-x86_64", "plumivox.exe", "unexpected"] {
-                value["files"][0]["name"] = wrong.into();
-                assert!(manifest(&serde_json::to_vec(&value).unwrap(), &id).is_err());
-            }
-            let mut other = id.clone();
-            other.target = if target.ends_with("x86_64") {
-                "vps-linux-aarch64"
-            } else {
-                "vps-linux-x86_64"
-            }
-            .into();
-            assert!(manifest(&m, &other).is_err());
-            let (store, handle) = server(vec![("200 OK", m), ("200 OK", b"corrupt".to_vec())]);
-            let output = repository.join("rejected");
-            assert!(transfer(&id, &store, Some(&output)).is_err());
-            assert!(!output.exists());
-            handle.join().unwrap();
         }
     }
 

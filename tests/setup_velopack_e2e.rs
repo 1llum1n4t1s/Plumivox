@@ -13,10 +13,7 @@
 //! - HKCU の Run 値と Uninstall の項目はテスト用 packId の名前だけが作られる。終わりに必ずアンインストールし、
 //!   本番の packId（`PlumivoxApp`・`Plumivox`）の値と、本物の Claude Code・Codex の `plumivox` 登録が
 //!   前後で変わらないことを確かめる。
-//! - 管理プロキシは `tests/proxy_support.rs` の偽 SSH（127.0.0.1）だけへ接続する。
-#[cfg(windows)]
-#[allow(dead_code)]
-mod proxy_support;
+//! - 設定ファイル（`PLUMIVOX_SECRETS_FILE`）は出力先の配下に作る空の設定で、資格情報を含まない。
 // support/mod.rs 自身が dead_code を許可している。
 mod support;
 
@@ -30,7 +27,7 @@ fn setup_velopack_e2e_requires_windows() {
 
 #[cfg(windows)]
 mod windows_e2e {
-    use super::{proxy_support::Harness, support};
+    use super::support;
     use anyhow::{Context, bail, ensure};
     use serde_json::{Value, json};
     use std::{
@@ -49,8 +46,6 @@ mod windows_e2e {
     const UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall";
     /// 本番の packId（新しい `PlumivoxApp` と、衝突を避けた旧名 `Plumivox`）。テストの前後で不変を確かめる。
     const PRODUCTION_IDS: [&str; 2] = ["PlumivoxApp", "Plumivox"];
-    /// 共有中継 daemon の待機時間。MCP を閉じた直後の適用が busy になり、その後に終わる長さにする。
-    const DAEMON_IDLE_MS: &str = "8000";
 
     fn required(name: &str) -> Result<PathBuf> {
         let value = std::env::var_os(name)
@@ -250,8 +245,6 @@ mod windows_e2e {
                 ("PLUMIVOX_SECRETS_FILE".into(), path(secrets.to_path_buf())),
                 ("PLUMIVOX_CLI_STUB_DIR".into(), path(stub.clone())),
                 ("PLUMIVOX_UPDATE_FEED_DIR".into(), path(feed.clone())),
-                ("PLUMIVOX_PROXY_TEST_IDLE_MS".into(), DAEMON_IDLE_MS.into()),
-                ("PLUMIVOX_PROXY_TEST_STARTUP_MS".into(), "5000".into()),
             ];
             Ok(Self {
                 data: env.join("localappdata").join("Kagayoi").join("Plumivox"),
@@ -613,12 +606,11 @@ mod windows_e2e {
         );
         let before = production_snapshot()?;
         let mut suite = Suite::new_at(output, "setup-velopack")?;
-        let mut harness = Harness::new(suite.output()).await?;
-        for secret in &harness.secrets {
-            suite.add_secret(secret.clone());
-        }
-        let settings = harness.settings("velopack", json!({})).await?;
-        let world = World::new(suite.output(), &stub, &settings.file)?;
+        let settings_file = suite.output().join("velopack.json");
+        fs::write(&settings_file, b"{}")?;
+        // 開いたままの標準入力で導入先に居続ける MCP（プロセスの停止の試験用）。
+        let mut clients: Vec<McpClient> = Vec::new();
+        let world = World::new(suite.output(), &stub, &settings_file)?;
         copy_feed(&feed_v1, &world.feed)?;
         let first = world.install_dir("1");
         let second = world.install_dir("2");
@@ -901,7 +893,7 @@ mod windows_e2e {
                     let log_before = world.log().len();
                     let (a, b, c) =
                         tokio::join!(world.mcp(&second), world.mcp(&second), world.mcp(&second));
-                    harness.clients.extend([a?, b?, c?]);
+                    clients.extend([a?, b?, c?]);
                     wait_for(Duration::from_secs(90), "the download", || {
                         Ok(world.log()[log_before..].contains("auto-update: downloaded 9.0.1"))
                     })
@@ -985,37 +977,30 @@ mod windows_e2e {
             });
 
             case!(
-                "(6) a lingering shared daemon alone keeps the update pending",
+                "(6) a single lingering MCP alone keeps the update pending",
                 {
-                    let client = harness.clients.first().context("no MCP client")?;
-                    let raw = tokio::time::timeout(
-                        Duration::from_secs(30),
-                        client.call_tool("start_proxy", json!({"account":"managed"})),
-                    )
-                    .await
-                    .context("start_proxy timed out")??;
-                    let data = harness.business(&raw)?;
-                    ensure!(
-                        raw["isError"] != true && super::proxy_support::state(&data) == "ready",
-                        "start_proxy failed: {}",
-                        data["error"]["code"]
-                    );
-                    for client in harness.clients.iter_mut() {
+                    // 3つのうち1つだけを開いたままにし、残りを閉じる。
+                    ensure!(clients.len() == 3, "expected 3 MCP clients");
+                    let mut closing = clients.split_off(1);
+                    for client in closing.iter_mut() {
                         client.close().await?;
                     }
-                    harness.clients.clear();
                     let remaining = processes_under(&second);
-                    evidence.insert("cycle2-daemon-processes".into(), json!(remaining));
+                    evidence.insert("cycle2-lingering-processes".into(), json!(remaining));
                     ensure!(
                         remaining.len() == 1,
-                        "expected only the daemon: {remaining:?}"
+                        "expected only the lingering MCP: {remaining:?}"
                     );
                     let (code, value) = world.update_apply(&second, true)?;
                     ensure!(
                         code == 0 && value["status"] == "busy" && value["processes"] == 1,
-                        "expected busy for the daemon: {value}"
+                        "expected busy for the lingering MCP: {value}"
                     );
-                    wait_for(Duration::from_secs(60), "the daemon to exit", || {
+                    for client in clients.iter_mut() {
+                        client.close().await?;
+                    }
+                    clients.clear();
+                    wait_for(Duration::from_secs(60), "the MCP to exit", || {
                         Ok(processes_under(&second).is_empty())
                     })
                     .await?;
@@ -1041,7 +1026,7 @@ mod windows_e2e {
 
             let calls_before_apply = world.calls()?.len();
             case!(
-                "(6) after the daemon exits the update is applied and --version is 9.0.1",
+                "(6) after the MCP exits the update is applied and --version is 9.0.1",
                 {
                     let (code, value) = world.update_apply(&second, true)?;
                     ensure!(
@@ -1132,7 +1117,9 @@ mod windows_e2e {
             &[first.clone(), toolport_install.clone(), second.clone()],
         );
         evidence.insert("leftover-uninstalls".into(), json!(leftovers));
-        let _ = harness.close().await;
+        for client in clients.iter_mut() {
+            let _ = client.close().await;
+        }
         case!(
             "(12) no test Run/Uninstall entries remain and production entries are unchanged",
             {

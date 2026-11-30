@@ -1,0 +1,475 @@
+//! ブラウザ方式の MCP（`post_tweet`・`check_session`・`list_accounts`・読み取り4ツール）と `plumivox --login` の E2E。
+//! MCP サーバー（`plumivox-fixture`）を子プロセスで起動し、Chrome は偽 Chrome（`plumivox-fake-chrome`）にする。
+//! 本物の Chrome・X・本物の設定・状態ルートには触れない。
+//!
+//! - 各ケースは自分の作業フォルダー（`case-NN`）に、状態ルート・設定・偽 Chrome の記録を持つ。ユーザー名はフォルダー名に使わない
+//! - 偽 Chrome の場面は、プロファイルの `fake-scenario.txt` に書き、呼び出しの間に書き換える
+//! - `PLUMIVOX_E2E_CASE` に名前を渡すと、そのケースだけを実行する（0件なら失敗）
+//! - 出力先は `PLUMIVOX_BROWSER_E2E_OUTPUT_DIR`（未指定なら一時フォルダー）
+
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, ensure};
+use plumivox::browser::host::BrowserHost;
+use serde_json::{Value, json};
+use support::{McpClient, Result, Suite};
+
+macro_rules! case {
+    ($h:ident,$name:expr,$body:block) => {{
+        let name = $name.to_string();
+        if $h.selected(&name) {
+            let outcome: Result<()> = async {
+                $body;
+                Ok(())
+            }
+            .await;
+            $h.suite.record(&name, outcome);
+        }
+    }};
+}
+
+mod browser_account_cases;
+mod browser_interactive_cases;
+mod browser_post_cases;
+mod browser_read_cases;
+
+const FAKE_CHROME: &str = env!("CARGO_BIN_EXE_plumivox-fake-chrome");
+
+/// 試験全体の入れ物
+pub struct Harness {
+    pub suite: Suite,
+    filter: Option<String>,
+    selected: usize,
+    counter: usize,
+}
+
+impl Harness {
+    fn new() -> Result<Self> {
+        let suite = Suite::new("PLUMIVOX_BROWSER_E2E_OUTPUT_DIR", "browser")?;
+        std::fs::create_dir_all(suite.output())?;
+        Ok(Self {
+            suite,
+            filter: std::env::var("PLUMIVOX_E2E_CASE")
+                .ok()
+                .filter(|v| !v.is_empty()),
+            selected: 0,
+            counter: 0,
+        })
+    }
+
+    pub fn selected(&mut self, name: &str) -> bool {
+        let yes = self.filter.as_deref().is_none_or(|f| f == name);
+        if yes {
+            self.selected += 1;
+        }
+        yes
+    }
+
+    /// 新しい作業フォルダーと設定を作る。`accounts` は（設定名, ユーザー名）。
+    pub fn env(&mut self, accounts: &[(&str, &str)], default: Option<&str>) -> Result<Env> {
+        self.counter += 1;
+        let dir = self
+            .suite
+            .output()
+            .join(format!("case-{:02}", self.counter));
+        let state = dir.join("state");
+        let traces = dir.join("traces");
+        std::fs::create_dir_all(&state)?;
+        std::fs::create_dir_all(&traces)?;
+        let mut section = serde_json::Map::new();
+        if let Some(default) = default {
+            section.insert("default_account".into(), json!(default));
+        }
+        for (name, user) in accounts {
+            section.insert((*name).into(), json!({"user_name": user}));
+        }
+        let secrets = dir.join("secrets.json");
+        std::fs::write(
+            &secrets,
+            serde_json::to_vec(&json!({"x_accounts": section}))?,
+        )?;
+        let png = dir.join("image.png");
+        let mut bytes = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        bytes.extend_from_slice(&[7u8; 16]);
+        std::fs::write(&png, bytes)?;
+        Ok(Env {
+            dir,
+            state,
+            traces,
+            secrets,
+            png,
+        })
+    }
+
+    pub fn finish(&self) -> Result<()> {
+        ensure!(
+            self.selected > 0,
+            "The case filter matched no browser E2E case"
+        );
+        self.suite.finish()
+    }
+}
+
+/// MCP を起動するときの追加の指定
+#[derive(Default, Clone)]
+pub struct Opts {
+    /// `PLUMIVOX_POST_GUARD_TEST`（1分の代わりにする ms）
+    pub guard_minute_ms: Option<&'static str>,
+    /// `PLUMIVOX_POST_RESPONSE_WAIT_MS`（既定 1500）
+    pub response_wait_ms: Option<&'static str>,
+    /// `PLUMIVOX_TEST_HOOKS` の内容
+    pub hooks: Option<Value>,
+    /// 起動時のアカウント指定（第5引数）
+    pub account_arg: Option<&'static str>,
+    /// `PLUMIVOX_READ_WAIT_MS`（読み取りの応答待ちの上限。既定 800）
+    pub read_wait_ms: Option<&'static str>,
+    /// `PLUMIVOX_BROWSER_SESSION_TTL_MS`（残したタブの無操作の期限。既定 10 分）
+    pub session_ttl_ms: Option<&'static str>,
+    /// `PLUMIVOX_BROWSER_LOCK_WAIT_MS`（プロファイルのロックを待つ上限）
+    pub lock_wait_ms: Option<&'static str>,
+}
+
+/// 1ケースの作業場所
+pub struct Env {
+    pub dir: PathBuf,
+    pub state: PathBuf,
+    pub traces: PathBuf,
+    pub secrets: PathBuf,
+    pub png: PathBuf,
+}
+
+impl Env {
+    fn host(&self) -> BrowserHost {
+        BrowserHost::new(Some(self.state.clone()))
+    }
+
+    /// ユーザーのプロファイル（無ければ作る）
+    pub fn profile(&self, user: &str) -> Result<PathBuf> {
+        Ok(self.host().profile_dir(user)?)
+    }
+
+    /// 偽 Chrome の場面を書く（次の起動から有効）
+    pub fn scene(&self, user: &str, scene: &str) -> Result<()> {
+        let profile = self.profile(user)?;
+        let text = if scene.is_empty() {
+            format!("user={user}")
+        } else {
+            format!("{scene},user={user}")
+        };
+        std::fs::write(profile.join("fake-scenario.txt"), text)?;
+        Ok(())
+    }
+
+    /// 保留の解除（`post-hold`）
+    pub fn release(&self, user: &str) -> Result<()> {
+        std::fs::write(self.profile(user)?.join("fake-release.txt"), b"go")?;
+        Ok(())
+    }
+
+    /// 偽 Chrome の記録（このケースの分。起動をまたいで追記される）
+    pub fn trace(&self, user: &str) -> Vec<Value> {
+        let key = plumivox::browser::host::profile_key(user);
+        std::fs::read(self.traces.join(key).join("cdp-trace.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn child_env(&self, opts: &Opts) -> Result<Vec<(String, String)>> {
+        let mut env = vec![
+            ("PLUMIVOX_BROWSER_TEST_CHROME".into(), FAKE_CHROME.into()),
+            (
+                "PLUMIVOX_BROWSER_E2E_OUTPUT_DIR".into(),
+                self.traces.to_string_lossy().into(),
+            ),
+            ("PLUMIVOX_FAKE_CHROME_MAX_SECONDS".into(), "90".into()),
+            (
+                "PLUMIVOX_POST_RESPONSE_WAIT_MS".into(),
+                opts.response_wait_ms.unwrap_or("1500").into(),
+            ),
+            (
+                "PLUMIVOX_READ_WAIT_MS".into(),
+                opts.read_wait_ms.unwrap_or("800").into(),
+            ),
+            ("PLUMIVOX_LANGUAGE".into(), "en".into()),
+        ];
+        if let Some(ms) = opts.session_ttl_ms {
+            env.push(("PLUMIVOX_BROWSER_SESSION_TTL_MS".into(), ms.into()));
+        }
+        if let Some(ms) = opts.lock_wait_ms {
+            env.push(("PLUMIVOX_BROWSER_LOCK_WAIT_MS".into(), ms.into()));
+        }
+        if let Some(ms) = opts.guard_minute_ms {
+            env.push(("PLUMIVOX_POST_GUARD_TEST".into(), ms.into()));
+        }
+        if let Some(hooks) = &opts.hooks {
+            let path = self
+                .dir
+                .join(format!("hooks-{}.json", rand::random::<u32>()));
+            std::fs::write(&path, serde_json::to_vec(hooks)?)?;
+            env.push(("PLUMIVOX_TEST_HOOKS".into(), path.to_string_lossy().into()));
+        }
+        Ok(env)
+    }
+
+    /// MCP サーバーを起動する（偽 Chrome・隔離した状態ルート）
+    pub async fn spawn(&self, opts: &Opts) -> Result<McpClient> {
+        let mut args = vec![
+            self.secrets.to_string_lossy().into(),
+            self.state.to_string_lossy().into(),
+        ];
+        if let Some(account) = opts.account_arg {
+            args.push(account.into());
+        }
+        McpClient::spawn_with_env(&args, &self.child_env(opts)?).await
+    }
+
+    /// `plumivox --login` を実行する（終了コードを返す）
+    pub async fn login(&self, account: &str) -> Result<i32> {
+        Ok(self.login_output(account).await?.0)
+    }
+
+    /// `login` と同じで、終了コードに加えて標準出力・標準エラーも返す。
+    pub async fn login_output(&self, account: &str) -> Result<(i32, String, String)> {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_plumivox"));
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000);
+        command
+            .arg("--login")
+            .arg("--account")
+            .arg(account)
+            .env_remove("PLUMIVOX_DEFAULT_ACCOUNT")
+            .env("PLUMIVOX_SECRETS_FILE", &self.secrets)
+            .env("PLUMIVOX_STATE_DIR", &self.state)
+            .env("PLUMIVOX_BROWSER_TEST_CHROME", FAKE_CHROME)
+            .env("PLUMIVOX_BROWSER_E2E_OUTPUT_DIR", &self.traces)
+            .env("PLUMIVOX_FAKE_CHROME_MAX_SECONDS", "60")
+            .env("PLUMIVOX_LANGUAGE", "en")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(90), command.output())
+            .await
+            .context("plumivox --login did not finish")?
+            .context("Cannot run plumivox --login")?;
+        Ok((
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ))
+    }
+
+    /// 端末の Ctrl+C を模す（Unix 限定）。`plumivox --login` を別のプロセスグループで起動し、偽 Chrome が印を持ったら、
+    /// そのグループ全体へ SIGINT を送る。返すのは終了コード・標準出力・標準エラー・偽 Chrome の pid と、
+    /// 終了の後も偽 Chrome が生きていたか。偽 Chrome はここで片付ける
+    #[cfg(unix)]
+    pub async fn login_interrupted(
+        &self,
+        account: &str,
+        profile: &Path,
+    ) -> Result<(i32, String, String, i32, bool)> {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_plumivox"));
+        command
+            .arg("--login")
+            .arg("--account")
+            .arg(account)
+            .env_remove("PLUMIVOX_DEFAULT_ACCOUNT")
+            .env("PLUMIVOX_SECRETS_FILE", &self.secrets)
+            .env("PLUMIVOX_STATE_DIR", &self.state)
+            .env("PLUMIVOX_BROWSER_TEST_CHROME", FAKE_CHROME)
+            .env("PLUMIVOX_BROWSER_E2E_OUTPUT_DIR", &self.traces)
+            .env("PLUMIVOX_FAKE_CHROME_MAX_SECONDS", "60")
+            .env("PLUMIVOX_LANGUAGE", "en")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+        let child = command.spawn().context("Cannot run plumivox --login")?;
+        let group = i32::try_from(child.id().context("No pid")?)?;
+        // 偽 Chrome が印（SingletonLock -> fake-host-<pid>）を持つまで待つ。
+        let lock = profile.join("SingletonLock");
+        let mut chrome = 0;
+        for _ in 0..300 {
+            chrome = std::fs::read_link(&lock)
+                .ok()
+                .and_then(|t| t.to_string_lossy().rsplit('-').next()?.parse::<i32>().ok())
+                .unwrap_or(0);
+            if chrome > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // 以降、どこで失敗しても偽 Chrome を片付ける
+        let guard = FakeChromeGuard {
+            pid: chrome,
+            lock: lock.clone(),
+        };
+        ensure!(chrome > 0, "The fake Chrome did not start");
+        // Chrome の起動の後に待ち（取消の合図の待ち）へ入るので、少し置いてから送る。
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // SAFETY: 自分が作ったプロセスグループへ SIGINT を送るだけ
+        ensure!(
+            unsafe { libc::kill(-group, libc::SIGINT) } == 0,
+            "Cannot signal the process group"
+        );
+        let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+            .await
+            .context("plumivox --login did not finish after SIGINT")?
+            .context("Cannot wait for plumivox --login")?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // SAFETY: シグナル 0 は存在確認だけ
+        let survived = unsafe { libc::kill(chrome, 0) } == 0;
+        // 偽 Chrome の片付け（pid は印から読んだ、この試験が起動したもの。まだ印が同じ pid を指すときだけ止める）
+        drop(guard);
+        for _ in 0..50 {
+            // SAFETY: シグナル 0 は存在確認だけ
+            if unsafe { libc::kill(chrome, 0) } != 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok((
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+            chrome,
+            survived,
+        ))
+    }
+}
+
+/// `--login` の試験が起動した偽 Chrome の片付け。Drop で、印（`SingletonLock`）がまだ同じ pid を指し、
+/// そのプロセスが生きているときだけ SIGKILL を送る（pid の使い回しで無関係のプロセスを止めない）
+#[cfg(unix)]
+struct FakeChromeGuard {
+    pid: i32,
+    lock: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for FakeChromeGuard {
+    fn drop(&mut self) {
+        let still_ours = std::fs::read_link(&self.lock)
+            .ok()
+            .and_then(|t| t.to_string_lossy().rsplit('-').next()?.parse::<i32>().ok())
+            == Some(self.pid);
+        // SAFETY: シグナル 0 は存在確認だけ
+        if self.pid > 0 && still_ours && unsafe { libc::kill(self.pid, 0) } == 0 {
+            // SAFETY: 印が今も指している、この試験が起動した偽 Chrome だけへ送る
+            unsafe { libc::kill(self.pid, libc::SIGKILL) };
+        }
+    }
+}
+
+/// ツール呼び出しの結果（`error` 付きの失敗か、成功値）
+pub struct Out {
+    pub is_error: bool,
+    pub v: Value,
+}
+
+impl Out {
+    pub fn error(&self) -> &Value {
+        &self.v["error"]
+    }
+}
+
+pub fn parse(result: &Value) -> Result<Out> {
+    let v = if let Some(v) = result.get("structuredContent") {
+        v.clone()
+    } else {
+        let text = result["content"]
+            .as_array()
+            .context("Missing content")?
+            .iter()
+            .filter_map(|i| i["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        serde_json::from_str(&text)?
+    };
+    Ok(Out {
+        is_error: result["isError"] == true,
+        v,
+    })
+}
+
+pub async fn call(c: &McpClient, name: &str, args: Value) -> Result<Out> {
+    parse(&c.call_tool(name, args).await?)
+}
+
+/// 呼び出しが成功することを求める
+pub async fn call_ok(c: &McpClient, name: &str, args: Value) -> Result<Value> {
+    let out = call(c, name, args).await?;
+    ensure!(!out.is_error, "Unexpected failure: {}", out.v);
+    Ok(out.v)
+}
+
+/// 呼び出しが失敗することを求め、`error` を返す
+pub async fn call_err(c: &McpClient, name: &str, args: Value) -> Result<Value> {
+    let out = call(c, name, args).await?;
+    ensure!(out.is_error, "Unexpected success: {}", out.v);
+    ensure!(
+        out.v["error"]["code"].is_string() && out.v["error"]["message"].is_string(),
+        "Missing error code/message: {}",
+        out.v
+    );
+    Ok(out.v["error"].clone())
+}
+
+/// 条件が成り立つまで待つ（上限つき）
+pub async fn eventually<F: FnMut() -> bool>(what: &str, mut condition: F) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !condition() {
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "Timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+/// 投稿ボタンの座標への mousePressed の回数
+pub fn post_clicks(trace: &[Value]) -> usize {
+    trace
+        .iter()
+        .filter(|e| e["method"] == "Input.dispatchMouseEvent")
+        .filter(|e| {
+            let p = &e["params"];
+            let x = p["x"].as_f64().unwrap_or(-1.0);
+            let y = p["y"].as_f64().unwrap_or(-1.0);
+            p["type"] == "mousePressed"
+                && (600.0..=680.0).contains(&x)
+                && (200.0..=240.0).contains(&y)
+        })
+        .count()
+}
+
+/// 記録のうち、CDP メソッドの要求の数
+pub fn cdp_calls(trace: &[Value]) -> usize {
+    trace.iter().filter(|e| e["method"].is_string()).count()
+}
+
+pub fn launches(trace: &[Value]) -> usize {
+    trace.iter().filter(|e| e["event"] == "launch").count()
+}
+
+pub fn has_method(trace: &[Value], method: &str) -> bool {
+    trace.iter().any(|e| e["method"] == method)
+}
+
+pub fn path_str(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+#[tokio::test]
+async fn browser_e2e() -> Result<()> {
+    let mut h = Harness::new()?;
+    browser_post_cases::run(&mut h).await?;
+    browser_read_cases::run(&mut h).await?;
+    browser_interactive_cases::run(&mut h).await?;
+    browser_account_cases::run(&mut h).await?;
+    h.finish()
+}

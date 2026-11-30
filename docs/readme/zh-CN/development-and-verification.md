@@ -1,7 +1,7 @@
 # 开发与验证
 
-开发、构建和测试同样无需 Node.js。使用 Rust/Cargo 的 `cargo xtask build`、`cargo xtask check`、`cargo xtask test-e2e`。指定了旧 Node 启动器的注册，请改为上述原生启动方式。
+开发、构建和测试都不需要 Node.js。仅使用 Rust/Cargo，通过 `cargo xtask build`、`cargo xtask check` 和 `cargo xtask test-e2e`。浏览器流程使用伪造的 Chrome 进行验证，因此没有任何测试会接触 x.com 或你真实的 Chrome 配置文件。请把任何指定了旧版 Node 启动器的注册，改为[安装](installation.md)中所述的原生启动方式。
 
-Windows 的 `cargo xtask build` 会在使用 Sigilune（Certum SimplySign 的云签名）签名并验证签名后更新 `dist/plumivox.exe`。分发 CI 也会先用 Sigilune 为 Windows 产物签名再保存。签名所需的开发终端设置和 CI 的 Secrets 请参阅[分发产物](../../distribution.md#windows配布物のコード署名)。Windows 的 Setup 用 `cargo xtask velopack-pack` 打包，并用 `cargo xtask test-setup-velopack-e2e` 在不触及真实安装的情况下进行隔离验证。分发仅由推送 `main` 提交上的轻量标签 `v<版本>` 时启动的 `distribution.yml` 中的 Setup 分发 job 进行（[Setup（Velopack）的分发](../../distribution.md#setupvelopackの配信)）。
+在 Windows 上，`cargo xtask build` 会在使用 Sigilune（Certum SimplySign 云签名）完成签名和签名验证后更新 `dist/plumivox.exe`。分发 CI 在存储之前，也会用 Sigilune 对 Windows 产物签名。签名所需的开发机设置和 CI Secrets，请参阅[分发产物](../../distribution.md)。Windows Setup 用 `cargo xtask velopack-pack` 打包，并用 `cargo xtask test-setup-velopack-e2e` 在隔离环境中验证，不会触及真实安装。分发只由 `distribution.yml` 的 Setup 分发作业执行，该作业在 `main` 的某个提交上推送轻量 `v<version>` 标签时启动。
 
-请参阅[面向开发者的构建与验证步骤](../../verification.md)、[工作规范](../../../AGENTS.md)和[系统设计](../../../DESIGN.md)。
+请参阅[面向开发者的构建与验证流程](../../verification.md)、[工作约定](../../../AGENTS.md)和[系统设计](../../../DESIGN.md)。

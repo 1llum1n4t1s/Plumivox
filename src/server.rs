@@ -1,14 +1,26 @@
 use crate::{
-    client::{PostRejection, PreparedPost, Recorder, TwitterApiClient},
-    config::AccountStore,
+    browser::{
+        cancel::CancelSignal,
+        host::{BrowserHost, Purpose},
+        page::CdpPage,
+    },
+    config::{self, AccountStore, XAccount},
     error::{AppError, Result},
-    post_guard,
-    proxy::SharedProxyManager,
-    rejection_log,
+    post_guard, rejection_log,
+    x::{
+        account_check::{self, SETTLE_WAIT, SessionState},
+        compose,
+        interactive::{
+            self, ActionKind, ActionRequest, Closing, NewSession, PostBinding, SessionStore,
+        },
+        outcome,
+        post::{self, PostRequest, PostRun, RejectionSink},
+        read, urls,
+    },
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::Duration,
@@ -20,25 +32,11 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[derive(Default)]
 pub struct Options {
-    pub api_base_url: String,
     pub secrets_path: Option<PathBuf>,
     pub state_directory: Option<PathBuf>,
     pub profile: Option<String>,
-    pub timeout: Duration,
-    pub image_timeout: Duration,
-}
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            api_base_url: "https://api.twitterapi.io".into(),
-            secrets_path: None,
-            state_directory: None,
-            profile: None,
-            timeout: Duration::from_secs(45),
-            image_timeout: Duration::from_secs(120),
-        }
-    }
 }
 
 fn tool_definitions() -> &'static Value {
@@ -46,13 +44,6 @@ fn tool_definitions() -> &'static Value {
     TOOLS.get_or_init(|| {
         serde_json::from_str(include_str!("tool-definitions.json")).expect("bundled MCP schemas")
     })
-}
-
-#[cfg(feature = "test-fixture")]
-static FIXTURE_MODE: OnceLock<String> = OnceLock::new();
-#[cfg(feature = "test-fixture")]
-pub fn configure_fixture_mode(mode: String) {
-    let _ = FIXTURE_MODE.set(mode);
 }
 
 /// Zodと同じ入力境界。未知のプロパティは実処理に渡さず、秘密入力をエラーに転載しない。
@@ -150,282 +141,774 @@ fn validate_with_patterns<'schema>(
 
 struct Server {
     accounts: AccountStore,
-    api: TwitterApiClient,
-    proxy: SharedProxyManager,
-    authenticating: std::sync::Mutex<HashSet<String>>,
+    /// 投稿・ログイン状態の確認が使う Chrome（状態ルートは `accounts` と同じ解決）。
+    browser: BrowserHost,
+    /// 固定手順が想定外の画面で止まって残したタブ（このプロセスのメモリだけ）
+    sessions: SessionStore,
+    /// 止まった投稿のタブの、止まった時点のパス（`(browserSession, パス)`。新しい順に最大 16 件）。
+    /// 再開の `post_tweet` が今のパスと照合する。セッションの表（`interactive`）は別の担当のため、横に持つ
+    stop_paths: std::sync::Mutex<Vec<(String, String)>>,
 }
 
-struct Authenticating<'a> {
-    name: String,
-    active: &'a std::sync::Mutex<HashSet<String>>,
-}
-impl Drop for Authenticating<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut active) = self.active.lock() {
-            active.remove(&self.name);
-        }
+/// `stop_paths` に持つ件数の上限
+const MAX_STOP_PATHS: usize = 16;
+
+impl Server {
+    fn remember_stop_path(&self, session: &str, path: Option<String>) {
+        let (Some(path), Ok(mut paths)) = (path, self.stop_paths.lock()) else {
+            return;
+        };
+        paths.retain(|(id, _)| id != session);
+        paths.insert(0, (session.to_owned(), path));
+        paths.truncate(MAX_STOP_PATHS);
+    }
+
+    fn stop_path(&self, session: &str) -> Option<String> {
+        let paths = self.stop_paths.lock().ok()?;
+        paths
+            .iter()
+            .find(|(id, _)| id == session)
+            .map(|(_, path)| path.clone())
     }
 }
 
 impl Server {
-    async fn ensure_proxy(&self, selected: &Value, cancel: CancellationToken) -> Result<()> {
-        #[cfg(feature = "test-fixture")]
-        if FIXTURE_MODE
-            .get()
-            .is_some_and(|mode| mode == "--unknown-proxy-error")
-        {
-            return Err(AppError::new(
-                "INTERNAL_ERROR",
-                "The operation failed. Check the settings and the API status.",
-            ));
-        }
-        let name = selected["account"].as_str();
-        let expected = selected["proxy"].as_str();
-        let config = self
-            .accounts
-            .get_proxy_configuration(name, expected)
-            .await?;
-        self.proxy.ensure_ready(&config, cancel).await?;
-        let current = self
-            .accounts
-            .get_proxy_configuration(name, expected)
-            .await?;
-        if current != config || {
-            #[cfg(feature = "test-fixture")]
-            {
-                FIXTURE_MODE
-                    .get()
-                    .is_some_and(|mode| mode == "--proxy-config-change")
-            }
-            #[cfg(not(feature = "test-fixture"))]
-            {
-                false
-            }
-        } {
-            return Err(AppError::new(
-                "AUTH_CONFIG_CHANGED",
-                "The settings changed while preparing the relay. Run again.",
-            ));
-        }
-        Ok(())
-    }
-
-    async fn authenticate(
+    /// 投稿する（ブラウザ経路）。順序: アカウント選択 → 本文・画像の検証 → 冷却ガードの取得 →
+    /// Chrome で投稿（クリックは1回） → 結果に応じて記録（`finish`）か記録なしの解放（`release`）。
+    /// 冷却中は Chrome を起動しない（`acquire` が先）。投稿・画像の送信を自動で再試行しない。
+    /// 拒否文面の記録（`rejection_log`）は、利用者が CLI で期限付きに有効にしているときだけ、ブラウザが受け取った
+    /// X の応答（CreateTweet・upload）の `errors[].message` を伏字にして保存する（[`save_rejections`]）。
+    async fn post_tweet(
         &self,
-        name: Option<&str>,
-        refresh: bool,
+        selected: &XAccount,
+        input: &Value,
         cancel: CancellationToken,
     ) -> Result<Value> {
-        let selected = self.accounts.get_read_account(name).await?;
-        let name = selected["account"].as_str().unwrap_or_default().to_owned();
-        {
-            let mut active = self
-                .authenticating
-                .lock()
-                .map_err(|_| AppError::new("INTERNAL_ERROR", "The operation failed."))?;
-            if !active.insert(name.clone()) {
+        let post = {
+            let input = input.clone();
+            tokio::task::spawn_blocking(move || compose::validate(&input))
+                .await
+                .map_err(|_| internal_error())??
+        };
+        let uploads = post.images.len();
+        let resume = match (
+            input["browserSession"].as_str(),
+            input["submitRef"].as_u64(),
+        ) {
+            (None, None) => None,
+            (Some(id), Some(reference)) => {
+                Some((id.to_owned(), u32::try_from(reference).unwrap_or(u32::MAX)))
+            }
+            _ => {
                 return Err(AppError::new(
-                    "AUTH_BUSY",
-                    "An authentication refresh for this account is already running.",
+                    "BROWSER_ACTION_INVALID",
+                    "browserSession and submitRef must be given together to continue a stopped post.",
                 ));
             }
-        }
-        let _active = Authenticating {
-            name: name.clone(),
-            active: &self.authenticating,
         };
-        if !refresh {
-            let metadata = self.accounts.get_account_metadata(Some(&name)).await?;
-            if metadata["postConfigured"] == true {
-                return Ok(
-                    json!({"account":metadata["account"], "userName":metadata["userName"],
-                    "sessionSource":metadata["sessionSource"], "acquiredAt":metadata["sessionAcquiredAt"],
-                    "postConfigured":true, "reused":true}),
-                );
-            }
-        }
-        let (locked, lease) = self.accounts.lock_session(Some(&name)).await?;
-        let credentials = self.accounts.get_login_credentials(Some(&name)).await?;
-        if credentials["account"] != locked["account"]
-            || credentials["userName"].as_str().map(str::to_lowercase)
-                != locked["userName"].as_str().map(str::to_lowercase)
-        {
-            return Err(AppError::new(
-                "AUTH_CONFIG_CHANGED",
-                "The account settings changed while preparing authentication. The saved session was not changed.",
-            ));
-        }
-        self.accounts.prepare_session_storage(Some(&name)).await?;
-        let auth_cancel = cancel.child_token();
-        let loss = lease.cancellation_token();
-        let linked = auth_cancel.clone();
-        let watch = tokio::spawn(async move {
-            tokio::select! { _ = loss.cancelled() => linked.cancel(), _ = linked.cancelled() => {} }
-        });
-        struct Watch(tokio::task::JoinHandle<()>);
-        impl Drop for Watch {
-            fn drop(&mut self) {
-                self.0.abort();
-            }
-        }
-        let _watch = Watch(watch);
-        let active = || -> Result<()> {
-            lease.assert_owned()?;
-            if cancel.is_cancelled() {
-                return Err(AppError::new(
-                    "AUTH_CANCELLED",
-                    "The login was cancelled. This operation did not change the saved session.",
-                ));
-            }
-            Ok(())
-        };
-        active()?;
-        self.ensure_proxy(&credentials, auth_cancel.clone()).await?;
-        active()?;
-        let cookie = self
-            .api
-            .login_account(&credentials, auth_cancel.clone())
-            .await;
-        active()?;
-        let cookie = cookie?;
-        let mut saved = self
-            .accounts
-            .save_session(Some(&name), &cookie, &credentials, &lease, auth_cancel)
-            .await?;
-        saved["postConfigured"] = json!(true);
-        saved["reused"] = json!(false);
-        Ok(saved)
-    }
-
-    /// 投稿を送る。利用者が拒否記録を有効にしているときだけ、拒否文面を捕捉して保存する。
-    /// 記録の失敗・時間切れは無視し、投稿・再試行・応答の流れに影響させない。
-    /// 記録できたときだけ、失敗応答の詳細に `rejectionTextRecorded: true` を付ける（文面は返さない）。
-    async fn send_recorded(
-        &self,
-        selected: &Value,
-        prepared: PreparedPost,
-        cancel: CancellationToken,
-    ) -> Result<Value> {
-        let root = self
-            .accounts
-            .sessions
-            .root()
-            .filter(|root| rejection_log::is_enabled(root))
-            .map(Path::to_path_buf);
-        let account = selected["account"].as_str().unwrap_or_default();
-        let cookie = selected["loginCookies"].as_str().unwrap_or_default();
-        // 伏せる値は送信前に取る。取れないときは、伏字が足りない状態で記録しないよう記録なしで送る。
-        let redaction = match root {
-            Some(_) => self.accounts.rejection_redaction(account, cookie).await,
+        // 続きの投稿は、先にセッションを借りて照合する（設定が書き換わって別のアカウントになっていたら、
+        // 古いタブを閉じて拒否する。新しいユーザー名のプロファイルが無くても、古いタブは残さない）。
+        let claimed = match &resume {
+            Some((id, _)) => Some(self.claim_session(id, selected, Some("post_tweet")).await?),
             None => None,
         };
-        let (Some(root), Some((values, proxy_mode))) = (root, redaction) else {
-            return self.api.send_post(selected, prepared, cancel, None).await;
+        // プロファイルが無い（まだ `--login` していない）なら、Chrome も冷却の記録も作らずに止める。
+        if !self.browser.profile_exists(&selected.user_name) {
+            if let Some(claimed) = &claimed {
+                self.sessions.release_busy(&claimed.id);
+            }
+            let mut error = account_check::session_required();
+            error.details["stage"] = json!("browser_prepare");
+            error.details["postAttempted"] = json!(false);
+            error.details["uploadAttempts"] = json!(0);
+            return Err(error);
+        }
+        // 続きの投稿は、止まったときの本文・画像と同じものだけ（別の内容を同じタブへ送らない）。
+        let claimed = match claimed {
+            Some(claimed) => {
+                if claimed.binding.as_ref() != Some(&PostBinding::of(&post)) {
+                    self.sessions.release_busy(&claimed.id);
+                    return Err(interactive::session_mismatch());
+                }
+                Some(claimed)
+            }
+            None => None,
         };
-        let summary = prepared.summary();
-        let mut recorder = Recorder::new(&summary.0, values);
-        let result = self
-            .api
-            .send_post(selected, prepared, cancel, Some(&mut recorder))
+        // 止まった時点のパスが分からないセッションは、再開の条件を確かめられないので使わない。
+        let stopped_path = match &claimed {
+            Some(claimed) => match self.stop_path(&claimed.id) {
+                Some(path) => Some(path),
+                None => {
+                    self.sessions.remove(&claimed.id);
+                    self.close_tabs(vec![Closing {
+                        user_name: claimed.user_name.clone(),
+                        target_id: claimed.target_id.clone(),
+                    }])
+                    .await;
+                    return Err(interactive::session_invalid());
+                }
+            },
+            None => None,
+        };
+        let binding = PostBinding::of(&post);
+        // 状態ファイルにはユーザー名を残さない（設定名がユーザー名を含むだけでも `<user>` にする）。
+        let label = recorded_account(
+            &selected.account,
+            Some(&selected.user_name),
+            std::slice::from_ref(&selected.user_name),
+        );
+        // 冷却中・別の投稿が送信中なら、ここで断る（Chrome も起動しない）。
+        let guard = match post_guard::acquire(
+            self.accounts.state_root(),
+            &selected.user_name,
+            &label,
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(error) => {
+                if let Some(claimed) = &claimed {
+                    self.sessions.release_busy(&claimed.id);
+                }
+                return Err(error);
+            }
+        };
+        // 利用者が CLI で期限付きに有効にしているときだけ、X の拒否文面を伏字にして集める。
+        let rejection_root = self
+            .accounts
+            .state_root()
+            .filter(|root| rejection_log::is_enabled(root))
+            .map(Path::to_path_buf);
+        let sink = rejection_root
+            .as_ref()
+            .map(|_| RejectionSink::new(vec![selected.user_name.clone()], post.text.clone()));
+        let weighted = post.weighted;
+        let host = self.browser.clone();
+        let user_name = selected.user_name.clone();
+        let signal = CancelSignal::new(cancel);
+        let task_sink = sink.clone();
+        let plan = claimed
+            .clone()
+            .zip(resume.as_ref().map(|(_, r)| *r))
+            .zip(stopped_path);
+        let joined = tokio::task::spawn_blocking(move || -> Result<Option<PostRun>> {
+            let staging_root = host.profile_dir(&user_name)?.join("uploads");
+            let request = PostRequest {
+                rejection: task_sink.as_ref(),
+                user_name: &user_name,
+                post: &post,
+                staging_root: &staging_root,
+            };
+            Ok(match &plan {
+                Some(((claimed, submit_ref), stopped_path)) => {
+                    post::resume(&host, &request, claimed, *submit_ref, stopped_path, &signal)
+                }
+                None => Some(post::publish(&host, &request, &signal)),
+            })
+        })
+        .await;
+        let run = match joined {
+            Ok(Ok(Some(run))) => run,
+            // 残したタブが無くなっていた（何も送っていない）。記録に残った古いタブも閉じる（無ければ記録だけが消える）。
+            Ok(Ok(None)) => {
+                if let Some(claimed) = &claimed {
+                    self.sessions.remove(&claimed.id);
+                    self.close_tabs(vec![Closing {
+                        user_name: claimed.user_name.clone(),
+                        target_id: claimed.target_id.clone(),
+                    }])
+                    .await;
+                }
+                post_guard::release(guard).await;
+                return Err(interactive::session_invalid());
+            }
+            // プロファイルの場所を用意できなかった（何も送っていない）。
+            Ok(Err(error)) => {
+                if let Some(claimed) = &claimed {
+                    self.sessions.release_busy(&claimed.id);
+                }
+                post_guard::release(guard).await;
+                return Err(error);
+            }
+            // 手順が異常終了した。クリックの有無が分からないので、成否不明として記録する。
+            // 借りていた残りタブは、使えなくなったので閉じる（外すだけでは Chrome に残る）。
+            Err(_) => {
+                if let Some(claimed) = &claimed {
+                    self.sessions.remove(&claimed.id);
+                    self.close_tabs(vec![Closing {
+                        user_name: claimed.user_name.clone(),
+                        target_id: claimed.target_id.clone(),
+                    }])
+                    .await;
+                }
+                return post_guard::finish(guard, Err(outcome::uncertain(uploads))).await;
+            }
+        };
+        let PostRun {
+            mut result,
+            record,
+            kept,
+            kept_path,
+        } = run;
+        // 止まったタブの扱い: 続きでまた止まったら同じセッションを更新し、そうでなければ終える。
+        match (&claimed, kept) {
+            (Some(claimed), Some(kept)) => {
+                self.sessions
+                    .put_back(&claimed.id, Some(kept.refs.clone()), false);
+                self.remember_stop_path(&claimed.id, kept_path);
+                if let Err(error) = &mut result {
+                    interactive::annotate_kept(error, &claimed.id, kept.submit_ref, "post_tweet");
+                }
+            }
+            (Some(claimed), None) => {
+                // タブに触る前の失敗（別のプロセスが使用中・画面あり）は、セッションを残して後でやり直せる。
+                // それ以外は、残していたタブも閉じて終える（外すだけでは Chrome に残る）。
+                let retryable = matches!(
+                    &result,
+                    Err(error) if matches!(
+                        error.code.as_str(),
+                        "BROWSER_BUSY" | "BROWSER_PROFILE_IN_USE"
+                    )
+                );
+                if retryable {
+                    self.sessions.release_busy(&claimed.id);
+                } else {
+                    self.sessions.remove(&claimed.id);
+                    self.close_tabs(vec![Closing {
+                        user_name: claimed.user_name.clone(),
+                        target_id: claimed.target_id.clone(),
+                    }])
+                    .await;
+                }
+            }
+            (None, Some(kept)) => {
+                let submit_ref = kept.submit_ref;
+                let (id, closing) = self.sessions.register(NewSession {
+                    account: selected.account.clone(),
+                    user_name: selected.user_name.clone(),
+                    tool: "post_tweet".to_owned(),
+                    kept,
+                    binding: Some(binding),
+                });
+                self.remember_stop_path(&id, kept_path);
+                self.close_tabs(closing).await;
+                if let Err(error) = &mut result {
+                    interactive::annotate_kept(error, &id, submit_ref, "post_tweet");
+                }
+            }
+            (None, None) => {}
+        }
+        // 拒否の文面の記録は、投稿・再試行・応答の流れに影響させない（失敗・時間切れは無視する）。
+        if let (Some(sink), Some(root)) = (&sink, rejection_root) {
+            let target = RejectionTarget { label: &label };
+            save_rejections(root, target, sink.take(), &mut result, weighted, uploads).await;
+        }
+        if record {
+            post_guard::finish(guard, result).await
+        } else {
+            post_guard::release(guard).await;
+            result
+        }
+    }
+
+    /// 読み取り4ツール（ブラウザ経路）。順序: アカウント選択 → 引数の検証 → プロファイルの有無の確認 →
+    /// Chrome で読む（`x::read`）。プロファイルが無ければ Chrome を起動せず `SESSION_REQUIRED` で止める。
+    /// 読み取りはプロキシ・外部 API・保存済みセッションを使わず、投稿ボタンを押さず、冷却ガードにも触れない。
+    /// 取り消しは `CancelSignal` で Chrome の操作へ渡す。
+    async fn read_tool(
+        &self,
+        tool: &str,
+        selected: &XAccount,
+        input: &Value,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let selected = selected.clone();
+        let job = ReadJob::from_input(tool, input)?;
+        // 止まった読み取りの続き: 古いタブを閉じて、最初から読み直す（途中の画面を引き継がない）。
+        // プロファイルの確認より先に行う（別のユーザー名へ書き換わっていたら、古いタブを残さない）。
+        if let Some(id) = input["browserSession"].as_str() {
+            let claimed = self.claim_session(id, &selected, Some(tool)).await?;
+            self.sessions.remove(&claimed.id);
+            self.close_tabs(vec![Closing {
+                user_name: claimed.user_name,
+                target_id: claimed.target_id,
+            }])
             .await;
-        let account = recorded_account(account, selected["userName"].as_str(), &recorder.values);
-        let final_error = result.as_ref().err();
-        let recorded = record(&root, &account, proxy_mode, recorder, &summary, final_error).await;
-        match result {
-            Err(mut error) if recorded => {
-                error.details["rejectionTextRecorded"] = json!(true);
+        }
+        if !self.browser.profile_exists(&selected.user_name) {
+            return Err(account_check::session_required());
+        }
+        let host = self.browser.clone();
+        let signal = CancelSignal::new(cancel);
+        let (account, user_name) = (selected.account.clone(), selected.user_name.clone());
+        let joined = tokio::task::spawn_blocking(move || {
+            let verify = |page: &CdpPage, cancel: &CancelSignal| -> Result<()> {
+                page.navigate(&urls::home_url(), cancel)?;
+                account_check::ensure_signed_in(page, &selected.user_name, SETTLE_WAIT, cancel)?;
+                Ok(())
+            };
+            let kept = std::sync::Mutex::new(None);
+            let ctx = read::ReadContext {
+                host: &host,
+                cancel: &signal,
+                account: &selected.account,
+                user_name: &selected.user_name,
+                verify_account: Some(&verify),
+                kept: &kept,
+            };
+            let result = job.run(&ctx);
+            let kept = kept.lock().ok().and_then(|mut slot| slot.take());
+            (result, kept)
+        })
+        .await
+        .map_err(|_| internal_error())?;
+        let (mut result, kept) = joined;
+        if let (Some(kept), Err(error)) = (kept, &mut result) {
+            let (id, closing) = self.sessions.register(NewSession {
+                account,
+                user_name,
+                tool: tool.to_owned(),
+                kept,
+                binding: None,
+            });
+            self.close_tabs(closing).await;
+            interactive::annotate_kept(error, &id, None, tool);
+        }
+        result
+    }
+
+    /// セッションを借りる。借りたセッションに保存したユーザー名が、今の設定のユーザー名と違えば
+    /// （止まった後に設定が書き換わった）、別のアカウントのタブなので使わず、閉じて `BROWSER_SESSION_INVALID`。
+    /// 以降の冷却の確認・操作は、保存したユーザー名（`Claimed::user_name`）で行う。
+    async fn claim_session(
+        &self,
+        id: &str,
+        selected: &XAccount,
+        tool: Option<&str>,
+    ) -> Result<interactive::Claimed> {
+        let claimed = self
+            .sessions
+            .claim(id, &selected.account, tool, interactive::idle_ttl())?;
+        if config::user_key(&claimed.user_name) == config::user_key(&selected.user_name) {
+            return Ok(claimed);
+        }
+        self.sessions.remove(&claimed.id);
+        self.close_tabs(vec![Closing {
+            user_name: claimed.user_name,
+            target_id: claimed.target_id,
+        }])
+        .await;
+        Err(interactive::session_invalid())
+    }
+
+    /// 閉じるタブを（プロファイルごとにまとめて）閉じる。失敗は無視する（次の掃除・Chrome の終了で片付く）
+    async fn close_tabs(&self, closing: Vec<Closing>) {
+        if closing.is_empty() {
+            return;
+        }
+        let host = self.browser.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let signal = CancelSignal::never();
+            let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+            for item in closing {
+                match groups.iter_mut().find(|(user, _)| *user == item.user_name) {
+                    Some((_, targets)) => targets.push(item.target_id),
+                    None => groups.push((item.user_name, vec![item.target_id])),
+                }
+            }
+            for (user, targets) in groups {
+                let _ = host.close_kept_tabs(&user, &targets, &signal);
+            }
+        })
+        .await;
+    }
+
+    /// 無操作の期限を過ぎた残りタブを閉じる
+    async fn sweep(&self) {
+        self.close_tabs(self.sessions.take_expired(interactive::idle_ttl()))
+            .await;
+    }
+
+    /// `browser_snapshot` と `browser_action`（残したタブへつなぎ直す。投稿ボタンは押せない）。
+    /// 順序: アカウント選択 → 入力の検査 → セッションを借りる（保存したユーザー名が今の設定と違えば閉じて拒否） →
+    /// 冷却ガードの確認（保存したユーザー名で。冷却中は Chrome に触れない） →
+    /// Chrome で実行 → 画面が変わったらセッションを更新・終了。
+    async fn browser_step(
+        &self,
+        tool: &str,
+        selected: &XAccount,
+        input: &Value,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let request = if tool == "browser_action" {
+            Some(ActionRequest::from_input(input)?)
+        } else {
+            None
+        };
+        let id = input["browserSession"].as_str().unwrap_or_default();
+        let closing_only = request
+            .as_ref()
+            .is_some_and(|r| r.kind == ActionKind::Close);
+        // 設計 §4「冷却中は Chrome に触れない」の例外: `close` はタブを閉じるだけで X へ何も送らないので、
+        // 冷却中でも許す（定期の片付け `sweep` も同じ）。それ以外は冷却中なら断る。
+        // 冷却の確認は、セッションに保存したユーザー名で行う（設定が書き換わって別のアカウントになっていたら、
+        // `claim_session` が閉じて拒否する）ので、先にセッションを借りる。
+        let claimed = self.claim_session(id, selected, None).await?;
+        if !closing_only
+            && let Err(error) =
+                post_guard::check_open(self.accounts.state_root(), &claimed.user_name).await
+        {
+            self.sessions.release_busy(&claimed.id);
+            return Err(error);
+        }
+        if closing_only {
+            self.sessions.remove(&claimed.id);
+            self.close_tabs(vec![Closing {
+                user_name: claimed.user_name,
+                target_id: claimed.target_id,
+            }])
+            .await;
+            return Ok(json!({"closed": true}));
+        }
+        if request.is_some() && claimed.actions >= interactive::MAX_ACTIONS {
+            self.sessions.remove(&claimed.id);
+            self.close_tabs(vec![Closing {
+                user_name: claimed.user_name,
+                target_id: claimed.target_id,
+            }])
+            .await;
+            return Err(AppError::new(
+                "BROWSER_SESSION_LIMIT",
+                "This browser session reached its action limit and was closed.",
+            ));
+        }
+        let host = self.browser.clone();
+        let signal = CancelSignal::new(cancel);
+        let worker = claimed.clone();
+        let joined = tokio::task::spawn_blocking(move || match &request {
+            Some(request) => interactive::run_action(
+                &host,
+                &worker.user_name,
+                &worker.target_id,
+                request,
+                &worker.refs,
+                &signal,
+            ),
+            None => interactive::run_snapshot(&host, &worker.user_name, &worker.target_id, &signal),
+        })
+        .await;
+        let counted = tool == "browser_action";
+        match joined {
+            Ok(Ok(Some(op))) => {
+                if op.keep {
+                    self.sessions.put_back(&claimed.id, op.refs, counted);
+                } else {
+                    self.sessions.remove(&claimed.id);
+                }
+                let mut value = op.result?;
+                value["browserSession"] = json!(claimed.id);
+                Ok(value)
+            }
+            // タブが無くなっていた（閉じられた・期限切れ・別プロセスが片付けた）。
+            Ok(Ok(None)) => {
+                self.sessions.remove(&claimed.id);
+                Err(interactive::session_invalid())
+            }
+            Ok(Err(error)) => {
+                let error = AppError::from(error);
+                // 別のプロセスが使用中・画面あり: セッションは残して後でやり直せる。それ以外は終える。
+                if matches!(
+                    error.code.as_str(),
+                    "BROWSER_BUSY" | "BROWSER_PROFILE_IN_USE"
+                ) {
+                    self.sessions.release_busy(&claimed.id);
+                } else {
+                    self.sessions.remove(&claimed.id);
+                    self.close_tabs(vec![Closing {
+                        user_name: claimed.user_name.clone(),
+                        target_id: claimed.target_id.clone(),
+                    }])
+                    .await;
+                }
                 Err(error)
             }
-            other => other,
+            // 手順が異常終了した。セッションを外すだけでなく、残したタブも閉じる。
+            Err(_) => {
+                self.sessions.remove(&claimed.id);
+                self.close_tabs(vec![Closing {
+                    user_name: claimed.user_name.clone(),
+                    target_id: claimed.target_id.clone(),
+                }])
+                .await;
+                Err(internal_error())
+            }
         }
+    }
+
+    /// ログイン状態を確かめる（読み取り専用）。画面なしで開き、投稿・ログイン操作はしない。
+    /// 未ログインは失敗にせず `signedIn: false` で返す。
+    async fn check_session(&self, selected: &XAccount, cancel: CancellationToken) -> Result<Value> {
+        // プロファイルが無ければ、Chrome を起動せず（プロファイルも作らず）未ログインとして返す。
+        let (signed_in, matches) = if self.browser.profile_exists(&selected.user_name) {
+            let host = self.browser.clone();
+            let user_name = selected.user_name.clone();
+            let signal = CancelSignal::new(cancel);
+            let observed = tokio::task::spawn_blocking(move || {
+                host.with_page(&user_name, Purpose::Read, &signal, |page| {
+                    page.enable(&signal)?;
+                    page.navigate(&urls::home_url(), &signal)?;
+                    Ok(account_check::observe_session(
+                        page,
+                        &user_name,
+                        SETTLE_WAIT,
+                        &signal,
+                    ))
+                })
+            })
+            .await
+            .map_err(|_| internal_error())??;
+            let (state, _) = observed?;
+            match state {
+                SessionState::Ready => (true, true),
+                SessionState::Mismatch => (true, false),
+                _ => (false, false),
+            }
+        } else {
+            (false, false)
+        };
+        let mut result = json!({
+            "account": selected.account,
+            "userName": selected.user_name,
+            "signedIn": signed_in,
+            "userMatches": matches,
+        });
+        if !matches {
+            result["nextStep"] = json!(if signed_in {
+                "The browser is signed in to a different X account than the configured one. Ask the user to run the Plumivox sign-in on this PC with the configured account."
+            } else {
+                "Ask the user to run the Plumivox sign-in on this PC, then check again."
+            });
+        }
+        Ok(result)
+    }
+
+    /// アカウント一覧。設定名・既定・ユーザー名・`browserProfile`（専用プロファイルの有無）・
+    /// `postConfigured`（ユーザー名が正しい形式で、プロファイルがある）を返す。
+    /// 設定の読み取りは `x_accounts`（と旧設定のユーザー名・既定）の 1 回だけ。
+    async fn list_accounts(&self) -> Result<Value> {
+        let listed = self.accounts.list_x_accounts().await?;
+        let duplicates = listed.duplicates;
+        let accounts = listed
+            .accounts
+            .into_iter()
+            .map(|info| {
+                let mut entry = json!({});
+                let profile = info
+                    .user_name
+                    .as_deref()
+                    .is_some_and(|name| self.browser.profile_exists(name));
+                entry["account"] = json!(info.account);
+                entry["isDefault"] = json!(info.is_default);
+                entry["userName"] = json!(info.user_name);
+                entry["browserProfile"] = json!(if profile { "present" } else { "missing" });
+                entry["postConfigured"] = json!(profile);
+                entry
+            })
+            .collect::<Vec<_>>();
+        let mut result = json!({"accounts": accounts});
+        // 重複は一覧では拒否せず、警告として示す（実行時のアカウント選択は `ACCOUNT_DUPLICATE` で拒否する）。
+        if !duplicates.is_empty() {
+            result["warnings"] = json!([{
+                "code": "ACCOUNT_DUPLICATE",
+                "message": "Two or more account settings share an X user name, or their names differ only in letter case. Every tool that uses an account is refused until the settings are fixed.",
+                "duplicates": duplicates.to_value(),
+            }]);
+        }
+        Ok(result)
     }
 
     async fn call(&self, name: &str, input: &Value, cancel: CancellationToken) -> Result<Value> {
         let account = input["account"].as_str();
+        self.sweep().await;
         match name {
-            "list_accounts" => Ok(json!({"accounts": self.accounts.list_accounts().await?})),
-            "get_proxy_status" => self.proxy.get_status().await,
-            "start_proxy" => {
-                let config = self.accounts.get_proxy_configuration(account, None).await?;
-                if config.is_null() {
-                    return Err(AppError::new(
-                        "PROXY_EXTERNAL",
-                        "A proxy in external mode is not started or managed by Plumivox.",
-                    ));
-                }
-                self.proxy.start(&config, cancel).await
-            }
-            "stop_proxy" => {
-                self.proxy.stop().await?;
-                self.proxy.get_status().await
-            }
-            "login_account" => self.authenticate(account, false, cancel).await,
-            "refresh_session" => self.authenticate(account, true, cancel).await,
-            "post_tweet" => {
-                let selected = self.accounts.get_account(account, true).await?;
-                let prepared = self
-                    .api
-                    .prepare_post(&selected, input, cancel.clone())
-                    .await?;
-                // 冷却中・別の投稿が送信中なら、ここで断る（何も送らず、課金も発生させない）。
-                let user_name = selected["userName"].as_str().unwrap_or_default();
-                // 状態ファイルにはユーザー名を残さない（設定名がユーザー名を含むだけでも `<user>` にする）。
-                let label = recorded_account(
-                    selected["account"].as_str().unwrap_or_default(),
-                    Some(user_name),
-                    &[user_name.to_owned()],
-                );
-                let guard =
-                    post_guard::acquire(self.accounts.sessions.root(), user_name, &label).await?;
-                if let Err(error) = self.ensure_proxy(&selected, cancel.clone()).await {
-                    post_guard::release(guard).await;
-                    return Err(error);
-                }
-                let result = self.send_recorded(&selected, prepared, cancel).await;
-                post_guard::finish(guard, result).await
-            }
-            _ => {
-                let selected = self.accounts.get_read_account(account).await?;
-                match name {
-                    "get_my_posts" => self.api.get_my_posts(&selected, input, cancel).await,
-                    "get_tweets" => self.api.get_tweets(&selected, input, cancel).await,
-                    "get_following_feed" => {
-                        self.api.get_following_feed(&selected, input, cancel).await
+            "browser_snapshot" | "browser_action" | "post_tweet" | "check_session"
+            | "get_my_posts" | "get_tweets" | "get_following_feed" | "search_tweets" => {
+                // アカウントを使うツール。選んだアカウントの設定名とユーザー名を、成功・失敗のどちらの応答にも付ける。
+                // 選べなかった（`ACCOUNT_*`）ときは、呼び出しが指定した設定名だけを付ける。
+                let selected = match self.accounts.get_x_account(account).await {
+                    Ok(selected) => selected,
+                    Err(mut error) => {
+                        if let Some(account) = account {
+                            error.details = with_field(error.details, "account", json!(account));
+                        }
+                        return Err(error);
                     }
-                    "search_tweets" => self.api.search_tweets(&selected, input, cancel).await,
-                    _ => Err(AppError::new("INTERNAL_ERROR", "The operation failed.")),
-                }
+                };
+                let result = self.account_tool(name, &selected, input, cancel).await;
+                stamp_account(result, &selected)
             }
+            "list_accounts" => self.list_accounts().await,
+            _ => Err(internal_error()),
+        }
+    }
+
+    /// アカウントを使うツールの本体（アカウントは選択済み）。
+    async fn account_tool(
+        &self,
+        name: &str,
+        selected: &XAccount,
+        input: &Value,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        match name {
+            "browser_snapshot" | "browser_action" => {
+                self.browser_step(name, selected, input, cancel).await
+            }
+            "post_tweet" => self.post_tweet(selected, input, cancel).await,
+            "check_session" => self.check_session(selected, cancel).await,
+            _ => self.read_tool(name, selected, input, cancel).await,
         }
     }
 }
 
-/// 捕捉した全件を保存する（伏字は捕捉時に済んでいる）。最終エラーに対応する1件を保存できたときだけ
-/// true（応答の `rejectionTextRecorded` の条件）。
-async fn record(
-    root: &Path,
-    account: &str,
-    proxy_mode: &str,
-    recorder: Recorder,
-    summary: &(String, usize, usize),
-    final_error: Option<&AppError>,
-) -> bool {
-    let mut covers_error = false;
-    for item in recorder.items {
-        let is_final = final_error.is_some_and(|error| is_final_rejection(&item, error));
-        let entry = rejection_entry(item, account, proxy_mode, summary);
-        let saved = rejection_log::append(root.to_path_buf(), entry).await;
-        covers_error |= saved && is_final;
-    }
-    covers_error
+/// `details` が（オブジェクトでなければ作り直して）オブジェクトになるようにして、欄を1つ足す。
+fn with_field(details: Value, key: &str, value: Value) -> Value {
+    let mut details = if details.is_object() {
+        details
+    } else {
+        json!({})
+    };
+    details[key] = value;
+    details
 }
 
-/// 捕捉した1件が、返す最終エラーそのもの（同じ段階・同じ code・画像なら要求の通し番号も同じ）か。
-fn is_final_rejection(item: &PostRejection, error: &AppError) -> bool {
-    item.code == error.code
-        && error.details["stage"] == item.stage
-        && (item.stage != "image_upload"
-            || error.details["uploadAttempts"].as_u64() == item.upload_attempt.map(|n| n as u64))
+/// 選んだアカウントの設定名（`account`）とユーザー名（`userName`）を、成功・失敗のどちらの応答にも付ける。
+/// 複数のアカウントを使うとき、どのアカウントの結果かを AI と利用者が確かめられるようにするため。
+fn stamp_account(result: Result<Value>, selected: &XAccount) -> Result<Value> {
+    match result {
+        Ok(mut value) => {
+            if let Some(object) = value.as_object_mut() {
+                object.insert("account".to_owned(), json!(selected.account));
+                object.insert("userName".to_owned(), json!(selected.user_name));
+            }
+            Ok(value)
+        }
+        Err(mut error) => {
+            let details = with_field(
+                std::mem::take(&mut error.details),
+                "account",
+                json!(selected.account),
+            );
+            error.details = with_field(details, "userName", json!(selected.user_name));
+            Err(error)
+        }
+    }
+}
+
+fn internal_error() -> AppError {
+    AppError::new("INTERNAL_ERROR", "The operation failed.")
+}
+
+/// 検証済みの読み取り 1 回分（ツールごとの入力）
+enum ReadJob {
+    Search(read::SearchRequest),
+    Profile(read::ProfileRequest),
+    Following(read::FollowingRequest),
+    Tweets(read::TweetsRequest),
+}
+
+impl ReadJob {
+    fn from_input(tool: &str, input: &Value) -> Result<Self> {
+        Ok(match tool {
+            "search_tweets" => Self::Search(read::SearchRequest::from_input(input)?),
+            "get_my_posts" => Self::Profile(read::ProfileRequest::from_input(input)?),
+            "get_following_feed" => Self::Following(read::FollowingRequest::from_input(input)?),
+            "get_tweets" => Self::Tweets(read::TweetsRequest::from_input(input)?),
+            _ => return Err(internal_error()),
+        })
+    }
+
+    /// Chrome で読む（同期。`spawn_blocking` の中で呼ぶ）
+    fn run(&self, ctx: &read::ReadContext) -> Result<Value> {
+        match self {
+            Self::Search(request) => read::search_tweets(ctx, request),
+            Self::Profile(request) => read::get_my_posts(ctx, request),
+            Self::Following(request) => read::get_following_feed(ctx, request),
+            Self::Tweets(request) => read::get_tweets(ctx, request),
+        }
+    }
+}
+
+/// 集めた X の拒否文面（伏字済み）を保存する。結果が同じ段階の失敗なら、固定の分類もその失敗の欄から写し、
+/// 保存できたときだけ失敗の詳細に `rejectionTextRecorded: true` を付ける（文面は応答へ返さない）。
+async fn save_rejections(
+    root: PathBuf,
+    target: RejectionTarget<'_>,
+    captured: Vec<post::CapturedRejection>,
+    result: &mut Result<Value>,
+    weighted: usize,
+    images: usize,
+) {
+    for item in captured {
+        let entry = rejection_entry(&item, target, result.as_ref().err(), weighted, images);
+        let saved = rejection_log::append(root.clone(), entry).await;
+        if let Err(error) = result
+            && saved
+            && error.details["stage"] == item.stage
+        {
+            error.details["rejectionTextRecorded"] = json!(true);
+        }
+    }
+}
+
+/// 拒否の記録が、どのアカウントのものか。
+#[derive(Clone, Copy)]
+struct RejectionTarget<'a> {
+    /// 記録する設定名（ユーザー名を含むときは `<user>`。[`recorded_account`]）
+    label: &'a str,
+}
+
+/// 記録の形（応答由来の欄は捕捉値、残りはここで足す）。本文・Cookie・要求ヘッダー・media_id などは入れない。
+/// `error` が同じ段階の失敗なら、その固定の欄（code・分類・X のコード）を写す。
+/// 記録する account は設定名だけ（ユーザー名やそのハッシュは書かない）。
+fn rejection_entry(
+    item: &post::CapturedRejection,
+    target: RejectionTarget<'_>,
+    error: Option<&AppError>,
+    weighted: usize,
+    images: usize,
+) -> Value {
+    let mut entry = item.capture.to_value();
+    let Some(object) = entry.as_object_mut() else {
+        return Value::Null;
+    };
+    let mut put = |key: &str, value: Value| {
+        object.insert(key.to_owned(), value);
+    };
+    put("tool", json!("post_tweet"));
+    put("account", json!(target.label));
+    put("stage", json!(item.stage));
+    let image = item.stage == "image_upload";
+    put(
+        "endpoint",
+        json!(if image { "upload.x.com" } else { "CreateTweet" }),
+    );
+    put("postAttempted", json!(!image));
+    put("httpStatus", json!(item.http_status));
+    if let Some(error) = error.filter(|e| e.details["stage"] == item.stage) {
+        put("code", json!(error.code));
+        for key in ["rejectionReasons", "rejectionReasonSource", "xErrorCode"] {
+            if !error.details[key].is_null() {
+                put(key, error.details[key].clone());
+            }
+        }
+        if image && !error.details["uploadAttempts"].is_null() {
+            put("uploadAttempt", error.details["uploadAttempts"].clone());
+        }
+    }
+    put("weightedLength", json!(weighted));
+    put("imageCount", json!(images));
+    entry
 }
 
 /// 記録する設定名。X のユーザー名と（大文字小文字を無視して）同じか、伏せる値を含むなら `<user>`。
@@ -441,41 +924,6 @@ fn recorded_account(account: &str, user_name: Option<&str>, values: &[String]) -
     } else {
         account.to_owned()
     }
-}
-
-/// 記録の形（応答由来の欄は捕捉値、残りはここで足す）。本文・Cookie・プロキシ・media_id などは入れない。
-fn rejection_entry(
-    item: PostRejection,
-    account: &str,
-    proxy_mode: &str,
-    (_, weighted, images): &(String, usize, usize),
-) -> Value {
-    let mut entry = item.capture.to_value();
-    let Some(object) = entry.as_object_mut() else {
-        return Value::Null;
-    };
-    let mut put = |key: &str, value: Value| {
-        object.insert(key.to_owned(), value);
-    };
-    put("tool", json!("post_tweet"));
-    put("account", json!(account));
-    put("proxyMode", json!(proxy_mode));
-    put("stage", json!(item.stage));
-    put("endpoint", json!(item.endpoint));
-    put("postAttempted", json!(item.stage == "post_creation"));
-    if let Some(attempt) = item.upload_attempt {
-        put("uploadAttempt", json!(attempt));
-    }
-    put("httpStatus", item.details["httpStatus"].clone());
-    put("code", json!(item.code));
-    put("rejectionReasons", item.details["rejectionReasons"].clone());
-    put(
-        "rejectionReasonSource",
-        item.details["rejectionReasonSource"].clone(),
-    );
-    put("weightedLength", json!(weighted));
-    put("imageCount", json!(images));
-    entry
 }
 
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
@@ -498,19 +946,58 @@ pub async fn run_stdio(options: Options) -> Result<()> {
     // Setup（Velopack）導入版だけ、更新の確認・取得（適用はしない）と登録のやり直しを別スレッドで始める。
     // 標準出力には何も書かず、MCP の応答も待たせない。管理外のビルド（開発・プラグイン・fixture）では何もしない。
     crate::app_update::spawn_background();
+    let browser = BrowserHost::new(options.state_directory.clone());
     let server = Arc::new(Server {
+        browser,
         accounts: AccountStore::new(
             options.secrets_path,
             options.profile,
             options.state_directory,
         ),
-        api: TwitterApiClient::new(options.api_base_url, options.timeout, options.image_timeout),
-        proxy: SharedProxyManager::new(),
-        authenticating: std::sync::Mutex::new(HashSet::new()),
+        sessions: SessionStore::new(),
+        stop_paths: std::sync::Mutex::new(Vec::new()),
     });
+    // 起動時の掃除: 前のプロセスが強制終了で残したタブ（記録した pid がもういないもの）と、そのために残った
+    // 画面なしの Chrome を閉じる。片付ける対象が無ければ Chrome に触れない。標準出力へは何も出さない。
+    let reaper = {
+        let host = server.browser.clone();
+        tokio::task::spawn_blocking(move || host.reap_stale(&CancelSignal::never()))
+    };
+    // 無操作の期限を過ぎた残りタブを閉じる（呼び出しのたびにも閉じる）
+    let sweeper = {
+        let server = server.clone();
+        tokio::spawn(async move {
+            let period = (interactive::idle_ttl() / 4)
+                .clamp(Duration::from_millis(100), Duration::from_secs(30));
+            loop {
+                tokio::time::sleep(period).await;
+                server.sweep().await;
+            }
+        })
+    };
     let writer = Arc::new(Mutex::new(tokio::io::stdout()));
     let requests = Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new()));
     let mut tasks = JoinSet::new();
+    let served = serve_stdio(&server, &writer, &requests, &mut tasks).await;
+    // どの終わり方でも（入力の終わり・読み書きの失敗・入力が長すぎる）、実行中の呼び出しを取り消し、
+    // 残したタブを閉じてから返す（画面なしの Chrome がログイン済みのまま残らないように）。
+    for cancel in requests.lock().await.values() {
+        cancel.cancel();
+    }
+    while tasks.join_next().await.is_some() {}
+    sweeper.abort();
+    let _ = reaper.await;
+    server.close_tabs(server.sessions.drain()).await;
+    served
+}
+
+/// stdio の読み取りと応答のループ。呼び出しは `tasks` に積む。終わり方によらず後片付けは呼び出し側が行う
+async fn serve_stdio(
+    server: &Arc<Server>,
+    writer: &Arc<Mutex<tokio::io::Stdout>>,
+    requests: &Arc<Mutex<HashMap<String, CancellationToken>>>,
+    tasks: &mut JoinSet<Result<()>>,
+) -> Result<()> {
     let mut input = BufReader::new(tokio::io::stdin());
     let mut initialized = false;
     loop {
@@ -634,8 +1121,6 @@ pub async fn run_stdio(options: Options) -> Result<()> {
                 let writer = writer.clone();
                 let requests = requests.clone();
                 tasks.spawn(async move {
-                    #[cfg(feature = "test-fixture")]
-                    let snapshot = crate::test_support::begin_call();
                     let result = match server.call(&name, &input, cancel.clone()).await {
                         Ok(result) => json!({"content":[{"type":"text","text":result.to_string()}],"structuredContent":result}),
                         Err(error) => {
@@ -651,7 +1136,7 @@ pub async fn run_stdio(options: Options) -> Result<()> {
                         }
                     };
                     #[cfg(feature = "test-fixture")]
-                    crate::test_support::end_call(&name, &result, snapshot);
+                    crate::test_support::end_call(&name, &result);
                     let sent = if cancel.is_cancelled() { Ok(()) } else {
                         write_response(&writer, &json!({"jsonrpc":"2.0","id":id,"result":result})).await
                     };
@@ -663,13 +1148,8 @@ pub async fn run_stdio(options: Options) -> Result<()> {
             }
             _ => rpc_error(id, -32601, "Method not found"),
         };
-        write_response(&writer, &response).await?;
+        write_response(writer, &response).await?;
     }
-    for cancel in requests.lock().await.values() {
-        cancel.cancel();
-    }
-    while tasks.join_next().await.is_some() {}
-    server.proxy.close().await?;
     Ok(())
 }
 

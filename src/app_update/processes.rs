@@ -1,8 +1,7 @@
 //! 導入先から動いている、自分以外のプロセスの検出。
 //!
 //! Velopack の適用（`Update.exe apply`）は、導入先から起動している自分以外の全プロセスを強制終了する。
-//! 別セッションの stdio MCP や、MCP が `current_exe()` から起動した共有中継 daemon（`--proxy-daemon`）を
-//! 巻き込まないよう、1つでも見つかったら適用しない（強制終了はしない。次のログオンに回す）。
+//! 別セッションの stdio MCP を巻き込まないよう、1つでも見つかったら適用しない（強制終了はしない。次のログオンに回す）。
 //! 判定は実行ファイルのパスが導入先（Velopack の root。`current\` と `Update.exe` を含む）の配下かどうかで行う。
 use std::path::Path;
 #[cfg(any(windows, target_os = "macos"))]
@@ -190,7 +189,7 @@ mod tests {
         );
     }
 
-    /// 導入先の配下から動いている別プロセス（MCP や daemon の代わり）を検出する。
+    /// 導入先の配下から動いている別プロセス（別セッションの MCP の代わり）を検出する。
     #[cfg(windows)]
     #[test]
     fn a_running_process_inside_the_root_is_detected() {

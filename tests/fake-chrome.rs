@@ -1,0 +1,1475 @@
+// 偽 Chrome（E2E・ブラウザ層の試験用）。本物の Chrome・X には一切触れない。
+//
+// - `--user-data-dir=<dir>` に DevToolsActivePort を書き、loopback で `/json/version` と CDP の WebSocket を提供する
+// - Chrome のプロファイル使用中の印（Windows は `lockfile` の共有なし書き込み、Unix は `SingletonLock`）を持つ
+// - 受けた CDP メソッドを `cdp-trace.json` に記録する（要求ヘッダー・Cookie 類は残さない）。
+//   場所は `PLUMIVOX_BROWSER_E2E_OUTPUT_DIR` があれば `<その下>/<プロファイルのフォルダー名>/`、無ければ `<user-data-dir>/`
+// - 場面は `PLUMIVOX_FAKE_CHROME_SCENARIO`（カンマ区切り）。環境変数が空なら `<user-data-dir>/fake-scenario.txt` を読む
+//   （同じプロセスの並列テストが場面を取り違えないよう、テストはプロファイルへ書く）。S2 の場面: `no-debug-port`
+//   （印だけ持ち、DevToolsActivePort を書かない）、`slow-release[=ms]`（Browser.close の後、ポートを閉じてから遅れて
+//   印を外して終わる。既定 1500 ms）、`closing[=ms]`（閉じ終わり前: DevToolsActivePort はあるがポートは応答せず、印を持ち、
+//   指定の時間の後に外して終わる）。Cookie・ストレージ系のメソッドは、記録に params を残さない
+// - S4 の投稿の場面（X の画面を最小限に模倣する。本物の X には触れない）: `user=<名前>`（ログイン中のユーザー名、既定 alice）、
+//   `post-ok`（既定）・`post-226`・`post-344`・`post-429`・`post-5xx`・`post-noresponse`・`post-norequest`・`post-no-id`・
+//   `post-toast-only`・`login-wall`・`account-mismatch`・`upload-fail`・`boost-sheet`、および画像段階の X の拒否
+//   `upload-429`（HTTP 429・コード 88）・`upload-226`（HTTP 403・コード 226）。選ばれた画像の中身は SHA-256 を `files` の記録に残す。
+//   ページは `Page.navigate` の後に `Page.loadEventFired` を出し、`Runtime.callFunctionOn`（page_script.js）には場面に応じた
+//   候補 JSON を返す。`Input.insertText` は投稿欄の値に、`DOM.setFileInputFiles` は添付枚数と upload.x.com の応答に反映する。
+//   投稿ボタンの座標への `mousePressed` で CreateTweet の Network イベント（requestWillBeSent → responseReceived →
+//   loadingFinished）を出し、`Network.getResponseBody` が本文を返す
+// - S7 の場面: `post-hold`（クリックの後、`<user-data-dir>/fake-release.txt` ができるまで応答のイベントを保留する。
+//   送信中の別プロセス・プロセスの強制終了の試験用）、`slow-home[=ms]`（`Page.navigate` の応答を遅らせる。クリック前に
+//   取り消す試験用。既定 1500 ms）。ログイン（`--login`）の場面: `--remote-debugging-port` の無い起動は、`--login` が開く
+//   普通の Chrome のふり（CDP は提供せず、印だけ持つ）。`plain-exit[=ms]`（無ければ `login-flow[=ms]`。既定 1500 ms）の時間の
+//   後に終わる（利用者が窓を閉じたふり）。どちらも無ければ、取り残し防止の上限まで開いたまま。ログインの結果は、その後に
+//   起動する画面なしの偽 Chrome の画面（`user=`・`login-wall`・`account-mismatch`）で決まる。launch の記録には `debugPort`・`url`・`flags`
+//   を残す。`Page.navigate` はタブの URL（`Target.getTargets` に出る）を更新し、
+//   `Runtime.evaluate` はプロフィールのリンクの式に `/<ユーザー名>`（`account-mismatch` なら別の名前）を返す
+//   `slow-mark[=ms]`（普通の Chrome の起動で、使用中の印を指定の時間の後に付ける＝起動が遅い）、
+//   `--login` の追加の場面: `handoff`（普通の Chrome の起動で、別の偽 Chrome が先にプロファイルを使い始めていて、
+//   何もせず終わる＝既存の窓へ引き渡されたふり）、`no-profile-link`（本人確認の画面に判定の手掛かりが出ない＝確認できない）
+// - S8 の読み取りの場面: `Page.navigate` の URL で一覧が決まり（`/search`＝SearchTimeline、`/<user>`＝UserOriginalsTimeline、
+//   `/<user>/with_replies`＝UserTweetsAndReplies、`/i/status/<id>`＝TweetDetail）、最初の応答が出る。続きの応答は
+//   `window.scrollTo` を含む `Runtime.evaluate` ごとに 1 ページずつ出る。ホームの 2 番目のタブ（座標のクリック）で
+//   HomeLatestTimeline が出る。既定は 3 ページ（900-898、897-895、空）。場面: `read-zero`（0 件）・`read-promoted`（広告入り）・
+//   `read-errors-only`（200 で errors だけの本文）・`read-data-empty`（200 で `{"data":{}}`）・
+//   `read-empty-first`（先頭が空で Bottom cursor あり、次のページに投稿）・`read-empty-late`（同じだが、最初のスクロールでは応答が無く、次のスクロールで届く）・`read-empty-stuck`（同じだが、次のページは来ない）・`read-429`（HTTP 429・コード 88）・`read-silent`（応答なし）・`read-rate-screen`（応答なしで「Rate limit exceeded」の画面）・
+//   `detail-missing`（詳細に目的の投稿が無い）・`following-stale`（本人確認のホームの読み込みで、古い HomeLatestTimeline が先に出る）・
+//   `following-stale-broken`（同じく先に出るが、タブを押しても切り替わらない）。応答の本文は `fake-cookie` などを含まない
+// - S9 の場面: `unexpected-dialog`（どのページにも、閉じるまで覆い（ダイアログ）が出る。「Not now」の座標のクリックか
+//   Escape で閉じる。覆いの中に、名前が Post のボタン・設定へのリンク・外部リンク・メールアドレスと password の値を持つ欄が
+//   ある）、`dialog-once`（同じ覆いを、最初の `/home` の読み込みの間だけ出す）、`back-offsite`（履歴の1つ前が外部サイト）。`Page.getNavigationHistory` は履歴を2件返す
+// - 再開・後片付けの試験の場面: `back-status`（履歴の1つ前が個別投稿ページ `/<user>/status/123`。`Page.navigateToHistoryEntry` で
+//   そのパスへ移る。投稿欄は同じ testid で出る＝返信欄のふり）、`sheet-after-upload`（画像の添付の完了の確認の後、
+//   クリック前の最終確認で覆いが出る）。呼び出しの間に作るファイル: `<user-data-dir>/fake-switch-account.txt`
+//   （できた後、プロフィールのリンクが別のアカウントになる）、`<user-data-dir>/fake-extra-attachments.txt`（数だけ、
+//   画面に勝手に付いた添付を足す）
+// - アカウントの取り違えの場面: `account-menu`（ホームに、アカウントの切り替えのボタン・切り替え先のメニュー項目・
+//   `/account/switch` と `/logout` へのリンクを足す）、`switch-after-typing`（投稿欄に文字が入った後、プロフィールのリンクが
+//   別のアカウントになる）、`post-other-author`（CreateTweet の応答の投稿者が別のアカウント）
+// - S9 の `ix-extra`（`unexpected-dialog` と併せる）: ホームに、名前が本文らしい文字列 `SECRET-BODY-TEXT` の投稿（`@carol`）と
+//   それを含む枠（`cellInnerDiv`）、押す点に like が来るボタン（`ixCovered`）・iframe が来るボタン（`ixOpaque`）、
+//   `<user-data-dir>/fake-shift-hit.txt` ができた後に押す点へ like が来るボタン（`ixShift`）、日本語名の禁止ボタン
+//   （「いいね」「ポストする」）を足す。覆いには、投稿を含む覆いの名前・閉じる系でないボタン（Continue）・閉じるボタン（Close）を足す
+// - 取り残し防止に、`PLUMIVOX_FAKE_CHROME_MAX_SECONDS`（既定 120 秒）で自分から終わる
+// - Windows ではコンソール窓を出さない
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tungstenite::{Message, WebSocket};
+
+const SCENARIO_ENV: &str = "PLUMIVOX_FAKE_CHROME_SCENARIO";
+const OUTPUT_ENV: &str = "PLUMIVOX_BROWSER_E2E_OUTPUT_DIR";
+const MAX_SECONDS_ENV: &str = "PLUMIVOX_FAKE_CHROME_MAX_SECONDS";
+const BROWSER_ID: &str = "fake-browser-0001";
+/// 記録から落とす欄名（小文字で比較）
+const SECRET_KEYS: &[&str] = &[
+    "headers",
+    "cookie",
+    "cookies",
+    "postdata",
+    "authorization",
+    "extrahttpheaders",
+];
+
+struct Target {
+    id: String,
+    url: String,
+}
+
+struct State {
+    user_data_dir: PathBuf,
+    headless: bool,
+    targets: Vec<Target>,
+    next_id: u64,
+    trace: Vec<Value>,
+    trace_path: PathBuf,
+    scenarios: Vec<String>,
+    page: PageModel,
+    /// `/home` へ移った回数（`following-stale` の「最初のホームだけ古い応答が出る」の基準）
+    home_navs: u32,
+}
+
+/// 開いているページ（最後に使われたもの 1 つ）の模倣の状態
+#[derive(Default)]
+struct PageModel {
+    /// `Page.navigate` で移った先のパス（移っていなければ空）
+    path: String,
+    composer: String,
+    focused: bool,
+    attachments: usize,
+    /// 画像を選んだ後に、`page_view` を返した回数（`sheet-after-upload` が、添付の完了の確認より後に覆いを出す基準）
+    views_since_upload: std::cell::Cell<u32>,
+    posted: bool,
+    /// `unexpected-dialog` の覆いを閉じたか（`Page.navigate` で元に戻る）
+    dialog_dismissed: bool,
+    next_request: u64,
+    bodies: HashMap<String, String>,
+    /// `post-hold` で保留している応答のイベント（`fake-release.txt` ができたら出す）
+    held: Vec<Value>,
+    /// 保留したイベントを出すときの sessionId
+    held_session: Option<Value>,
+    /// 読み取りの一覧（S8）
+    read: ReadModel,
+}
+
+/// 読み取りのページが読み込む一覧。続きの応答はスクロールのたびに 1 ページずつ出す
+#[derive(Default)]
+struct ReadModel {
+    operation: &'static str,
+    pages: Vec<Vec<u64>>,
+    next: usize,
+}
+
+/// 投稿欄・投稿ボタンの位置（ビューポート座標。クリックの判定に使う）
+const COMPOSER_RECT: [f64; 4] = [100.0, 200.0, 400.0, 100.0];
+const POST_BUTTON_RECT: [f64; 4] = [600.0, 200.0, 80.0, 40.0];
+/// ホームのタブ（1 番目「おすすめ」・2 番目「フォロー中」）
+const FOR_YOU_TAB_RECT: [f64; 4] = [100.0, 60.0, 200.0, 40.0];
+const FOLLOWING_TAB_RECT: [f64; 4] = [320.0, 60.0, 200.0, 40.0];
+/// `unexpected-dialog` の「Not now」ボタン（押すと覆いが閉じる）
+const DIALOG_DISMISS_RECT: [f64; 4] = [500.0, 420.0, 100.0, 30.0];
+/// 広告の項目を表す印（投稿 ID として使わない）
+const PROMOTED: u64 = 1;
+/// Bottom cursor の項目を表す印（投稿 ID として使わない）
+const CURSOR: u64 = 2;
+/// 応答を出さないスクロールを表す印（ページの項目が `[SILENT]` だけのとき、何も出さずに次へ進む）
+const SILENT: u64 = 3;
+
+type Shared = Arc<Mutex<State>>;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(user_data_dir) = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--user-data-dir="))
+        .map(PathBuf::from)
+    else {
+        std::process::exit(2);
+    };
+    let headless = args.iter().any(|a| a.starts_with("--headless"));
+    // ポートの指定が無い起動は、`--login` が開く普通の Chrome（CDP には繋がらない）
+    let plain = !args
+        .iter()
+        .any(|a| a.starts_with("--remote-debugging-port"));
+    let _ = fs::create_dir_all(&user_data_dir);
+    let mut scenario = std::env::var(SCENARIO_ENV).unwrap_or_default();
+    if scenario.is_empty() {
+        scenario = fs::read_to_string(user_data_dir.join("fake-scenario.txt")).unwrap_or_default();
+    }
+    let scenarios: Vec<String> = scenario
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    // `handoff`（普通の Chrome の起動のとき）: 起動の直前に別の Chrome が同じプロファイルを使い始めたふり。
+    // 先に別の偽 Chrome（印だけ持つ）を起動し、その印が付いてから自分の印を取りにいく＝取れずに終わる
+    if plain && scenarios.iter().any(|s| s == "handoff") {
+        spawn_profile_holder(&user_data_dir);
+    }
+
+    // `slow-mark[=ms]`（普通の Chrome の起動のとき）: 起動が遅く、使用中の印をしばらく付けない
+    if plain {
+        if let Some(delay) = scenario_millis(&scenarios, "slow-mark") {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+    }
+
+    // 同じプロファイルで既に動いている Chrome があれば、本物と同じく何もせず終わる
+    let Some(_profile_mark) = take_profile_mark(&user_data_dir) else {
+        std::process::exit(0);
+    };
+
+    let trace_path = trace_path(&user_data_dir);
+    let mut trace: Vec<Value> = fs::read(&trace_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let start_url = args.iter().find(|a| !a.starts_with("--")).cloned();
+    let flags: Vec<&String> = args.iter().filter(|a| a.starts_with("--")).collect();
+    trace.push(json!({
+        "event": "launch",
+        "pid": std::process::id(),
+        "headless": headless,
+        "debugPort": !plain,
+        "url": start_url,
+        // 値を持たない引数名だけ（`--user-data-dir` の中身は残さない）
+        "flags": flags.iter().map(|a| a.split('=').next().unwrap_or("")).collect::<Vec<_>>(),
+    }));
+    let state: Shared = Arc::new(Mutex::new(State {
+        user_data_dir: user_data_dir.clone(),
+        headless,
+        targets: vec![Target {
+            id: target_id(1),
+            url: "about:blank".to_string(),
+        }],
+        next_id: 2,
+        trace,
+        trace_path,
+        scenarios: scenarios.clone(),
+        page: PageModel::default(),
+        home_navs: 0,
+    }));
+    write_trace(&state.lock().expect("state"));
+
+    let max_seconds = std::env::var(MAX_SECONDS_ENV)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(120);
+    {
+        let state = state.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(max_seconds));
+            shutdown(&state);
+        });
+    }
+
+    if plain {
+        // 利用者が窓を閉じるのを待つふり。`plain-exit[=ms]`（無ければ `login-flow[=ms]`）の時間の後に終わる。
+        // どちらも無ければ、利用者が閉じないまま（取り残し防止の上限まで）開いている
+        let delay = scenario_millis(&scenarios, "plain-exit")
+            .or_else(|| scenario_millis(&scenarios, "login-flow"));
+        if let Some(delay) = delay {
+            std::thread::sleep(Duration::from_millis(delay));
+            shutdown(&state);
+        }
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    if scenarios.iter().any(|s| s == "no-debug-port") {
+        // デバッグポートなしで開いている Chrome のふり。印だけ持って待つ
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    if let Some(delay) = scenario_millis(&scenarios, "closing") {
+        // 閉じ終わり前の Chrome のふり。ポートファイルは残っているがポートは応答せず、印を持っている。
+        // 指定の時間の後にポートファイルと印を外して終わる
+        let port = {
+            let unused = TcpListener::bind("127.0.0.1:0").expect("bind");
+            unused.local_addr().expect("addr").port()
+        };
+        let _ = fs::write(
+            user_data_dir.join("DevToolsActivePort"),
+            format!("{port}\n/devtools/browser/{BROWSER_ID}\n"),
+        );
+        std::thread::sleep(Duration::from_millis(delay));
+        shutdown(&state);
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let _ = fs::write(
+        user_data_dir.join("DevToolsActivePort"),
+        format!("{port}\n/devtools/browser/{BROWSER_ID}\n"),
+    );
+    if let Some(delay) = scenario_millis(&scenarios, "slow-release") {
+        // Browser.close の後、ポートを閉じてから遅れて印を外す（本物の Chrome の終了処理のふり）
+        listener.set_nonblocking(true).expect("nonblocking");
+        while !CLOSING.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let state = state.clone();
+                    std::thread::spawn(move || handle_connection(stream, port, &state));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        drop(listener);
+        std::thread::sleep(Duration::from_millis(delay));
+        shutdown(&state);
+    }
+    for stream in listener.incoming().flatten() {
+        let state = state.clone();
+        std::thread::spawn(move || handle_connection(stream, port, &state));
+    }
+}
+
+/// `Browser.close` を受けて、ポートを閉じ始めたか（`slow-release` の場面）
+static CLOSING: AtomicBool = AtomicBool::new(false);
+
+/// 場面 `<name>`（既定 1500 ms）または `<name>=<ミリ秒>` の時間
+fn scenario_millis(scenarios: &[String], name: &str) -> Option<u64> {
+    scenarios.iter().find_map(|s| {
+        if s == name {
+            return Some(1500);
+        }
+        s.strip_prefix(name)?.strip_prefix('=')?.parse().ok()
+    })
+}
+
+/// 記録から params ごと落とすメソッド（Cookie・ストレージ系）
+fn is_cookie_method(method: &str) -> bool {
+    let lower = method.to_ascii_lowercase();
+    lower.contains("cookie") || lower.starts_with("storage.")
+}
+
+fn target_id(n: u64) -> String {
+    format!("{n:032X}")
+}
+
+fn trace_path(user_data_dir: &Path) -> PathBuf {
+    match std::env::var_os(OUTPUT_ENV).filter(|v| !v.is_empty()) {
+        Some(root) => {
+            let name = user_data_dir.file_name().unwrap_or_default();
+            let dir = PathBuf::from(root).join(name);
+            let _ = fs::create_dir_all(&dir);
+            dir.join("cdp-trace.json")
+        }
+        None => user_data_dir.join("cdp-trace.json"),
+    }
+}
+
+/// `handoff` の場面: 印だけ持つ別の偽 Chrome を起動し、その起動の記録が出るまで待つ（10 秒で自分から終わる）
+fn spawn_profile_holder(user_data_dir: &Path) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg(format!("--user-data-dir={}", user_data_dir.display()))
+        .arg("--remote-debugging-port=0")
+        .env(SCENARIO_ENV, "no-debug-port")
+        .env(MAX_SECONDS_ENV, "10")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let Ok(child) = command.spawn() else {
+        return;
+    };
+    let trace_path = trace_path(user_data_dir);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let launched = fs::read(&trace_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).ok())
+            .is_some_and(|trace| {
+                trace
+                    .iter()
+                    .any(|e| e["event"] == "launch" && e["pid"] == child.id())
+            });
+        if launched {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// プロファイル使用中の印。持っている間は、他の Chrome がこのプロファイルを開けない
+#[cfg(windows)]
+fn take_profile_mark(dir: &Path) -> Option<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Chrome の lockfile と同じ: 書き込みで開き、読み取りだけ共有する。閉じたら消える（FILE_FLAG_DELETE_ON_CLOSE）
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .share_mode(1)
+        .custom_flags(0x0400_0000)
+        .open(dir.join("lockfile"))
+        .ok()
+}
+
+#[cfg(unix)]
+fn take_profile_mark(dir: &Path) -> Option<()> {
+    let link = dir.join("SingletonLock");
+    let target = format!("fake-host-{}", std::process::id());
+    if let Ok(existing) = fs::read_link(&link) {
+        let alive = existing
+            .to_string_lossy()
+            .rsplit_once('-')
+            .and_then(|(_, pid)| pid.parse::<i32>().ok())
+            // SAFETY: シグナル 0 は存在確認だけ
+            .is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0);
+        if alive {
+            return None;
+        }
+        let _ = fs::remove_file(&link);
+    }
+    std::os::unix::fs::symlink(target, link).ok()?;
+    Some(())
+}
+
+fn write_trace(state: &State) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(&state.trace) {
+        let _ = fs::write(&state.trace_path, bytes);
+    }
+}
+
+fn record(state: &mut State, entry: Value) {
+    state.trace.push(entry);
+    write_trace(state);
+}
+
+/// 後始末をしてプロセスを終える（`Browser.close`・時間切れ）
+fn shutdown(shared: &Shared) -> ! {
+    {
+        // 他のスレッドが落ちて錠が毒されていても、終わる処理は進める（取り残さない）
+        let mut state = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = fs::remove_file(state.user_data_dir.join("DevToolsActivePort"));
+        #[cfg(unix)]
+        let _ = fs::remove_file(state.user_data_dir.join("SingletonLock"));
+        record(
+            &mut state,
+            json!({ "event": "exit", "pid": std::process::id() }),
+        );
+    }
+    std::process::exit(0);
+}
+
+fn handle_connection(stream: TcpStream, port: u16, state: &Shared) {
+    let mut head = [0u8; 32];
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let n = loop {
+        match stream.peek(&mut head) {
+            Ok(n) if n >= 16 => break n,
+            Ok(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => return,
+        }
+    };
+    if head[..n].starts_with(b"GET /json/version") {
+        serve_version(stream, port, state);
+    } else if let Ok(ws) = tungstenite::accept(stream) {
+        serve_cdp(ws, state);
+    }
+}
+
+fn serve_version(mut stream: TcpStream, port: u16, state: &Shared) {
+    // 要求の残りを読み捨てる
+    let mut buf = [0u8; 2048];
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.read(&mut buf);
+    let headless = state.lock().expect("state").headless;
+    let body = json!({
+        "Browser": product(headless),
+        "Protocol-Version": "1.3",
+        "User-Agent": user_agent(headless),
+        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/{BROWSER_ID}"),
+    })
+    .to_string();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=UTF-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+fn product(headless: bool) -> &'static str {
+    if headless {
+        "HeadlessChrome/131.0.0.0"
+    } else {
+        "Chrome/131.0.0.0"
+    }
+}
+
+fn user_agent(headless: bool) -> String {
+    format!(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) {} Safari/537.36",
+        product(headless)
+    )
+}
+
+/// `post-hold` で保留しているイベントを、解除の印（`fake-release.txt`）があれば出す。送れなければ false
+fn flush_held(ws: &mut WebSocket<TcpStream>, state: &Shared) -> bool {
+    let events = {
+        let mut state = state.lock().expect("state");
+        if state.page.held.is_empty() || !state.user_data_dir.join("fake-release.txt").exists() {
+            return true;
+        }
+        let session = state.page.held_session.clone();
+        std::mem::take(&mut state.page.held)
+            .into_iter()
+            .map(|mut event| {
+                if let Some(session) = &session {
+                    event["sessionId"] = session.clone();
+                }
+                event
+            })
+            .collect::<Vec<_>>()
+    };
+    events
+        .into_iter()
+        .all(|event| ws.send(Message::text(event.to_string())).is_ok())
+}
+
+fn serve_cdp(mut ws: WebSocket<TcpStream>, state: &Shared) {
+    // 保留したイベントの解除を見るため、読み取りは短い間隔で戻る
+    let _ = ws
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(50)));
+    loop {
+        let text = match ws.read() {
+            Ok(Message::Text(t)) => t,
+            Ok(Message::Close(_)) => return,
+            Err(tungstenite::Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if !flush_held(&mut ws, state) {
+                    return;
+                }
+                continue;
+            }
+            Err(_) => return,
+            Ok(_) => continue,
+        };
+        let Ok(command) = serde_json::from_str::<Value>(text.as_str()) else {
+            continue;
+        };
+        let method = command["method"].as_str().unwrap_or("").to_string();
+        if method == "Page.navigate" {
+            let delay = scenario_millis(&state.lock().expect("state").scenarios, "slow-home");
+            if let Some(delay) = delay {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+        }
+        let (outcome, closing, events) = handle_command(state, &command, &method);
+        let mut response = match outcome {
+            Ok(result) => json!({ "id": command["id"], "result": result }),
+            Err(message) => {
+                json!({ "id": command["id"], "error": { "code": -32602, "message": message } })
+            }
+        };
+        if let Some(session) = command.get("sessionId") {
+            response["sessionId"] = session.clone();
+        }
+        if ws.send(Message::text(response.to_string())).is_err() {
+            return;
+        }
+        // 応答の後にイベントを出す（呼び出し元は先に購読してからコマンドを送る）
+        for mut event in events {
+            if let Some(session) = command.get("sessionId") {
+                event["sessionId"] = session.clone();
+            }
+            if ws.send(Message::text(event.to_string())).is_err() {
+                return;
+            }
+        }
+        if closing {
+            let _ = ws.flush();
+            let slow = scenario_millis(&state.lock().expect("state").scenarios, "slow-release");
+            if slow.is_some() {
+                // ポートファイルを消してポートを閉じ、印は遅れて外す（main のループが続きを行う）
+                let dir = state.lock().expect("state").user_data_dir.clone();
+                let _ = fs::remove_file(dir.join("DevToolsActivePort"));
+                CLOSING.store(true, Ordering::SeqCst);
+                return;
+            }
+            shutdown(state);
+        }
+    }
+}
+
+/// 1 コマンドを処理して記録する。戻り値は（結果か誤りの文面, Browser.close か, 応答の後に出すイベント）
+fn handle_command(
+    shared: &Shared,
+    command: &Value,
+    method: &str,
+) -> (Result<Value, String>, bool, Vec<Value>) {
+    let mut state = shared.lock().expect("state");
+    let mut events: Vec<Value> = Vec::new();
+    let params = command.get("params").cloned().unwrap_or(Value::Null);
+    let seq = state.trace.len();
+    record(
+        &mut state,
+        json!({
+            "seq": seq,
+            "pid": std::process::id(),
+            "method": method,
+            "session": command.get("sessionId").is_some(),
+            // Cookie・ストレージ系は、params 自体を残さない
+            "params": if is_cookie_method(method) { Value::Null } else { redact(&params) },
+        }),
+    );
+    let text = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or("");
+    let outcome = match method {
+        "Browser.getVersion" => Ok(json!({
+            "protocolVersion": "1.3",
+            "product": product(state.headless),
+            "userAgent": user_agent(state.headless),
+        })),
+        "Target.createTarget" => {
+            let id = target_id(state.next_id);
+            state.next_id += 1;
+            let url = text("url").to_string();
+            state.targets.push(Target {
+                id: id.clone(),
+                url,
+            });
+            Ok(json!({ "targetId": id }))
+        }
+        "Target.attachToTarget" => {
+            let wanted = text("targetId");
+            if state.targets.iter().any(|t| t.id == wanted) {
+                Ok(json!({ "sessionId": format!("SESSION-{wanted}") }))
+            } else {
+                Err("No target with given id found".to_string())
+            }
+        }
+        "Target.getTargets" => Ok(json!({
+            "targetInfos": state.targets.iter().map(|t| json!({
+                "targetId": t.id,
+                "type": "page",
+                "title": "",
+                "url": t.url,
+                "attached": false,
+                "canAccessOpener": false,
+            })).collect::<Vec<_>>()
+        })),
+        "Target.getTargetInfo" => match state.targets.iter().find(|t| t.id == text("targetId")) {
+            Some(t) => Ok(json!({ "targetInfo": {
+                    "targetId": t.id, "type": "page", "title": "", "url": t.url,
+                    "attached": true, "canAccessOpener": false,
+                } })),
+            None => Err("No target with given id found".to_string()),
+        },
+        "Target.closeTarget" => {
+            let wanted = text("targetId").to_string();
+            let before = state.targets.len();
+            state.targets.retain(|t| t.id != wanted);
+            Ok(json!({ "success": state.targets.len() != before }))
+        }
+        "Page.navigate" => {
+            let url = text("url").to_string();
+            let session_target = command["sessionId"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("SESSION-"))
+                .map(str::to_string);
+            if let Some(id) = session_target {
+                if let Some(target) = state.targets.iter_mut().find(|t| t.id == id) {
+                    target.url = url.clone();
+                }
+            }
+            state.page = PageModel {
+                path: path_of(&url),
+                next_request: state.page.next_request,
+                bodies: std::mem::take(&mut state.page.bodies),
+                ..PageModel::default()
+            };
+            events.push(json!({ "method": "Page.loadEventFired", "params": { "timestamp": 1.0 } }));
+            events.extend(open_read_page(&mut state, &url));
+            Ok(json!({ "frameId": "frame-1" }))
+        }
+        "Runtime.evaluate" => {
+            let expression = text("expression");
+            if expression.contains("scrollTo") {
+                // スクロール: 一覧の続きの応答を 1 ページ出す
+                events = next_read_page(&mut state);
+                Ok(json!({ "result": { "type": "undefined" } }))
+            } else if expression.contains("rate limit exceeded") {
+                // 「Rate limit exceeded」の画面か
+                let shown = state.has("read-rate-screen");
+                Ok(json!({ "result": { "type": "boolean", "value": shown } }))
+            } else if expression.contains("AppTabBar_Profile_Link") {
+                // `--login` が本人確認に使う、プロフィールのリンクの href
+                let shown = state.shown_user();
+                Ok(json!({ "result": { "type": "string", "value": format!("/{shown}") } }))
+            } else if expression.contains("fileInput") {
+                Ok(json!({ "result": { "type": "object", "objectId": "file-input" } }))
+            } else if expression == "document" {
+                Ok(json!({ "result": { "type": "object", "objectId": "document-1" } }))
+            } else {
+                Ok(json!({ "result": { "type": "undefined" } }))
+            }
+        }
+        "Runtime.callFunctionOn" => {
+            let view = page_view(&state);
+            let probe = params["arguments"][0]["value"]["probe"].clone();
+            let value = if probe.is_object() {
+                // 押す直前の当たり判定の取り直し: その点を含む候補（無ければ null）
+                let (x, y) = (
+                    probe["x"].as_f64().unwrap_or(-1.0),
+                    probe["y"].as_f64().unwrap_or(-1.0),
+                );
+                let found = view["candidates"]
+                    .as_array()
+                    .and_then(|list| list.iter().rev().find(|c| contains_point(c, x, y)));
+                // `ix-extra` の `ixShift`: `<user-data-dir>/fake-shift-hit.txt` ができた後は、押す点に別の要素（like）が来る
+                let shifted = state.user_data_dir.join("fake-shift-hit.txt").exists();
+                let hit = match found {
+                    Some(c) if shifted && c["testid"] == "ixShift" => like_hit(),
+                    Some(c) => c["hitTarget"].clone(),
+                    None => Value::Null,
+                };
+                json!({ "v": 1, "hitTarget": hit })
+            } else {
+                view
+            };
+            Ok(json!({ "result": { "value": value } }))
+        }
+        "Input.insertText" => {
+            if state.page.focused {
+                state.page.composer.push_str(text("text"));
+            }
+            Ok(json!({}))
+        }
+        "Input.dispatchMouseEvent" => {
+            if text("type") == "mousePressed" {
+                let x = params["x"].as_f64().unwrap_or(-1.0);
+                let y = params["y"].as_f64().unwrap_or(-1.0);
+                if inside(COMPOSER_RECT, x, y) {
+                    state.page.focused = true;
+                }
+                if dialog_shown(&state) && inside(DIALOG_DISMISS_RECT, x, y) {
+                    state.page.dialog_dismissed = true;
+                }
+                if inside(POST_BUTTON_RECT, x, y) {
+                    events = click_post_button(&mut state);
+                    state.page.held_session = command.get("sessionId").cloned();
+                }
+                if state.page.path == "/home"
+                    && inside(FOLLOWING_TAB_RECT, x, y)
+                    && !state.has("following-stale-broken")
+                {
+                    events = open_following(&mut state);
+                }
+            }
+            Ok(json!({}))
+        }
+        "Input.dispatchKeyEvent" => {
+            // Escape は覆いを閉じる
+            if text("key") == "Escape" && text("type") == "rawKeyDown" {
+                state.page.dialog_dismissed = true;
+            }
+            Ok(json!({}))
+        }
+        "Page.navigateToHistoryEntry" => {
+            // 履歴の1つ前（`back-status` なら個別投稿ページ）へ移る。画面の中身（ダイアログの閉じた印など）はそのまま
+            if params["entryId"] == 11 {
+                let url = state.previous_url();
+                state.page.path = path_of(&url);
+            }
+            Ok(json!({}))
+        }
+        "Page.getNavigationHistory" => {
+            let previous = state.previous_url();
+            Ok(json!({
+                "currentIndex": 1,
+                "entries": [
+                    { "id": 11, "url": previous },
+                    { "id": 12, "url": "https://x.com/home" },
+                ],
+            }))
+        }
+        "DOM.setFileInputFiles" => {
+            if text("objectId") != "file-input" {
+                Err("Could not find node with given id".to_string())
+            } else {
+                let files: Vec<&str> = params["files"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let sizes: Vec<u64> = files
+                    .iter()
+                    .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
+                    .collect();
+                // 選ばれた順に、中身の SHA-256（元のファイルとの一致を試験が確かめる）
+                let hashes: Vec<String> = files
+                    .iter()
+                    .filter_map(|p| fs::read(p).ok())
+                    .map(|bytes| {
+                        use sha2::Digest;
+                        hex::encode(sha2::Sha256::digest(&bytes))
+                    })
+                    .collect();
+                record(
+                    &mut state,
+                    json!({ "event": "files", "count": files.len(), "existing": sizes.len(), "sizes": sizes, "hashes": hashes }),
+                );
+                events = upload_images(&mut state, files.len());
+                Ok(json!({}))
+            }
+        }
+        "Network.getResponseBody" => match state.page.bodies.get(text("requestId")) {
+            Some(body) => Ok(json!({ "body": body, "base64Encoded": false })),
+            None => Err("No resource with given identifier found".to_string()),
+        },
+        _ => Ok(json!({})),
+    };
+    (outcome, method == "Browser.close", events)
+}
+
+fn inside(rect: [f64; 4], x: f64, y: f64) -> bool {
+    x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + rect[3]
+}
+
+fn path_of(url: &str) -> String {
+    url.strip_prefix("https://x.com")
+        .map(|rest| rest.split(['?', '#']).next().unwrap_or("/").to_string())
+        .unwrap_or_default()
+}
+
+impl State {
+    fn has(&self, name: &str) -> bool {
+        self.scenarios.iter().any(|s| s == name)
+    }
+
+    fn user(&self) -> String {
+        self.scenarios
+            .iter()
+            .find_map(|s| s.strip_prefix("user="))
+            .unwrap_or("alice")
+            .to_string()
+    }
+
+    /// 画面のプロフィールのリンクに出るユーザー名。`account-mismatch` の場面、または
+    /// `<user-data-dir>/fake-switch-account.txt` ができた後（呼び出しの間にアカウントが切り替わったふり）は別のアカウント
+    fn shown_user(&self) -> String {
+        if self.has("account-mismatch")
+            || (self.has("switch-after-typing") && !self.page.composer.is_empty())
+            || self.user_data_dir.join("fake-switch-account.txt").exists()
+        {
+            "someone_else".to_string()
+        } else {
+            self.user()
+        }
+    }
+
+    /// 履歴の1つ前の URL（`back-offsite` は外部サイト、`back-status` は個別投稿ページ）
+    fn previous_url(&self) -> String {
+        if self.has("back-offsite") {
+            "https://example.com/".to_string()
+        } else if self.has("back-status") {
+            format!("https://x.com/{}/status/123", self.user())
+        } else {
+            "https://x.com/home".to_string()
+        }
+    }
+
+    /// 画面に出す添付の数。`<user-data-dir>/fake-extra-attachments.txt` の数だけ、勝手に付いている添付を足す
+    fn extra_attachments(&self) -> usize {
+        fs::read_to_string(self.user_data_dir.join("fake-extra-attachments.txt"))
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or(0)
+    }
+}
+
+/// 候補の矩形が点 (x, y) を含むか
+fn contains_point(c: &Value, x: f64, y: f64) -> bool {
+    let r = |k: &str| c["rect"][k].as_f64().unwrap_or(0.0);
+    x >= r("x") && x <= r("x") + r("w") && y >= r("y") && y <= r("y") + r("h")
+}
+
+/// 候補 1 つの共通の欄（描画されていて、最前面にある）
+fn element(idx: usize, tag: &str, testid: &str, role: &str, rect: [f64; 4]) -> Value {
+    json!({
+        "idx": idx, "tag": tag, "testid": testid, "role": role, "name": "",
+        "visible": true, "hit": true,
+        "rect": { "x": rect[0], "y": rect[1], "w": rect[2], "h": rect[3] },
+        "center": { "x": rect[0] + rect[2] / 2.0, "y": rect[1] + rect[3] / 2.0 },
+    })
+}
+
+/// `page_script.js` の戻り値の形（`{v:1, page, candidates}`）で、場面に応じた画面を返す
+fn page_view(state: &State) -> Value {
+    let page = &state.page;
+    let mut candidates: Vec<Value> = Vec::new();
+    let signed_out = state.has("login-wall");
+    let path = if signed_out {
+        "/i/flow/login".to_string()
+    } else if page.path.is_empty() {
+        "/".to_string()
+    } else {
+        page.path.clone()
+    };
+    if signed_out {
+        candidates.push(element(
+            0,
+            "a",
+            "loginButton",
+            "link",
+            [100.0, 100.0, 80.0, 30.0],
+        ));
+    } else {
+        let shown_user = state.shown_user();
+        let mut profile = element(
+            0,
+            "a",
+            "AppTabBar_Profile_Link",
+            "link",
+            [10.0, 300.0, 40.0, 40.0],
+        );
+        profile["hrefPath"] = json!(format!("/{shown_user}"));
+        // `no-profile-link`: プロフィールのリンクもログインの印も出ない画面（判定が付かないまま）
+        if !state.has("no-profile-link") {
+            candidates.push(profile);
+        }
+        if page.path == "/home" {
+            // ホームのタブ（1 番目が選ばれている「おすすめ」、2 番目が「フォロー中」）
+            for (rect, selected) in [(FOR_YOU_TAB_RECT, true), (FOLLOWING_TAB_RECT, false)] {
+                let mut tab = element(candidates.len(), "div", "", "tab", rect);
+                tab["selected"] = json!(selected);
+                candidates.push(tab);
+            }
+        }
+        let mut composer = element(1, "div", "tweetTextarea_0", "textbox", COMPOSER_RECT);
+        composer["value"] = json!(page.composer);
+        composer["valueLength"] = json!(page.composer.chars().count());
+        composer["focused"] = json!(page.focused);
+        composer["inComposer"] = json!(true);
+        candidates.push(composer);
+        let mut button = element(2, "button", "tweetButtonInline", "button", POST_BUTTON_RECT);
+        button["inComposer"] = json!(true);
+        button["disabled"] = json!(page.composer.trim().is_empty());
+        candidates.push(button);
+        if page.attachments > 0 {
+            page.views_since_upload
+                .set(page.views_since_upload.get() + 1);
+        }
+        for _ in 0..page.attachments + state.extra_attachments() {
+            let mut remove = element(
+                candidates.len(),
+                "button",
+                "removeMedia",
+                "button",
+                [120.0, 320.0, 20.0, 20.0],
+            );
+            remove["inComposer"] = json!(true);
+            candidates.push(remove);
+        }
+        if state.has("ix-extra") {
+            candidates.extend(ix_elements(candidates.len()));
+        }
+        if state.has("account-menu") {
+            candidates.extend(account_menu_elements(candidates.len()));
+        }
+        if dialog_shown(state) {
+            candidates.extend(dialog_elements(candidates.len(), state.has("ix-extra")));
+        }
+        // `sheet-after-upload`: 添付が終わって（画面を 2 回返した後に）から覆いが出る。
+        // 添付の完了の確認は通り、クリックの前の最終確認で止まる
+        let late_sheet = state.has("sheet-after-upload") && page.views_since_upload.get() >= 2;
+        if state.has("boost-sheet") || late_sheet {
+            let mut sheet = element(
+                candidates.len(),
+                "div",
+                "sheetDialog",
+                "dialog",
+                [300.0, 100.0, 500.0, 400.0],
+            );
+            sheet["inDialog"] = json!(true);
+            sheet["inSheet"] = json!(true);
+            candidates.push(sheet);
+        }
+        if page.posted && state.has("post-toast-only") {
+            let mut toast = element(
+                candidates.len(),
+                "a",
+                "",
+                "link",
+                [400.0, 700.0, 100.0, 20.0],
+            );
+            toast["hrefPath"] = json!(format!("/{}/status/777", state.user()));
+            toast["inAlert"] = json!(true);
+            candidates.push(toast);
+        }
+    }
+    // 偽の画面には重なる要素が無いので、押す点で当たる要素は候補自身（本物の page_script.js の `hitTarget` の形）
+    for c in &mut candidates {
+        c["hitTarget"] = json!({
+            "tag": c["tag"], "testid": c["testid"], "role": c["role"], "name": c["name"],
+            "inArticle": c["inArticle"].as_bool().unwrap_or(false),
+            "hrefHost": c.get("hrefHost").cloned().unwrap_or(Value::Null),
+            "hrefPath": c.get("hrefPath").cloned().unwrap_or(Value::Null),
+            "inDialog": c["inDialog"].as_bool().unwrap_or(false),
+            "inSheet": c["inSheet"].as_bool().unwrap_or(false),
+            "opaque": false,
+        });
+        // `ix-extra`: 押す点に別の要素・読めない要素（iframe）が来る候補
+        match c["testid"].as_str() {
+            Some("ixCovered") => c["hitTarget"] = like_hit(),
+            Some("ixOpaque") => {
+                c["hitTarget"]["tag"] = json!("iframe");
+                c["hitTarget"]["opaque"] = json!(true);
+            }
+            _ => {}
+        }
+    }
+    json!({
+        "v": 1,
+        "page": { "host": "x.com", "path": path, "width": 1280, "height": 800, "ready": "complete" },
+        "truncated": false,
+        "candidates": candidates,
+    })
+}
+
+/// `unexpected-dialog`: 閉じていない覆い（「Not now」で閉じられる）が出ているか
+fn dialog_shown(state: &State) -> bool {
+    // `dialog-once` は、最初のホームの読み込みのタブだけに出す（その後の投稿は覆いなしで進む）
+    let wanted =
+        state.has("unexpected-dialog") || (state.has("dialog-once") && state.home_navs == 1);
+    wanted && !state.page.dialog_dismissed && !state.has("login-wall")
+}
+
+/// 押す点に当たる、記事の外の like ボタン
+fn like_hit() -> Value {
+    json!({
+        "tag": "button", "testid": "like", "role": "button", "name": "Like",
+        "inArticle": false, "hrefHost": null, "hrefPath": null,
+        "inDialog": false, "inSheet": false, "opaque": false,
+    })
+}
+
+/// `ix-extra` の要素: 投稿（本文らしい文字列を名前に持つ）・投稿を含む枠・当たり判定が別の要素や iframe になるボタン・
+/// 当たり判定が後で変わるボタン・日本語名の禁止ボタン
+fn ix_elements(start: usize) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut push = |tag: &str, testid: &str, role: &str, name: &str, rect: [f64; 4]| -> usize {
+        let mut e = element(start + out.len(), tag, testid, role, rect);
+        e["name"] = json!(name);
+        out.push(e);
+        out.len() - 1
+    };
+    let cell = push(
+        "div",
+        "cellInnerDiv",
+        "",
+        "SECRET-BODY-TEXT cell",
+        [100.0, 480.0, 600.0, 200.0],
+    );
+    let article = push(
+        "article",
+        "tweet",
+        "article",
+        "SECRET-BODY-TEXT article",
+        [100.0, 500.0, 500.0, 150.0],
+    );
+    push(
+        "button",
+        "ixCovered",
+        "button",
+        "Details",
+        [700.0, 500.0, 100.0, 30.0],
+    );
+    push(
+        "button",
+        "ixOpaque",
+        "button",
+        "Frame",
+        [700.0, 540.0, 100.0, 30.0],
+    );
+    push(
+        "button",
+        "ixShift",
+        "button",
+        "Shifting",
+        [700.0, 580.0, 100.0, 30.0],
+    );
+    push(
+        "button",
+        "ixJaLike",
+        "button",
+        "いいね",
+        [820.0, 500.0, 100.0, 30.0],
+    );
+    push(
+        "button",
+        "ixJaPost",
+        "button",
+        "ポストする",
+        [820.0, 540.0, 100.0, 30.0],
+    );
+    out[cell]["containsArticle"] = json!(true);
+    out[article]["author"] = json!("@carol");
+    out
+}
+
+/// `account-menu` の要素: アカウントの切り替えのボタン・切り替え先の項目（メニューの項目）・`/account/switch` へのリンク・
+/// ログアウトのリンク（AI の汎用操作で押させない）
+fn account_menu_elements(start: usize) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut push = |tag: &str, testid: &str, role: &str, name: &str, rect: [f64; 4]| -> usize {
+        let mut e = element(start + out.len(), tag, testid, role, rect);
+        e["name"] = json!(name);
+        out.push(e);
+        out.len() - 1
+    };
+    push(
+        "button",
+        "SideNav_AccountSwitcher_Button",
+        "button",
+        "Account menu",
+        [10.0, 700.0, 60.0, 40.0],
+    );
+    push(
+        "div",
+        "UserCell",
+        "menuitem",
+        "Bob Other @bob_other",
+        [100.0, 700.0, 200.0, 40.0],
+    );
+    let switch = push("a", "", "link", "Accounts", [320.0, 700.0, 100.0, 20.0]);
+    let logout = push("a", "", "link", "Exit", [320.0, 730.0, 100.0, 20.0]);
+    out[switch]["hrefPath"] = json!("/account/switch");
+    out[logout]["hrefPath"] = json!("/logout");
+    out
+}
+
+/// 覆いの中身: 閉じるボタン・外へ影響する名前のボタン・設定へのリンク・外部リンク・値を持つ欄（伏字の試験用）。
+/// `extra`（`ix-extra`）なら、投稿を含む覆い・閉じる系でないボタン・閉じるボタンも足す
+fn dialog_elements(start: usize, extra: bool) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut push = |tag: &str, testid: &str, role: &str, name: &str, rect: [f64; 4]| -> usize {
+        let mut e = element(start + out.len(), tag, testid, role, rect);
+        e["name"] = json!(name);
+        e["inDialog"] = json!(true);
+        out.push(e);
+        out.len() - 1
+    };
+    push("div", "", "dialog", "Notice", [300.0, 100.0, 500.0, 400.0]);
+    push(
+        "button",
+        "dismissNotice",
+        "button",
+        "Not now",
+        DIALOG_DISMISS_RECT,
+    );
+    push(
+        "button",
+        "dialogAction",
+        "button",
+        "Post",
+        [350.0, 420.0, 100.0, 30.0],
+    );
+    let settings = push("a", "", "link", "Settings", [350.0, 150.0, 100.0, 20.0]);
+    let external = push("a", "", "link", "External", [350.0, 180.0, 100.0, 20.0]);
+    let email = push("input", "", "textbox", "Email", [350.0, 230.0, 200.0, 30.0]);
+    let secret = push(
+        "input",
+        "",
+        "textbox",
+        "Password",
+        [350.0, 270.0, 200.0, 30.0],
+    );
+    let token = push(
+        "div",
+        "",
+        "",
+        "Session abcdefghijklmnopqrstuvwxyz0123456789ABCD",
+        [350.0, 310.0, 300.0, 20.0],
+    );
+    let _ = token;
+    if extra {
+        // 閉じる系でないボタン・閉じるボタン
+        push(
+            "button",
+            "dialogContinue",
+            "button",
+            "Continue",
+            [350.0, 460.0, 100.0, 30.0],
+        );
+        push("button", "", "button", "Close", [470.0, 460.0, 60.0, 30.0]);
+    }
+    out[settings]["hrefPath"] = json!("/settings/account");
+    out[external]["hrefHost"] = json!("example.com");
+    out[external]["hrefPath"] = json!("/");
+    out[email]["value"] = json!("me@example.com");
+    out[email]["valueLength"] = json!(14);
+    out[secret]["value"] = json!("hunter2");
+    out[secret]["valueLength"] = json!(7);
+    out[secret]["inputType"] = json!("password");
+    if extra {
+        // 投稿を載せた覆い（名前は本文らしい文字列）
+        out[0]["name"] = json!("SECRET-BODY-TEXT dialog");
+        out[0]["containsArticle"] = json!(true);
+    }
+    out
+}
+
+/// 要求から読み込み完了までの Network イベント（`status` が無ければ要求だけ）
+fn network_events(id: &str, url: &str, method: &str, status: Option<u16>) -> Vec<Value> {
+    let mut events = vec![json!({ "method": "Network.requestWillBeSent", "params": {
+        "requestId": id, "wallTime": 1700000000.0,
+        "request": { "url": url, "method": method, "headers": { "Cookie": "fake-cookie" } } } })];
+    if let Some(status) = status {
+        events.push(json!({ "method": "Network.responseReceived", "params": {
+            "requestId": id, "response": { "status": status } } }));
+        events.push(json!({ "method": "Network.loadingFinished", "params": { "requestId": id } }));
+    }
+    events
+}
+
+fn next_request_id(state: &mut State) -> String {
+    state.page.next_request += 1;
+    format!("req-{}", state.page.next_request)
+}
+
+/// 一覧の応答の本文（`TimelineAddEntries` の項目に投稿を並べる。`PROMOTED` は広告の項目）
+fn timeline_body(ids: &[u64]) -> Value {
+    let entries: Vec<Value> = ids
+        .iter()
+        .map(|id| {
+            if *id == CURSOR {
+                json!({ "entryId": "cursor-bottom-1", "content": {
+                    "cursorType": "Bottom", "value": "fake-bottom-token" } })
+            } else if *id == PROMOTED {
+                json!({ "entryId": "promoted-tweet-1", "content": { "itemContent": {
+                    "promotedMetadata": { "advertiser_results": {} },
+                    "tweet_results": { "result": { "__typename": "Tweet", "rest_id": "5000",
+                        "legacy": { "full_text": "ad text" } } } } } })
+            } else {
+                json!({ "entryId": format!("tweet-{id}"), "content": { "itemContent": {
+                    "tweet_results": { "result": {
+                        "__typename": "Tweet",
+                        "rest_id": id.to_string(),
+                        "core": { "user_results": { "result": { "__typename": "User", "rest_id": "501",
+                            "core": { "screen_name": "carol", "name": "Carol" } } } },
+                        "legacy": {
+                            "created_at": "Wed Oct 10 20:19:24 +0000 2018",
+                            "full_text": format!("page text {id}"),
+                            "is_quote_status": false,
+                        } } } } } })
+            }
+        })
+        .collect();
+    json!({ "data": { "timeline": { "instructions": [
+        { "type": "TimelineAddEntries", "entries": entries }
+    ] } } })
+}
+
+/// 場面ごとの一覧のページ（スクロールで 1 ページずつ出る）
+fn read_pages(state: &State) -> Vec<Vec<u64>> {
+    if state.has("read-zero") || state.has("read-errors-only") || state.has("read-data-empty") {
+        vec![vec![]]
+    } else if state.has("read-empty-late") {
+        // 先頭ページは空で Bottom cursor があり、最初のスクロールでは応答が無く（SILENT）、次のスクロールで投稿が届く
+        vec![vec![CURSOR], vec![SILENT], vec![900, 899, 898], vec![]]
+    } else if state.has("read-empty-stuck") {
+        // 先頭ページは空で Bottom cursor があり、次のページは来ない
+        vec![vec![CURSOR]]
+    } else if state.has("read-empty-first") {
+        // 先頭ページは空で Bottom cursor があり、次のページに投稿がある
+        vec![vec![CURSOR], vec![900, 899, 898], vec![]]
+    } else if state.has("read-promoted") {
+        vec![vec![900, PROMOTED, 899, 898], vec![897, 896, 895], vec![]]
+    } else {
+        vec![vec![900, 899, 898], vec![897, 896, 895], vec![]]
+    }
+}
+
+/// 一覧の応答 1 つ分の Network イベント（`read-429` なら HTTP 429）。要求ヘッダーに Cookie を持たせてある
+fn read_response(state: &mut State, operation: &str, body: Value) -> Vec<Value> {
+    let id = next_request_id(state);
+    let url = format!("https://x.com/i/api/graphql/fakeQuery/{operation}");
+    let (status, body) = if state.has("read-429") {
+        (
+            429,
+            json!({ "errors": [{ "code": 88, "message": "fake rate text" }] }),
+        )
+    } else if state.has("read-errors-only") {
+        // 200 で errors だけの本文（X の文面は応答へ出してはならない）
+        (
+            200,
+            json!({ "errors": [{ "code": 131, "message": "fake x error text" }] }),
+        )
+    } else if state.has("read-data-empty") {
+        (200, json!({ "data": {} }))
+    } else {
+        (200, body)
+    };
+    state.page.bodies.insert(id.clone(), body.to_string());
+    network_events(&id, &url, "GET", Some(status))
+}
+
+/// `Page.navigate` の URL が読み取りの一覧なら、その最初の応答を出す。ホームは、場面によって古い応答を先に出す
+fn open_read_page(state: &mut State, url: &str) -> Vec<Value> {
+    let path = path_of(url);
+    if path == "/home" {
+        state.home_navs += 1;
+        if state.home_navs == 1
+            && (state.has("following-stale") || state.has("following-stale-broken"))
+        {
+            // 本人確認のホームの読み込みで、「フォロー中」の応答が先に出ていた（切り替えとは無関係）
+            return read_response(state, "HomeLatestTimeline", timeline_body(&[111]));
+        }
+        return Vec::new();
+    }
+    if state.has("read-silent") || state.has("read-rate-screen") {
+        return Vec::new();
+    }
+    let single = path.strip_prefix('/').filter(|rest| !rest.contains('/'));
+    let operation = if path == "/search" {
+        "SearchTimeline"
+    } else if path.starts_with("/i/status/") {
+        "TweetDetail"
+    } else if path.ends_with("/with_replies") && path.matches('/').count() == 2 {
+        "UserTweetsAndReplies"
+    } else if single.is_some_and(|name| !name.is_empty()) {
+        "UserOriginalsTimeline"
+    } else {
+        return Vec::new();
+    };
+    if operation == "TweetDetail" {
+        // 詳細は 1 回の応答に、開いた投稿（`detail-missing` なら別の投稿）を載せる
+        let id: u64 = path.trim_start_matches("/i/status/").parse().unwrap_or(2);
+        let shown = if state.has("detail-missing") { 2 } else { id };
+        return read_response(state, operation, timeline_body(&[shown]));
+    }
+    state.page.read = ReadModel {
+        operation,
+        pages: read_pages(state),
+        next: 0,
+    };
+    next_read_page(state)
+}
+
+/// 「フォロー中」のタブを押した: HomeLatestTimeline の最初の応答
+fn open_following(state: &mut State) -> Vec<Value> {
+    if state.has("read-silent") || state.has("read-rate-screen") {
+        return Vec::new();
+    }
+    state.page.read = ReadModel {
+        operation: "HomeLatestTimeline",
+        pages: read_pages(state),
+        next: 0,
+    };
+    next_read_page(state)
+}
+
+/// 一覧の次のページの応答（もう無ければ何も出さない）
+fn next_read_page(state: &mut State) -> Vec<Value> {
+    let read = &state.page.read;
+    let Some(ids) = read.pages.get(read.next).cloned() else {
+        return Vec::new();
+    };
+    let operation = read.operation;
+    state.page.read.next += 1;
+    if ids == [SILENT] {
+        return Vec::new();
+    }
+    read_response(state, operation, timeline_body(&ids))
+}
+
+/// 画像の選択に対する upload.x.com の応答と、添付枚数の反映
+fn upload_images(state: &mut State, count: usize) -> Vec<Value> {
+    let id = next_request_id(state);
+    // upload-429 / upload-226: X の拒否（数字のコードつきの本文）。upload-fail はコードなしの 500
+    let (status, body) = if state.has("upload-429") {
+        (
+            429,
+            "{\"errors\":[{\"code\":88,\"message\":\"fake upload rate text\"}]}",
+        )
+    } else if state.has("upload-226") {
+        (
+            403,
+            "{\"errors\":[{\"code\":226,\"message\":\"fake upload automation text for alice at someone@example.test or +81 90-1234-5678\"}]}",
+        )
+    } else if state.has("upload-fail") {
+        (500, "{\"media_id\":1}")
+    } else {
+        (200, "{\"media_id\":1}")
+    };
+    let failed = status != 200;
+    state.page.bodies.insert(id.clone(), body.to_string());
+    if !failed {
+        state.page.attachments += count;
+    }
+    network_events(
+        &id,
+        "https://upload.x.com/i/media/upload.json?command=FINALIZE",
+        "POST",
+        Some(status),
+    )
+}
+
+/// 投稿ボタンのクリックに対する CreateTweet の Network イベント（場面で応答が変わる）
+fn click_post_button(state: &mut State) -> Vec<Value> {
+    state.page.posted = true;
+    if state.has("post-norequest") {
+        return Vec::new();
+    }
+    let id = next_request_id(state);
+    let url = "https://x.com/i/api/graphql/fakeQuery/CreateTweet";
+    let created =
+        json!({"data":{"create_tweet":{"tweet_results":{"result":{"rest_id":"1234567890"}}}}});
+    let (status, body): (Option<u16>, Option<Value>) = if state.has("post-noresponse") {
+        (None, None)
+    } else if state.has("post-226") {
+        (
+            Some(200),
+            Some(
+                json!({"errors":[{"code":226,"message":"fake automation text for alice at someone@example.test or +81 90-1234-5678: rejected body text by @bob_other see https://t.co/abc123"}],"data":{}}),
+            ),
+        )
+    } else if state.has("post-344") {
+        (
+            Some(200),
+            Some(
+                json!({"errors":[{"code":344,"message":"fake limit text for alice at someone@example.test or +81 90-1234-5678"}],"data":{}}),
+            ),
+        )
+    } else if state.has("post-429") {
+        (
+            Some(429),
+            Some(
+                json!({"errors":[{"code":88,"message":"fake rate text for alice at someone@example.test or +81 90-1234-5678"}]}),
+            ),
+        )
+    } else if state.has("post-5xx") {
+        (Some(503), Some(json!({})))
+    } else if state.has("post-no-id") {
+        (Some(200), Some(json!({"data":{}})))
+    } else if state.has("post-toast-only") {
+        // 応答は 2xx だが本文を取り出せない
+        (Some(200), None)
+    } else if state.has("post-other-author") {
+        // 作られた投稿の投稿者が別のアカウント
+        (
+            Some(200),
+            Some(
+                json!({"data":{"create_tweet":{"tweet_results":{"result":{"rest_id":"1234567890","core":{"user_results":{"result":{"legacy":{"screen_name":"someone_else"}}}}}}}}}),
+            ),
+        )
+    } else {
+        (Some(200), Some(created))
+    };
+    if let Some(body) = body {
+        state.page.bodies.insert(id.clone(), body.to_string());
+    }
+    let mut events = network_events(&id, url, "POST", status);
+    if state.has("post-hold") && events.len() > 1 {
+        // 要求だけ先に出し、応答は `fake-release.txt` ができるまで保留する
+        state.page.held = events.split_off(1);
+    }
+    events
+}
+
+/// 秘密になりうる欄を落とした複製
+fn redact(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(k, _)| !SECRET_KEYS.contains(&k.to_lowercase().as_str()))
+                .map(|(k, v)| (k.clone(), redact(v)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(redact).collect()),
+        other => other.clone(),
+    }
+}

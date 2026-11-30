@@ -1,26 +1,20 @@
 use crate::error::{AppError, Result};
-use crate::session::{self, SessionLease, SessionStorage, read_legacy_protected_cookie};
+use crate::storage;
 use regex::Regex;
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
-use std::{path::PathBuf, sync::LazyLock};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
 use tokio::io::AsyncReadExt;
-use tokio_util::sync::CancellationToken;
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 // 以下の書式はセットアップ（setup.rs）が保存前に同じものを使う。MCPの読込み側と
 // セットアップの書込み側で検証がずれないよう、定義はここだけに置く。
 pub(crate) static USER_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A[A-Za-z0-9_]{1,15}\z").unwrap());
-pub(crate) static TOTP_SECRET: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\A[A-Za-z2-7]+={0,6}\z").unwrap());
-pub(crate) static TOTP_CODE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\A[0-9]{6}\z").unwrap());
-pub(crate) static SSH_HOST: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\A[A-Za-z0-9._:\[\]-]{1,253}\z").unwrap());
-pub(crate) static SSH_USER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\A[A-Za-z0-9._-]{1,64}\z").unwrap());
-pub(crate) static HOST_KEY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\ASHA256:[A-Za-z0-9+/]{43}\z").unwrap());
 
 /// 起動時に正本を固定し、読込みに失敗しても別の設定へ切り替えない。
 pub fn resolve_secrets_path(explicit: Option<PathBuf>) -> PathBuf {
@@ -56,6 +50,171 @@ pub fn resolve_secrets_path(explicit: Option<PathBuf>) -> PathBuf {
     }
 }
 
+// ---- 設定ファイルの読み込み（読む欄だけを取り出し、残りは読み飛ばす） ----
+
+/// アカウントの設定から読む欄（ユーザー名だけ）。
+const ACCOUNT_FIELDS: &[&str] = &["user_name"];
+
+/// 読み込みで残す欄。
+#[derive(Clone, Copy)]
+struct Fields {
+    /// アカウントの設定から残す欄。これ以外（API キー・パスワード・TOTP・Cookie・旧 proxy 欄など）は、
+    /// 値を作らずに読み飛ばす（メモリに載せない。ファイルの書き換え・削除もしない）。
+    keep: &'static [&'static str],
+}
+
+/// 設定ファイル全体。最上位は `x_accounts`・`twitterapi_io`（残す欄だけ）を読み、旧 `plumivox` 節などは読み飛ばす。
+struct Document(Fields);
+
+/// `x_accounts` / `twitterapi_io` の節。`default_account` と、設定名ごとの表（残す欄だけ）を読む。
+struct Section(&'static [&'static str]);
+
+/// 設定名ごとの表の1件。残す欄だけを読む。オブジェクトでなければ Null。
+struct Entry(&'static [&'static str]);
+
+fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> std::result::Result<(), A::Error> {
+    while seq.next_element::<IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+
+impl<'de> DeserializeSeed<'de> for Document {
+    type Value = Value;
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> std::result::Result<Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Document {
+    type Value = Value;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a JSON object")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Value, A::Error> {
+        let mut out = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "x_accounts" | "twitterapi_io" => {
+                    let section = map.next_value_seed(Section(self.0.keep))?;
+                    out.insert(key, section);
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Value::Object(out))
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Section {
+    type Value = Value;
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> std::result::Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Section {
+    type Value = Value;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a settings section")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Value, A::Error> {
+        let mut out = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "default_account" {
+                let name: Value = map.next_value()?;
+                out.insert(key, name);
+            } else {
+                // オブジェクトでない値は設定名として使われない（`is_profile`）ので、値も名前も残さない。
+                let entry = map.next_value_seed(Entry(self.0))?;
+                if entry.is_object() {
+                    out.insert(key, entry);
+                }
+            }
+        }
+        Ok(Value::Object(out))
+    }
+    // 節がオブジェクトでないときは、型だけが分かる値（配列は空、他はそのまま）にする。
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<Value, A::Error> {
+        drain_seq(seq)?;
+        Ok(Value::Array(Vec::new()))
+    }
+    fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+    fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Value, E> {
+        Ok(Value::from(v))
+    }
+    fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Value, E> {
+        Ok(Value::from(v))
+    }
+    fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Value, E> {
+        Ok(Value::from(v))
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Value, E> {
+        Ok(Value::String(String::new()))
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<Value, E> {
+        Ok(Value::Null)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Entry {
+    type Value = Value;
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> std::result::Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Entry {
+    type Value = Value;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("an account setting")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Value, A::Error> {
+        let mut out = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if self.0.contains(&key.as_str()) {
+                let value: Value = map.next_value()?;
+                out.insert(key, value);
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(Value::Object(out))
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<Value, A::Error> {
+        drain_seq(seq)?;
+        Ok(Value::Null)
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<Value, E> {
+        Ok(Value::Null)
+    }
+}
+
+/// 設定の JSON から、読む欄だけを持つ値を作る。オブジェクトでなければ Err。
+fn parse_document(bytes: &[u8], fields: Fields) -> std::result::Result<Value, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let value = Document(fields).deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,56 +222,212 @@ mod tests {
     #[test]
     fn invalid_default_is_not_replaced_by_only_account() {
         // 明示名は不正な既定設定より優先する。
-        let secrets = json!({"twitterapi_io":{"default_account":17,"first":{}}});
-        let configs = AccountStore::profiles(&secrets);
+        let section = json!({"default_account":17,"first":{}});
+        let configs = section.as_object().unwrap();
+        let default = configs.get("default_account");
         assert_eq!(
-            AccountStore::resolve_name(&secrets, configs, Some("first".into())).unwrap(),
+            AccountStore::resolve_name_in(default, configs, Some("first".into())).unwrap(),
             "first"
         );
         assert_eq!(
-            AccountStore::resolve_name(&secrets, configs, None)
+            AccountStore::resolve_name_in(default, configs, None)
                 .unwrap_err()
                 .code,
             "ACCOUNT_DEFAULT_INVALID"
         );
     }
 
-    #[test]
-    fn login_rejects_authentication_codes_as_totp_secrets() {
-        for value in [json!("123456"), json!("111111"), json!(true), json!("A B")] {
-            assert!(!valid_totp(&value));
-        }
-        for value in [
-            Value::Null,
-            json!(""),
-            json!("   "),
-            json!("JBSWY3DPEHPK3PXP"),
-            json!("JBSWY3DP="),
-        ] {
-            assert!(valid_totp(&value));
-        }
+    fn picked(document: &Value, requested: Option<&str>) -> Result<XAccount> {
+        select_x_account(document, requested.map(str::to_owned))
     }
 
     #[test]
-    fn proxy_rejects_unsafe_or_unsupported_urls() {
-        for value in [
-            " http://host:8080",
-            "http://host:8080 ",
-            "http://host/#fragment",
-            "socks5://host:8080",
-            "http://ho\nst:8080",
+    fn x_accounts_selection_keeps_the_account_selection_order() {
+        let document = json!({"x_accounts":{
+            "default_account":"blog",
+            "release":{"user_name":"Rel_User"},
+            "blog":{"user_name":"blog_user"}}});
+        // 明示 > 節の default_account。
+        assert_eq!(
+            picked(&document, Some("release")).unwrap().user_name,
+            "Rel_User"
+        );
+        let default = picked(&document, None).unwrap();
+        assert_eq!(
+            (default.account.as_str(), default.user_name.as_str()),
+            ("blog", "blog_user")
+        );
+        // 無い設定名は、既定へ戻らず拒否する。
+        assert_eq!(
+            picked(&document, Some("nope")).unwrap_err().code,
+            "ACCOUNT_UNKNOWN"
+        );
+        assert_eq!(
+            picked(&document, Some("default_account")).unwrap_err().code,
+            "ACCOUNT_UNKNOWN"
+        );
+        // 不正な既定は、明示の名前があるときだけ無視される。
+        let bad_default = json!({"x_accounts":{"default_account":"gone","a":{"user_name":"a1"}}});
+        assert_eq!(
+            picked(&bad_default, None).unwrap_err().code,
+            "ACCOUNT_DEFAULT_INVALID"
+        );
+        assert_eq!(picked(&bad_default, Some("a")).unwrap().account, "a");
+        // 既定が無く、アカウントが1つだけなら、それを選ぶ。2つ以上なら指定が要る。
+        let single = json!({"x_accounts":{"only":{"user_name":"solo"}}});
+        assert_eq!(picked(&single, None).unwrap().account, "only");
+        let pair = json!({"x_accounts":{"a":{"user_name":"aa"},"b":{"user_name":"bb"}}});
+        assert_eq!(picked(&pair, None).unwrap_err().code, "ACCOUNT_REQUIRED");
+    }
+
+    #[test]
+    fn legacy_section_is_read_only_when_x_accounts_is_absent() {
+        // 旧節は user_name と default_account だけを読む（秘密値は XAccount に出ない）。
+        let legacy = json!({"twitterapi_io":{
+            "default_account":"main",
+            "main":{"user_name":"legacy_user","api_key":"secret","proxy":"http://h:1"}}});
+        let account = picked(&legacy, None).unwrap();
+        assert_eq!(
+            account,
+            XAccount {
+                account: "main".into(),
+                user_name: "legacy_user".into()
+            }
+        );
+        // x_accounts があれば旧節は見ない。
+        let both = json!({
+            "twitterapi_io":{"main":{"user_name":"legacy_user"}},
+            "x_accounts":{"main":{"user_name":"new_user"}}});
+        assert_eq!(picked(&both, None).unwrap().user_name, "new_user");
+        // x_accounts が壊れているときに旧節へ戻らない。どちらも無ければ読めない。
+        let broken = json!({"x_accounts":[],"twitterapi_io":{"main":{"user_name":"legacy_user"}}});
+        assert_eq!(
+            picked(&broken, None).unwrap_err().code,
+            "CONFIG_UNAVAILABLE"
+        );
+        assert_eq!(
+            picked(&json!({}), None).unwrap_err().code,
+            "CONFIG_UNAVAILABLE"
+        );
+    }
+
+    #[test]
+    fn x_user_names_follow_the_x_naming_rule() {
+        for bad in [
+            "",
+            "has space",
+            "@alice",
+            "sixteen_chars_xx",
+            "日本語",
+            "a-b",
         ] {
-            assert!(!valid_proxy(&json!(value)), "{value:?}");
+            let document = json!({"x_accounts":{"main":{"user_name":bad}}});
+            assert_eq!(
+                picked(&document, None).unwrap_err().code,
+                "ACCOUNT_INVALID",
+                "{bad:?}"
+            );
         }
-        assert!(valid_proxy(&json!("http://user:password@host:8080")));
-        assert!(valid_proxy(&json!("https://host:8443")));
+        let missing = json!({"x_accounts":{"main":{}}});
+        assert_eq!(picked(&missing, None).unwrap_err().code, "ACCOUNT_INVALID");
+        let fifteen = json!({"x_accounts":{"main":{"user_name":"fifteen_chars_x"}}});
+        assert_eq!(picked(&fifteen, None).unwrap().user_name, "fifteen_chars_x");
+    }
+
+    #[test]
+    fn x_account_list_marks_the_default_and_hides_invalid_names() {
+        let document = json!({"x_accounts":{
+            "default_account":"b",
+            "a":{"user_name":"alice"},
+            "b":{"user_name":"bad name"},
+            "c":"not an object"}});
+        let list = list_x_accounts_of(&document, None);
+        assert_eq!(
+            list,
+            vec![
+                XAccountInfo {
+                    account: "a".into(),
+                    user_name: Some("alice".into()),
+                    is_default: false
+                },
+                XAccountInfo {
+                    account: "b".into(),
+                    user_name: None,
+                    is_default: true
+                },
+            ]
+        );
+        assert!(list_x_accounts_of(&json!({}), None).is_empty());
+    }
+
+    #[test]
+    fn blank_default_names_count_as_unset() {
+        let store = AccountStore::new(None, Some("  ".into()), None);
+        assert_eq!(
+            store.requested_name(Some("given")).as_deref(),
+            Some("given")
+        );
+        if std::env::var_os("PLUMIVOX_DEFAULT_ACCOUNT").is_none() {
+            assert_eq!(store.requested_name(None), None);
+        }
+        let store = AccountStore::new(None, Some("main".into()), None);
+        if std::env::var_os("PLUMIVOX_DEFAULT_ACCOUNT").is_none() {
+            assert_eq!(store.requested_name(None).as_deref(), Some("main"));
+        }
+    }
+
+    const SECRET_DOCUMENT: &str = r#"{
+        "unrelated":{"api_key":"top-level-secret"},
+        "twitterapi_io":{
+            "default_account":"main",
+            "api_key":"section-secret",
+            "main":{"user_name":"legacy_user","api_key":"key-secret","password":"pw-secret",
+                "email":"mail-secret@example.com","totp_secret":"totp-secret",
+                "login_cookies":["cookie-secret",{"auth_token":"cookie-secret"}],
+                "proxy":"http://u:proxy-secret@h:1","proxy_mode":"managed"},
+            "odd":"scalar-secret"},
+        "x_accounts":{"default_account":"main","main":{"user_name":"new_user","cookies":"cookie-secret"}},
+        "plumivox":{"managed_proxy":{"ssh_host":"h"}}
+    }"#;
+
+    #[test]
+    fn legacy_secrets_are_not_loaded_into_memory() {
+        let fields = Fields {
+            keep: ACCOUNT_FIELDS,
+        };
+        let document = parse_document(SECRET_DOCUMENT.as_bytes(), fields).unwrap();
+        let text = document.to_string();
+        for secret in [
+            "secret", "api_key", "password", "totp", "cookie", "proxy", "email", "plumivox",
+        ] {
+            assert!(!text.contains(secret), "{secret} was loaded: {text}");
+        }
+        assert_eq!(document["twitterapi_io"]["default_account"], "main");
+        assert_eq!(
+            document["twitterapi_io"]["main"],
+            json!({"user_name":"legacy_user"})
+        );
+        assert_eq!(
+            document["x_accounts"]["main"],
+            json!({"user_name":"new_user"})
+        );
+        // 旧節だけの設定でも、user_name と default_account は引き継がれる。
+        let legacy_only = parse_document(
+            br#"{"twitterapi_io":{"default_account":"main","main":{"user_name":"legacy_user","api_key":"k"}}}"#,
+            fields,
+        )
+        .unwrap();
+        assert_eq!(picked(&legacy_only, None).unwrap().user_name, "legacy_user");
+        // オブジェクトでなければ読めない。
+        assert!(parse_document(b"[]", fields).is_err());
+        assert!(parse_document(br#"{"x_accounts":[1,2]}"#, fields).is_ok());
     }
 }
 
 fn error(code: &str, message: &str) -> AppError {
     AppError::new(code, message)
 }
-fn nonempty(value: &Value) -> bool {
+pub(crate) fn nonempty(value: &Value) -> bool {
     value.as_str().is_some_and(|s| !s.trim().is_empty())
 }
 fn matches(pattern: &LazyLock<Regex>, value: &Value) -> bool {
@@ -121,105 +436,174 @@ fn matches(pattern: &LazyLock<Regex>, value: &Value) -> bool {
 fn valid_user(value: &Value) -> bool {
     matches(&USER_NAME, value)
 }
-fn valid_totp(value: &Value) -> bool {
-    value.is_null()
-        || value.as_str().is_some_and(|s| {
-            s.trim().is_empty() || (TOTP_SECRET.is_match(s) && !TOTP_CODE.is_match(s))
+
+fn config_unavailable() -> AppError {
+    error(
+        "CONFIG_UNAVAILABLE",
+        "The account settings could not be read. Check the settings file.",
+    )
+}
+
+/// ブラウザ方式のアカウント（選択済み）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XAccount {
+    /// 設定名。
+    pub account: String,
+    /// X のユーザー名（形式検証済み）。
+    pub user_name: String,
+}
+
+/// ブラウザ方式のアカウント一覧の1件（`list_accounts` 用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XAccountInfo {
+    pub account: String,
+    /// 形式が正しいユーザー名。不正・未設定は `None`。
+    pub user_name: Option<String>,
+    pub is_default: bool,
+}
+
+/// ブラウザ方式が読むアカウントの節。最上位 `x_accounts` があればそれだけを読み、無いときだけ旧
+/// `twitterapi_io` の節を読む（どちらも `default_account` とアカウント設定名ごとの表）。
+/// `x_accounts` があるのにオブジェクトでなければ、旧節へ戻らず `None`（設定の異常）。
+fn account_section(document: &Value) -> Option<&Map<String, Value>> {
+    match document.get("x_accounts") {
+        Some(section) => section.as_object(),
+        None => document.get("twitterapi_io").and_then(Value::as_object),
+    }
+}
+
+/// アカウント設定からユーザー名だけを取り出す（形式が正しいときだけ）。
+fn x_user_name(config: &Value) -> Option<String> {
+    valid_user(&config["user_name"]).then(|| config["user_name"].as_str().unwrap().to_owned())
+}
+
+/// ユーザー名の比較用の形（前後の空白と先頭の `@` を1個だけ外し、ASCII の大文字小文字を区別しない）。
+/// `@@user` は `@user` のままで、不正なユーザー名として別の値になる。X のユーザー名は大文字小文字を区別しない。
+/// setup.rs の重複判定もこの関数を使う。
+pub(crate) fn user_key(user: &str) -> String {
+    let user = user.trim();
+    user.strip_prefix('@').unwrap_or(user).to_ascii_lowercase()
+}
+
+/// 設定の中の重複。どちらも取り違えの原因になるので、実行時のアカウント選択は拒否する。
+/// 各組は2件以上の設定名（辞書順）で、値（ユーザー名）は持たない。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Duplicates {
+    /// 同じ X ユーザー名（比較は [`user_key`]）を持つ設定名の組。
+    pub same_user: Vec<Vec<String>>,
+    /// ASCII の大文字小文字だけが違う設定名の組。
+    pub same_name: Vec<Vec<String>>,
+}
+
+impl Duplicates {
+    pub fn is_empty(&self) -> bool {
+        self.same_user.is_empty() && self.same_name.is_empty()
+    }
+
+    /// 応答用の値（設定名の組だけ。ユーザー名そのものは入れない）。
+    pub fn to_value(&self) -> Value {
+        json!({"sameUserName": self.same_user, "sameAccountName": self.same_name})
+    }
+}
+
+/// 組の大きさが2件以上のものだけを、キーの順に取り出す。
+fn groups_of(grouped: std::collections::BTreeMap<String, Vec<String>>) -> Vec<Vec<String>> {
+    grouped
+        .into_values()
+        .filter(|names| names.len() > 1)
+        .map(|mut names| {
+            names.sort();
+            names
         })
+        .collect()
 }
-fn valid_proxy(value: &Value) -> bool {
-    let Some(s) = value.as_str() else {
-        return false;
-    };
-    if s.is_empty() || s.trim() != s || s.chars().any(|c| c.is_whitespace() || c <= '\u{1f}') {
-        return false;
-    }
-    url::Url::parse(s).is_ok_and(|u| {
-        matches!(u.scheme(), "http" | "https") && u.host_str().is_some() && u.fragment().is_none()
-    })
-}
-fn normalized(account: &str, config: &Value) -> Value {
-    let mut result = json!({"account":account,
-        "userName":if valid_user(&config["user_name"]) { config["user_name"].clone() } else { json!("") },
-        "apiKey":if nonempty(&config["api_key"]) { config["api_key"].clone() } else { json!("") }});
-    if valid_proxy(&config["proxy"]) {
-        result["proxy"] = config["proxy"].clone();
-    }
-    result
-}
-fn read_ready(account: &Value) -> bool {
-    nonempty(&account["userName"]) && nonempty(&account["apiKey"])
-}
-fn login_ready(config: &Value, account: &Value) -> bool {
-    read_ready(account)
-        && nonempty(&account["proxy"])
-        && nonempty(&config["email"])
-        && nonempty(&config["password"])
-        && valid_totp(&config["totp_secret"])
-}
-/// 値の中の文字列（`min` 文字以上）を再帰的に集める。
-fn collect_strings(value: &Value, min: usize, out: &mut Vec<String>) {
-    match value {
-        Value::String(s) if s.chars().count() >= min => out.push(s.clone()),
-        Value::Array(items) => items.iter().for_each(|v| collect_strings(v, min, out)),
-        Value::Object(map) => map.values().for_each(|v| collect_strings(v, min, out)),
-        _ => {}
-    }
-}
-/// Cookie は JSON そのもの、または Base64 の JSON。読めなければ Null。
-fn cookie_json(cookie: &str) -> Value {
-    use base64::{
-        Engine,
-        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-    };
-    serde_json::from_str(cookie)
-        .ok()
-        .or_else(|| {
-            let bytes = STANDARD
-                .decode(cookie)
-                .or_else(|_| URL_SAFE_NO_PAD.decode(cookie))
-                .ok()?;
-            serde_json::from_slice(&bytes).ok()
-        })
-        .unwrap_or(Value::Null)
-}
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = bytes
-            .get(i + 1..i + 3)
-            .and_then(|pair| std::str::from_utf8(pair).ok())
-            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
-        match (bytes[i], hex) {
-            (b'%', Some(byte)) => {
-                out.push(byte);
-                i += 3;
-            }
-            (byte, _) => {
-                out.push(byte);
-                i += 1;
-            }
+
+/// 節の中の重複を探す。ユーザー名は `user_name` が文字列で、比較用の形が空でないものだけを比べる。
+fn find_duplicates(section: &Map<String, Value>) -> Duplicates {
+    let mut by_user: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    let mut by_name: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for (name, config) in section
+        .iter()
+        .filter(|(name, value)| AccountStore::is_profile(name, value))
+    {
+        by_name
+            .entry(name.to_ascii_lowercase())
+            .or_default()
+            .push(name.clone());
+        let key = config
+            .get("user_name")
+            .and_then(Value::as_str)
+            .map(user_key)
+            .filter(|key| !key.is_empty());
+        if let Some(key) = key {
+            by_user.entry(key).or_default().push(name.clone());
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Duplicates {
+        same_user: groups_of(by_user),
+        same_name: groups_of(by_name),
+    }
 }
-fn invalid_account() -> AppError {
-    error("ACCOUNT_INVALID", "Set an API key and a valid user name.")
-}
-fn changed() -> AppError {
+
+fn account_duplicate(duplicates: &Duplicates) -> AppError {
     error(
-        "AUTH_CONFIG_CHANGED",
-        "The account settings changed during login. Check the settings and run again.",
+        "ACCOUNT_DUPLICATE",
+        "Two or more account settings share an X user name, or their names differ only in letter case, so an account could be mixed up. Nothing was run. Fix the settings so every account has its own user name and a distinct name.",
     )
+    .with_details(json!({"duplicates": duplicates.to_value()}))
+}
+
+/// 設定名を選び、ユーザー名を検証して返す。`requested` は呼び出し側が決めた指定
+/// （明示 → 環境変数 → 起動時の既定）で、無ければ節の `default_account`、唯一のアカウント、の順。
+/// アカウントを指定していても、節に重複（同じユーザー名・大文字小文字だけが違う設定名）があれば拒否する。
+fn select_x_account(document: &Value, requested: Option<String>) -> Result<XAccount> {
+    let section = account_section(document).ok_or_else(config_unavailable)?;
+    let duplicates = find_duplicates(section);
+    if !duplicates.is_empty() {
+        return Err(account_duplicate(&duplicates));
+    }
+    let account =
+        AccountStore::resolve_name_in(section.get("default_account"), section, requested)?;
+    let user_name = x_user_name(&section[&account]).ok_or_else(|| {
+        error(
+            "ACCOUNT_INVALID",
+            "Set a valid X user name for the account setting.",
+        )
+    })?;
+    Ok(XAccount { account, user_name })
+}
+
+/// アカウントの一覧。既定は選択の規則で決まるもの（決まらなければ該当なし）。
+fn list_x_accounts_of(document: &Value, requested: Option<String>) -> Vec<XAccountInfo> {
+    let Some(section) = account_section(document) else {
+        return Vec::new();
+    };
+    let default =
+        AccountStore::resolve_name_in(section.get("default_account"), section, requested).ok();
+    section
+        .iter()
+        .filter(|(name, value)| AccountStore::is_profile(name, value))
+        .map(|(name, config)| XAccountInfo {
+            account: name.clone(),
+            user_name: x_user_name(config),
+            is_default: default.as_deref() == Some(name.as_str()),
+        })
+        .collect()
+}
+
+/// アカウント一覧と、設定の中の重複（`list_accounts` 用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XAccountList {
+    pub accounts: Vec<XAccountInfo>,
+    pub duplicates: Duplicates,
 }
 
 #[derive(Clone)]
 pub struct AccountStore {
     source: PathBuf,
     profile: Option<String>,
-    pub sessions: SessionStorage,
+    /// このサーバーが実際に使う状態ルート。冷却ガード・拒否記録・ブラウザのプロファイルも同じ場所を使う。
+    state_root: Option<PathBuf>,
 }
 
 impl AccountStore {
@@ -231,17 +615,19 @@ impl AccountStore {
         Self {
             source: resolve_secrets_path(secrets_path),
             profile,
-            sessions: SessionStorage::new(state_directory),
+            state_root: storage::state_root(state_directory),
         }
     }
 
-    async fn document(&self) -> Result<Value> {
-        let unavailable = || {
-            error(
-                "CONFIG_UNAVAILABLE",
-                "The account settings could not be read. Check the settings file.",
-            )
-        };
+    /// 状態ルート（決められなければ `None`）。
+    pub(crate) fn state_root(&self) -> Option<&Path> {
+        self.state_root.as_deref()
+    }
+
+    /// 設定ファイルを上限つきで読み、読む欄だけを持つ JSON のオブジェクトとして返す（節の有無は見ない）。
+    /// 旧設定の秘密（API キー・パスワード・TOTP・Cookie など）は、値を作らずに読み飛ばす。
+    async fn read_document(&self, fields: Fields) -> Result<Value> {
+        let unavailable = config_unavailable;
         // 読込み前にもサイズを確認し、異常な設定で巨大な領域を確保しない。
         let file = tokio::fs::File::open(&self.source)
             .await
@@ -258,43 +644,71 @@ impl AccountStore {
         if bytes.len() > MAX_BYTES {
             return Err(unavailable());
         }
-        let value: Value = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
-        if !value.is_object() || !value["twitterapi_io"].is_object() {
-            return Err(unavailable());
+        parse_document(&bytes, fields).map_err(|_| unavailable())
+    }
+
+    /// ブラウザ方式用の読み込み。`x_accounts` か旧 `twitterapi_io` のどちらかの節が要る。
+    /// 読むのはユーザー名と `default_account` だけ。
+    async fn x_document(&self) -> Result<Value> {
+        let value = self
+            .read_document(Fields {
+                keep: ACCOUNT_FIELDS,
+            })
+            .await?;
+        if account_section(&value).is_none() {
+            return Err(config_unavailable());
         }
         #[cfg(feature = "test-fixture")]
         crate::test_support::config_read(&self.source, &value);
         Ok(value)
     }
 
-    fn profiles(secrets: &Value) -> &Map<String, Value> {
-        secrets["twitterapi_io"].as_object().unwrap()
+    /// 明示の名前 → 環境変数 → 起動時の既定、の順の指定（無ければ設定ファイル側の既定へ進む）。
+    /// 環境変数と起動時の既定は、空（空白だけを含む）なら未設定と同じに扱う。
+    fn requested_name(&self, account: Option<&str>) -> Option<String> {
+        let given = |value: String| (!value.trim().is_empty()).then_some(value);
+        account
+            .map(str::to_owned)
+            .or_else(|| {
+                std::env::var("PLUMIVOX_DEFAULT_ACCOUNT")
+                    .ok()
+                    .and_then(given)
+            })
+            .or_else(|| self.profile.clone().and_then(given))
+    }
+
+    /// ブラウザ方式のアカウント（設定名とユーザー名）を選ぶ。秘密値は読まない。
+    pub async fn get_x_account(&self, name: Option<&str>) -> Result<XAccount> {
+        let document = self.x_document().await?;
+        select_x_account(&document, self.requested_name(name))
+    }
+
+    /// ブラウザ方式のアカウント一覧。ユーザー名が不正な設定は `user_name: None`。
+    /// 重複は拒否せず `duplicates` で返す（一覧は設定を直すための確認にも使うため）。
+    pub async fn list_x_accounts(&self) -> Result<XAccountList> {
+        let document = self.x_document().await?;
+        let duplicates = account_section(&document)
+            .map(find_duplicates)
+            .unwrap_or_default();
+        Ok(XAccountList {
+            accounts: list_x_accounts_of(&document, self.requested_name(None)),
+            duplicates,
+        })
     }
 
     fn is_profile(name: &str, value: &Value) -> bool {
         name != "default_account" && value.is_object()
     }
 
-    fn selected_name(
-        &self,
-        secrets: &Value,
-        configs: &Map<String, Value>,
-        account: Option<&str>,
-    ) -> Result<String> {
-        let selected = account
-            .map(str::to_owned)
-            .or_else(|| std::env::var("PLUMIVOX_DEFAULT_ACCOUNT").ok())
-            .or_else(|| self.profile.clone());
-        Self::resolve_name(secrets, configs, selected)
-    }
-
-    fn resolve_name(
-        secrets: &Value,
+    /// アカウント選択の本体。`default_account` の値は、読む節（`twitterapi_io` か `x_accounts`）のもの。
+    fn resolve_name_in(
+        default_account: Option<&Value>,
         configs: &Map<String, Value>,
         mut selected: Option<String>,
     ) -> Result<String> {
-        if selected.is_none() && secrets["twitterapi_io"].get("default_account").is_some() {
-            let default = &secrets["twitterapi_io"]["default_account"];
+        if selected.is_none()
+            && let Some(default) = default_account
+        {
             if !nonempty(default)
                 || !configs
                     .get(default.as_str().unwrap_or(""))
@@ -333,327 +747,5 @@ impl AccountStore {
             ));
         }
         Ok(selected)
-    }
-
-    async fn select(&self, name: Option<&str>) -> Result<(String, Value, Value)> {
-        let secrets = self.document().await?;
-        let profiles = Self::profiles(&secrets);
-        let name = self.selected_name(&secrets, profiles, name)?;
-        Ok((name.clone(), profiles[&name].clone(), secrets))
-    }
-
-    async fn inspect(&self, name: &str, config: &Value) -> Value {
-        let mut result = normalized(name, config);
-        let ready = read_ready(&result);
-        let own = if ready {
-            self.sessions.read(&result).await
-        } else {
-            json!({"status":"missing"})
-        };
-        let mut source = Value::Null;
-        let mut acquired_at = Value::Null;
-        if own["status"] == "valid" {
-            result["loginCookies"] = own["cookie"].clone();
-            source = json!(if cfg!(target_os = "macos") {
-                "plumivox_keychain"
-            } else {
-                "plumivox_dpapi"
-            });
-            acquired_at = own["acquiredAt"].clone();
-        } else if own["status"] == "missing" && ready {
-            if nonempty(&config["login_cookies"]) {
-                result["loginCookies"] = config["login_cookies"].clone();
-                source = json!("configuration");
-            } else if nonempty(&result["proxy"]) {
-                let folder = match name {
-                    "release_posting" => Some("TwitterApiRelease"),
-                    "blog_posting" => Some("TwitterApiBlog"),
-                    _ => None,
-                };
-                // 旧 Kagayoi 形式の保存先は、既知のアカウント設定名に対応するフォルダーだけ。
-                let directory = folder.and_then(|f| {
-                    std::env::var_os("LOCALAPPDATA")
-                        .filter(|s| !s.is_empty())
-                        .map(|p| PathBuf::from(p).join("Kagayoi").join(f))
-                });
-                if let Some(directory) = directory {
-                    let user = result["userName"].as_str().unwrap();
-                    let file = directory
-                        .join(session::hash(&user.to_ascii_lowercase()))
-                        .join("session.dpapi");
-                    // 旧 Kagayoi 形式の照合値。Plumivox 自身の binding と導出が一致するのは
-                    // 仕様上の偶然だが、同じ関数を使うことで両者のバイト列を揃えて保つ。
-                    let binding = session::binding_of(
-                        result["apiKey"].as_str().unwrap(),
-                        result["proxy"].as_str().unwrap(),
-                    );
-                    if let Some(cookie) = read_legacy_protected_cookie(&file, &binding, user)
-                        .await
-                        .filter(|c| !c.is_empty())
-                    {
-                        result["loginCookies"] = json!(cookie);
-                        source = json!("windows_dpapi");
-                    }
-                }
-            }
-        }
-        result["readConfigured"] = json!(ready);
-        result["loginConfigured"] = json!(login_ready(config, &result));
-        result["postConfigured"] =
-            json!(ready && nonempty(&result["proxy"]) && nonempty(&result["loginCookies"]));
-        result["sessionSource"] = source;
-        result["sessionAcquiredAt"] = acquired_at;
-        result
-    }
-
-    async fn metadata(&self, name: &str, config: &Value, default: Option<&str>) -> Value {
-        let inspected = self.inspect(name, config).await;
-        let mut result = json!({"account":name,"isDefault":Some(name)==default});
-        for key in [
-            "userName",
-            "readConfigured",
-            "postConfigured",
-            "loginConfigured",
-            "sessionSource",
-            "sessionAcquiredAt",
-        ] {
-            result[key] = inspected[key].clone();
-        }
-        result["proxyMode"] = match config
-            .get("proxy_mode")
-            .filter(|v| !v.is_null())
-            .and_then(Value::as_str)
-        {
-            None if config["proxy_mode"].is_null() => json!("external"),
-            Some("external") => json!("external"),
-            Some("managed") => json!("managed"),
-            _ => json!("invalid"),
-        };
-        result
-    }
-
-    pub async fn list_accounts(&self) -> Result<Value> {
-        let secrets = self.document().await?;
-        let profiles = Self::profiles(&secrets);
-        let default = self.selected_name(&secrets, profiles, None).ok();
-        let mut accounts = Vec::new();
-        for (name, config) in profiles
-            .iter()
-            .filter(|(name, value)| Self::is_profile(name, value))
-        {
-            accounts.push(self.metadata(name, config, default.as_deref()).await);
-        }
-        Ok(Value::Array(accounts))
-    }
-
-    pub async fn get_account_metadata(&self, name: Option<&str>) -> Result<Value> {
-        let (name, config, secrets) = self.select(name).await?;
-        let default = self
-            .selected_name(&secrets, Self::profiles(&secrets), None)
-            .ok();
-        Ok(self.metadata(&name, &config, default.as_deref()).await)
-    }
-
-    /// 公開読取りはセッションの検査・読込み・復号を行わない。
-    pub async fn get_read_account(&self, name: Option<&str>) -> Result<Value> {
-        let (name, config, _) = self.select(name).await?;
-        let mut result = normalized(&name, &config);
-        if !read_ready(&result) {
-            return Err(invalid_account());
-        }
-        result.as_object_mut().unwrap().remove("proxy");
-        Ok(result)
-    }
-
-    pub async fn get_account(&self, name: Option<&str>, require_posting: bool) -> Result<Value> {
-        let (name, config, _) = self.select(name).await?;
-        let mut result = self.inspect(&name, &config).await;
-        if result["readConfigured"] != true {
-            return Err(invalid_account());
-        }
-        if require_posting && result["postConfigured"] != true {
-            return Err(error(
-                "POSTING_UNAVAILABLE",
-                "Posting needs a valid proxy and a matching v2 cookie.",
-            ));
-        }
-        result.as_object_mut().unwrap().retain(|key, _| {
-            ["account", "userName", "apiKey", "proxy", "loginCookies"].contains(&key.as_str())
-        });
-        Ok(result)
-    }
-
-    pub async fn get_login_credentials(&self, name: Option<&str>) -> Result<Value> {
-        let (name, config, _) = self.select(name).await?;
-        let mut result = normalized(&name, &config);
-        if !valid_totp(&config["totp_secret"]) {
-            return Err(error(
-                "LOGIN_CREDENTIALS_INVALID",
-                "Set totp_secret to the Base32 2FA secret, not to an authentication code.",
-            ));
-        }
-        if !login_ready(&config, &result) {
-            return Err(error(
-                "LOGIN_UNAVAILABLE",
-                "Logging in needs an API key, a user name, a proxy, an email address and a password.",
-            ));
-        }
-        result["email"] = config["email"].clone();
-        result["password"] = config["password"].clone();
-        if nonempty(&config["totp_secret"]) {
-            result["totpSecret"] = config["totp_secret"].clone();
-        }
-        Ok(result)
-    }
-
-    /// 拒否記録の伏字に使う設定由来の値（送信前に取り、`Recorder` が持つ）と、記録用のプロキシ方式を返す（値は応答・記録へ出さない）。
-    /// 選んだプロファイルの全文字列、`plumivox.managed_proxy` の文字列、プロキシURLの利用者名・
-    /// パスワード（%デコード後も）とホスト、Cookie JSON の8文字以上の各値。
-    /// 設定を読めなければ None（伏字が足りない状態で記録しない）。
-    pub(crate) async fn rejection_redaction(
-        &self,
-        name: &str,
-        cookie: &str,
-    ) -> Option<(Vec<String>, &'static str)> {
-        let (_, config, secrets) = self.select(Some(name)).await.ok()?;
-        let mut values = Vec::new();
-        collect_strings(&config, 1, &mut values);
-        collect_strings(&secrets["plumivox"]["managed_proxy"], 1, &mut values);
-        if let Some(url) = config["proxy"]
-            .as_str()
-            .and_then(|proxy| url::Url::parse(proxy).ok())
-        {
-            for part in [url.username(), url.password().unwrap_or("")] {
-                values.push(part.to_owned());
-                values.push(percent_decode(part));
-            }
-            values.extend(url.host_str().map(str::to_owned));
-        }
-        collect_strings(&cookie_json(cookie), 8, &mut values);
-        let mode = match config.get("proxy_mode").filter(|v| !v.is_null()) {
-            None => "external",
-            Some(v) if v == "external" => "external",
-            Some(v) if v == "managed" => "managed",
-            _ => "invalid",
-        };
-        Some((values, mode))
-    }
-
-    pub async fn get_proxy_configuration(
-        &self,
-        name: Option<&str>,
-        expected_proxy: Option<&str>,
-    ) -> Result<Value> {
-        let (_, config, secrets) = self.select(name).await?;
-        let mode = config
-            .get("proxy_mode")
-            .filter(|v| !v.is_null())
-            .cloned()
-            .unwrap_or(json!("external"));
-        if mode != "external" && mode != "managed" {
-            return Err(error(
-                "PROXY_CONFIG",
-                "Set proxy_mode to external or managed.",
-            ));
-        }
-        if expected_proxy.is_some_and(|expected| config["proxy"].as_str() != Some(expected)) {
-            return Err(error(
-                "AUTH_CONFIG_CHANGED",
-                "The proxy settings changed while preparing the connection. Run again.",
-            ));
-        }
-        if mode == "external" {
-            return Ok(Value::Null);
-        }
-        let relay = &secrets["plumivox"]["managed_proxy"];
-        let port = |key: &str, fallback: u64, minimum: u64| -> Option<u64> {
-            if relay.get(key).is_none() {
-                Some(fallback)
-            } else {
-                relay[key].as_u64().filter(|p| *p >= minimum && *p <= 65535)
-            }
-        };
-        let ssh_port = if relay["ssh_port"].is_null() {
-            Some(22)
-        } else {
-            port("ssh_port", 22, 1)
-        };
-        let local_port = port("local_port", 43128, 1024);
-        let remote_port = port("remote_port", 43129, 1024);
-        if !relay.is_object()
-            || !valid_proxy(&config["proxy"])
-            || !matches(&SSH_HOST, &relay["ssh_host"])
-            || !matches(&SSH_USER, &relay["ssh_user"])
-            || !nonempty(&relay["private_key_file"])
-            || !relay["private_key_file"].as_str().is_some_and(|p| {
-                PathBuf::from(p).is_absolute() && !p.chars().any(|c| c <= '\u{1f}')
-            })
-            || !matches(&HOST_KEY, &relay["host_key_sha256"])
-            || ssh_port.is_none()
-            || local_port.is_none()
-            || remote_port.is_none()
-        {
-            return Err(error(
-                "PROXY_CONFIG",
-                "Set the host, SSH user, private key file, host key fingerprint and valid ports in Plumivox's relay settings.",
-            ));
-        }
-        let proxy = url::Url::parse(config["proxy"].as_str().unwrap()).unwrap();
-        if proxy.host_str() != relay["ssh_host"].as_str()
-            || proxy.port().is_none()
-            || proxy.path() != "/"
-            || proxy.query().is_some()
-            || proxy.username().is_empty()
-            || proxy.password().is_none_or(str::is_empty)
-        {
-            return Err(error(
-                "PROXY_CONFIG",
-                "In managed mode, set proxy to an authenticated public proxy on the same host as the SSH destination.",
-            ));
-        }
-        crate::proxy::normalize_proxy_config(
-            &json!({"sshHost":relay["ssh_host"],"sshPort":ssh_port.unwrap(),
-            "sshUser":relay["ssh_user"],"privateKeyFile":relay["private_key_file"],"hostKeySha256":relay["host_key_sha256"],
-            "localPort":local_port.unwrap(),"remotePort":remote_port.unwrap()}),
-        )
-    }
-
-    pub async fn lock_session(&self, name: Option<&str>) -> Result<(Value, SessionLease)> {
-        let (name, config, _) = self.select(name).await?;
-        let account = normalized(&name, &config);
-        if !read_ready(&account) {
-            return Err(invalid_account());
-        }
-        let account = json!({"account": name,"userName":account["userName"]});
-        let lease = self.sessions.lock(&account).await?;
-        Ok((account, lease))
-    }
-
-    pub async fn prepare_session_storage(&self, name: Option<&str>) -> Result<()> {
-        let credentials = self.get_login_credentials(name).await?;
-        self.sessions.prepare(&credentials).await
-    }
-
-    pub async fn save_session(
-        &self,
-        name: Option<&str>,
-        cookie: &str,
-        expected_account: &Value,
-        lease: &SessionLease,
-        cancel: CancellationToken,
-    ) -> Result<Value> {
-        let credentials = self
-            .get_login_credentials(name)
-            .await
-            .map_err(|_| changed())?;
-        if ["account", "userName", "apiKey", "proxy"]
-            .iter()
-            .any(|key| credentials[*key] != expected_account[*key])
-        {
-            return Err(changed());
-        }
-        self.sessions
-            .save(&credentials, cookie, lease, cancel)
-            .await
     }
 }

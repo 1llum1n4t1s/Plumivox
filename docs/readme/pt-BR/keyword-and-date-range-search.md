@@ -1,10 +1,10 @@
-# Busca por palavra-chave e período
+# Pesquisa por palavra-chave e intervalo de datas
 
-Você pode pedir, por exemplo, "busque em todo o X posts sobre reconhecimento de voz de 1º a 7 de outubro" ou "busque com as mesmas condições entre as contas seguidas por blog_posting". A filtragem é feita no lado da API, e são retornados o texto, o autor, a data e hora e a URL dos posts. Não é feita busca semântica.
+Você pode pedir «pesquise em todo o X publicações sobre reconhecimento de voz de 1 a 7 de outubro» ou «pesquise nas contas que sigo com as mesmas condições». `search_tweets` usa a página de pesquisa do X (aba mais recentes) no perfil dedicado do Chrome com login feito e retorna o texto, o autor, a data e a hora e a URL de cada publicação. Nenhuma pesquisa semântica é realizada.
 
-O `scope` de `search_tweets` é `all` (padrão, busca pública em todo o X) ou `following` (contas seguidas pela conta indicada). `keyword` é obrigatório, e o termo, sem os espaços no início e no fim, é buscado como frase. Mesmo que inclua `OR` ou `from:`, eles não são tratados como operadores de busca. Termos com aspas, barras invertidas ou caracteres de controle são recusados.
+`scope` é `all` (padrão, publicações em todo o X) ou `following` (o filtro «pessoas que você segue» da pesquisa do X). `keyword` é obrigatório e é pesquisado como uma frase entre aspas; incluir `OR` ou `from:` não os transforma em operadores de pesquisa.
 
-`startTime` e `endTime` são opcionais e são data e hora em ISO 8601, com precisão de segundos e fuso horário. A busca cobre o período que inclui o início e exclui o fim. Não se indica apenas a data; o Codex converte a data e o fuso horário pedidos em data e hora. Por exemplo, de 1º a 7 de outubro no horário do Japão, as condições são as seguintes.
+`startTime` e `endTime` são opcionais e são data e hora ISO 8601 com fuso horário, com precisão de segundos. O período inclui o início e exclui o fim. Não especifique apenas datas; converta as datas e o fuso horário solicitados em data e hora. Por exemplo, de 1 a 7 de outubro no horário do Japão:
 
 ```json
 {
@@ -16,8 +16,6 @@ O `scope` de `search_tweets` é `all` (padrão, busca pública em todo o X) ou `
 }
 ```
 
-A busca obtém os posts a partir dos mais recentes. Passando `nextCursor` para o `cursor` da próxima chamada, obtém-se a continuação com as mesmas condições. Para mudar a conta, o alvo, a palavra-chave, o período ou o limite de contas seguidas, remova o cursor e inicie uma nova busca. Se a chave de API for trocada, os cursors de busca existentes também não poderão ser usados.
+Uma chamada rola os resultados algumas vezes e retorna até `limit` publicações (padrão 20, no máximo 50) com `coverage`, conforme descrito em [leitura do feed de Seguindo](following-feed-coverage.md). Para continuar, passe o mesmo `scope`, `keyword` e período junto com `nextCursor` como `cursor`; a pesquisa é reaberta para a parte anterior do período. Para alterar a conta, o escopo, a palavra-chave ou o período, descarte o cursor e inicie uma nova pesquisa. A cobertura de todas as publicações do período não é garantida.
 
-`following` aceita `maxAccounts` (20 a 200, padrão 100) e `followingCursor`. Passando `coverage.followingNextCursor`, o próximo trecho da lista de contas seguidas é buscado com as mesmas condições. Ele não pode ser indicado ao mesmo tempo que o `cursor` da busca de posts. Com `all`, esses dois argumentos não são indicados. Os cursors do `get_following_feed` existente e os da busca não são intercambiáveis. Cursors de busca entre contas seguidas de versões antigas que contêm um cursor de feed antigo sem assinatura também não podem ser usados; remova o cursor e busque novamente.
-
-A busca em todo o X faz 1 requisição de API por página, e a busca entre contas seguidas faz, como o feed existente, no máximo 6 (100 contas) / 11 (200 contas) requisições de API. Não há garantia de cobertura de posts protegidos nem de todos os posts do período buscado, e a abrangência obtida é retornada em `coverage`. Os operadores de período são convertidos para UTC conforme a [explicação do TwitterAPI.io](https://twitterapi.io/blog/search-a-tweet).
+Os argumentos `maxAccounts` e `followingCursor` não existem mais. Os erros são os mesmos da leitura: `SESSION_REQUIRED`, `ACCOUNT_MISMATCH`, `RATE_LIMITED` e `BROWSER_UNEXPECTED_SCREEN`.

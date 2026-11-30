@@ -1,6 +1,9 @@
-# 需求
+# 系統需求
 
-- Windows x64 或 Apple Silicon Mac（macOS ARM64）。MCP 本體是以 Rust 打造的原生執行檔，不需要安裝 Node.js 或 Rust。
-- Windows 與 macOS 的初始設定使用隨附的執行檔，不需要 PowerShell 7 (`pwsh`)。
-- TwitterAPI.io 的 API 金鑰。使用 API 會產生該服務的按量計費。
-- 發文需要目標帳號的 v2 登入 Cookie 與 Proxy。除了既有的外部 Proxy，在 Windows 與 macOS 上還可讓多個聊天共用 Plumivox 內的住宅網路出口與 SSH 中繼。公開中繼伺服器需要進行首次準備。
+- Windows x64 或 Apple Silicon Mac（macOS ARM64）。MCP 伺服器本身是以 Rust 撰寫的原生執行檔，因此不需要安裝 Node.js 或 Rust。
+- Google Chrome。它是唯一支援的瀏覽器（沒有它，呼叫會以 `BROWSER_UNAVAILABLE` 失敗）。Plumivox 為每個帳號使用獨立的資料夾（專屬設定檔），因此不會動到你日常使用的 Chrome 登入狀態與擴充功能。
+- Claude Code 或 Codex，作為 MCP 用戶端。
+- 一個可以登入的 X 帳號。登入由你自己在 `plumivox --login` 開啟的 Chrome 視窗中完成。
+- Windows 與 macOS 上的初始設定使用隨附的執行檔。不需要 PowerShell 7（`pwsh`）。
+
+Plumivox 不需要、不保存、也不會索取你的 X 密碼、驗證碼或 Cookie，也不需要 API 金鑰、第三方 API 合約、伺服器或代理伺服器。讀取與發文在背景的 Chrome（無視窗）中執行，完成後即關閉。

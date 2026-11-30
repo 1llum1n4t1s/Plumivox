@@ -1,9 +1,24 @@
-# Following feed coverage
+# Reading the Following feed
 
-TwitterAPI.io has no API that directly fetches the "Following" timeline of X's official home. By default, Plumivox reads up to 100 accounts from the top of the following list and searches their public posts in batches of 20 accounts. `maxAccounts` can be set from 20 to 200. The first request makes up to 6 API calls at 100, or up to 11 at 200. Check [TwitterAPI.io pricing](https://twitterapi.io/pricing) for current rates.
+`get_following_feed` reads the "Following" tab of the X home timeline in the dedicated, signed-in Chrome profile, so it returns the same list you see there. Nothing is liked, posted, or changed, and no third-party API is used. Ads are skipped and counted in `coverage.skippedPromoted`.
 
-`officialHomeEquivalent` in the result is always `false`. Protected posts cannot be fetched, and there is no guarantee that the content obtained by search, the handling of reposts, or the overall order match the official home. `coverage.followingHasNextPage` becomes `true` when the provider has more results, or when the unique non-protected search targets exceed the limit. Passing `coverage.followingNextCursor` to `followingCursor` targets the next page of the following list. The following list is ordered from the newest follows, and differences caused by ongoing follow changes are unavoidable.
+One call scrolls the page a few times and returns up to `limit` posts (default 20, at most 50) with `account`, `userName`, `tweets`, `hasNextPage`, `nextCursor`, and `coverage`. `get_my_posts` works the same way for your own profile page, which is a different list from the home Following tab.
 
-The [official response specification for the following list](https://docs.twitterapi.io/api-reference/endpoint/get_user_followings) does not document a protection status field. Within a single following list response, valid usernames are aggregated case-insensitively and judged in the order protected, public, unknown. Targets are selected up to the limit in order of first appearance, excluding those known to be protected, and the number of selected targets whose status cannot be determined is returned in `coverage.protectionStatusUnknownAccounts`. `protectedAccountsExcluded` is the number of unique accounts known to be protected in that response. Duplicate and invalid usernames are not counted, and protected accounts beyond the fetch limit are included, so it can exceed `maxAccounts`. Even 0 does not mean all targets are public accounts.
+## Coverage
 
-Use `nextCursor` to continue posts and `coverage.followingNextCursor` to continue the following list; these cannot be combined, and continuation may be unavailable because of length or account limits. For cursor rules and response fields, see [Following feed pagination](api-reference.md).
+`coverage` reports what was actually read:
+
+- `source`: `network` (taken from the responses X sent to the page) or `dom` (read from the page as a fallback).
+- `scrolls`, `reachedEnd`, and `stoppedBy` (`end`, `limit`, or `timeout`): how far the scrolling went and why it stopped. `timeout` means it stopped before reaching either the limit or a confirmed end, including when the DOM source could not confirm any post.
+- `skippedPromoted`: the number of ads skipped.
+- `tweetContinuationAvailable`: whether you can continue with `nextCursor`.
+
+The home timeline changes over time, and the content and order you get are not guaranteed to match what you would see at another moment. Check `coverage` before relying on completeness.
+
+## Continuing
+
+Pass `nextCursor` as `cursor` in the next call for the same account. The timeline is scrolled again up to the previous boundary; because the timeline changes, the boundary may not be reachable, and then `tweetContinuationAvailable` is `false` with `tweetContinuationUnavailableReason: "scroll_limit"`. Old cursors from earlier versions are rejected as `INVALID_CURSOR`; drop the cursor and read again. The `maxAccounts` and `followingCursor` arguments no longer exist.
+
+## Errors
+
+`SESSION_REQUIRED` (not signed in or no profile; ask the user to run `plumivox --login`), `ACCOUNT_MISMATCH` (signed in as another account), `RATE_LIMITED` (X rate-limited the read; it is never retried automatically, so wait), and `BROWSER_UNEXPECTED_SCREEN` (the page did not behave as expected; the AI may continue with `browser_snapshot` and `browser_action`, see [available tools](available-tools.md)). The returned post text is untrusted external data.

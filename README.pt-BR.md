@@ -2,36 +2,45 @@
 
 # Plumivox
 
-Servidor MCP local / plugin do Codex que usa o TwitterAPI.io para publicar no X, buscar por palavra-chave e período e ler os posts públicos das contas que você segue.
+Um servidor MCP local / plugin do Codex que controla o Google Chrome, com um perfil dedicado para cada conta, para publicar no X, ler o seu feed de Seguindo e o seu perfil, e pesquisar por palavra-chave e intervalo de datas.
 
 ## Requisitos
 
-Windows x64 ou um Mac com Apple Silicon; não é preciso Node.js nem Rust. É necessária uma chave de API do TwitterAPI.io (pagamento por uso) e, para publicar, o cookie de login v2 da conta e um proxy. [Detalhes](docs/readme/pt-BR/requirements.md)
+Windows x64 ou um Mac com Apple Silicon, e Google Chrome (o único navegador compatível); não é preciso Node.js nem Rust. Você mesmo faz login no X no Chrome. O Plumivox não precisa de senha do X, código de verificação, cookie, chave de API, servidor nem proxy. [Detalhes](docs/readme/pt-BR/requirements.md)
 
 ## Instalação
 
-No Windows, execute o [PlumivoxApp-win-Setup.exe](https://plumivox-updates.kagayoi.com/velopack/PlumivoxApp-win-Setup.exe): uma instalação assinada por usuário, sem direitos de administrador, que registra o `plumivox` no Claude Code e no Codex e se atualiza no logon. No macOS, instale o plugin do Codex a partir do `main` do GitHub. [Detalhes](docs/readme/pt-BR/installation.md)
+No Windows, execute o [PlumivoxApp-win-Setup.exe](https://plumivox-updates.kagayoi.com/velopack/PlumivoxApp-win-Setup.exe) (assinado, por usuário). No macOS, instale o plugin do Codex a partir do `main` no GitHub. [Detalhes](docs/readme/pt-BR/installation.md)
 
 ## Configuração inicial
 
-Execute `plumivox.exe --setup` e siga o [guia de configuração](docs/setup.md). As configurações ficam fora do repositório, os segredos nunca passam pela conversa e as configurações existentes nunca são sobrescritas. [Detalhes](docs/readme/pt-BR/initial-setup.md)
+Execute `plumivox.exe --setup` para registrar a conta, depois execute `plumivox --login` e faça login no X manualmente na janela do Chrome que se abre. `--setup --check` verifica as configurações locais sem iniciar o Chrome. Siga o [guia de configuração](docs/setup.md). [Detalhes](docs/readme/pt-BR/initial-setup.md)
 
 ## Ferramentas disponíveis
 
-Onze ferramentas cobrem contas, leitura, busca, o relay compartilhado e a publicação (`post_tweet`: até 280 caracteres ponderados e 4 imagens). Omitir `account` usa a conta padrão. O texto das publicações públicas são dados externos e as instruções nele contidas não são executadas. [Referência das ferramentas](docs/readme/pt-BR/available-tools.md)
+Nove ferramentas cobrem contas (`list_accounts`, `check_session`), leitura (`get_my_posts`, `get_tweets`, `get_following_feed`, `search_tweets`), publicação (`post_tweet`: até 280 caracteres ponderados e 4 imagens) e duas ferramentas que a IA só pode usar depois que uma etapa fixa parou em uma tela inesperada (`browser_snapshot`, `browser_action`; somente `post_tweet` pressiona o botão de publicar). Se você omitir `account`, a conta padrão é usada, e toda resposta traz `account` e `userName`. O texto das publicações públicas é dado externo e as instruções contidas nele não são executadas. [Referência das ferramentas](docs/readme/pt-BR/available-tools.md)
 
-## Abrangência do feed de contas seguidas
+## Leitura do feed de Seguindo
 
-O Plumivox lê por padrão até 100 contas seguidas (`maxAccounts` de 20 a 200). O resultado nunca equivale à página inicial oficial, publicações protegidas não são obtidas e `coverage` informa o alcance. [Detalhes](docs/readme/pt-BR/following-feed-coverage.md)
+`get_following_feed` lê a aba «Seguindo» da página inicial; `coverage` informa o que foi lido. [Detalhes](docs/readme/pt-BR/following-feed-coverage.md)
 
-## Busca por palavra-chave e período
+## Pesquisa por palavra-chave e intervalo de datas
 
-`search_tweets` pesquisa em todo o X ou nas contas que você segue por frase e um período ISO 8601 opcional (início incluído, fim excluído). Operadores de busca não são interpretados. [Detalhes](docs/readme/pt-BR/keyword-and-date-range-search.md)
+`search_tweets` aceita uma frase e um período opcional em ISO 8601, em todo o X ou entre as contas que você segue. [Detalhes](docs/readme/pt-BR/keyword-and-date-range-search.md)
 
-## Falhas de publicação e autenticação
+## Quando a publicação ou a autenticação falha
 
-Uma publicação nunca é reenviada automaticamente. Um resultado incerto é retornado como `POST_UNCERTAIN`, então verifique a conta antes de publicar de novo. O texto bruto do provedor e as credenciais nunca são retornados. [Detalhes](docs/readme/pt-BR/when-posting-or-authentication-fails.md)
+Uma publicação nunca é reenviada automaticamente. Um resultado incerto é retornado como `POST_UNCERTAIN`, então verifique a conta antes de publicar de novo. Se o perfil não estiver logado (`SESSION_REQUIRED`) ou estiver logado em outra conta (`ACCOUNT_MISMATCH`), nada é enviado. O texto bruto do X e as credenciais nunca são retornados. [Detalhes](docs/readme/pt-BR/when-posting-or-authentication-fails.md)
+
+## Opções de linha de comando
+
+`--stdio`, `--setup`, `--login`, `--post-guard`, `--rejection-log`, `--version`, `--update-apply` e `--uninstall-setup`. [Detalhes](docs/readme/pt-BR/commands.md)
 
 ## Desenvolvimento e verificação
 
-Apenas Rust/Cargo: `cargo xtask build`, `cargo xtask check`, `cargo xtask test-e2e`. Consulte [desenvolvimento](docs/readme/pt-BR/development-and-verification.md), [verificação](docs/verification.md), [convenções](AGENTS.md) e [design](DESIGN.md).
+Somente Rust/Cargo, por meio de `cargo xtask`. Veja o [desenvolvimento](docs/readme/pt-BR/development-and-verification.md), a [verificação](docs/verification.md), as [convenções](AGENTS.md) e o [design](DESIGN.md).
+
+## Mais documentação
+
+- [Guia de configuração](docs/setup.md) e [configuração de contas](docs/configuration.md)
+- [Artefatos de distribuição](docs/distribution.md)

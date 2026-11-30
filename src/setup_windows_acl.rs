@@ -146,29 +146,6 @@ pub(super) fn apply(file: &File, directory: bool) -> Result<()> {
     verify(file, directory, true, true)
 }
 
-pub(super) fn open(path: &Path, directory: bool, apply_acl: bool, private: bool) -> Result<File> {
-    path_ok(path)?;
-    let mut options = OpenOptions::new();
-    options
-        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES | if apply_acl { WRITE_DAC } else { 0 })
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(
-            FILE_FLAG_OPEN_REPARSE_POINT
-                | if directory {
-                    FILE_FLAG_BACKUP_SEMANTICS
-                } else {
-                    0
-                },
-        );
-    let file = options.open(path).map_err(|_| fail("ACL_UNSAFE"))?;
-    if apply_acl {
-        apply(&file, directory)?;
-    } else {
-        verify(&file, directory, private, false)?;
-    }
-    Ok(file)
-}
-
 // 祖先を上から順に削除共有なしで保持し、後続のパス操作中の改名・差替えを防ぐ。
 pub(super) fn guard_parent(path: &Path, create: bool) -> Result<Vec<File>> {
     path_ok(path)?;

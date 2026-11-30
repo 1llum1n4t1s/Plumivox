@@ -1,10 +1,10 @@
-# 关键词与时间段搜索
+# 关键词和日期范围搜索
 
-可以提出“在整个 X 中搜索 10 月 1 日至 7 日关于语音识别的帖子”“在 blog_posting 的关注账号中按相同条件搜索”这样的请求。搜索在 API 端进行筛选，返回帖子的正文、作者、时间和 URL。不进行语义搜索。
+你可以说“在整个 X 中搜索 10 月 1 日到 7 日关于语音识别的帖子”，或“用同样的条件搜索我关注的账号”。`search_tweets` 在已登录的专用 Chrome 配置文件中使用 X 的搜索页面（“最新”标签页），并返回每条帖子的正文、作者、日期和时间以及 URL。不执行语义搜索。
 
-`search_tweets` 的 `scope` 为 `all`（默认，整个 X 的公开搜索）或 `following`（指定账号的关注对象）。`keyword` 为必填项，去除首尾空白后的词句作为短语进行搜索。即使包含 `OR` 或 `from:`，也不会当作搜索运算符处理。包含引号、反斜杠或控制字符的词句会被拒绝。
+`scope` 为 `all`（默认，整个 X 的帖子）或 `following`（X 搜索中的“你关注的人”筛选）。`keyword` 为必填，并作为带引号的短语进行搜索；其中包含 `OR` 或 `from:` 并不会让它们成为搜索运算符。
 
-`startTime` 和 `endTime` 是可省略的、带时区的 ISO 8601 秒级时间。搜索包含开始、不包含结束的时间段。不能只指定日期，Codex 会根据请求中的日期和时区转换为时间。例如，日本时间 10 月 1 日至 7 日的条件如下。
+`startTime` 和 `endTime` 是可选的、带时区的 ISO 8601 日期时间，精度为秒。该时间段包含起点而不包含终点。不要只指定日期；请把所要求的日期和时区换算成日期时间。例如，日本时间的 10 月 1 日到 7 日为：
 
 ```json
 {
@@ -16,8 +16,6 @@
 }
 ```
 
-搜索从最新的帖子开始获取。把 `nextCursor` 传给下一次调用的 `cursor`，即可按相同条件获取后续内容。更改账号、对象、关键词、时间段或关注对象上限时，请去掉 cursor 开始新的搜索。更换 API 密钥后，现有的搜索 cursor 也无法使用。
+一次调用会把结果滚动几次，并返回最多 `limit` 条帖子（默认 20，最多 50）以及 `coverage`，详见[读取“正在关注”信息流](following-feed-coverage.md)。要继续，请传入相同的 `scope`、`keyword` 和时间段，并把 `nextCursor` 作为 `cursor`；搜索会针对该时间段中更早的部分重新打开。若要更改账号、范围、关键词或时间段，请丢弃游标并开始新的搜索。不保证覆盖该时间段内的每一条帖子。
 
-`following` 可以使用 `maxAccounts`（20〜200，默认 100）和 `followingCursor`。传入 `coverage.followingNextCursor` 时，会按相同条件搜索下一批关注列表。不能与帖子搜索的 `cursor` 同时指定。`all` 不指定这两个参数。现有的 `get_following_feed` 与搜索的 cursor 不能互相使用。内含旧版无签名动态 cursor 的旧版关注对象搜索 cursor 也无法使用，请去掉 cursor 重新搜索。
-
-整个 X 的搜索每页 1 次 API 请求，关注对象搜索与现有动态相同，最多 6 次（100 人）／11 次（200 人）。不保证覆盖受保护的帖子或搜索时间段内的全部帖子，获取范围在 `coverage` 中返回。时间段的运算符按照 [TwitterAPI.io 的说明](https://twitterapi.io/blog/search-a-tweet)转换为 UTC。
+`maxAccounts` 和 `followingCursor` 参数已不再存在。错误与读取时相同：`SESSION_REQUIRED`、`ACCOUNT_MISMATCH`、`RATE_LIMITED` 和 `BROWSER_UNEXPECTED_SCREEN`。

@@ -1,0 +1,333 @@
+//! タイムライン応答（GraphQL の JSON）からの投稿の抜き出し（純粋関数。通信もブラウザも使わない）。
+//!
+//! 操作名ごとの JSON の形には依らず、`__typename:"Tweet"` を持つオブジェクトを構造走査で拾う。
+//! 広告（`promotedMetadata`・`entryId` が `promoted` で始まる項目）は数えて除き、
+//! ボトムの cursor（`cursorType:"Bottom"`）も取り出す。返す本文は信頼できない外部データ。
+
+use std::cmp::Ordering;
+
+use serde_json::{Value, json};
+
+/// 検索（`search_tweets`）
+pub const SEARCH_OPERATIONS: &[&str] = &["SearchTimeline"];
+/// プロフィール（`get_my_posts`）
+pub const PROFILE_OPERATIONS: &[&str] = &[
+    "UserTweets",
+    "UserOriginalsTimeline",
+    "UserTweetsAndReplies",
+];
+/// 投稿の詳細（`get_tweets`）
+pub const DETAIL_OPERATIONS: &[&str] = &["TweetDetail", "TweetResultByRestId"];
+/// ホームの「フォロー中」（`get_following_feed`）
+pub const FOLLOWING_OPERATIONS: &[&str] = &["HomeLatestTimeline"];
+
+/// 走査の深さの上限（壊れた・悪意のある入れ子で溢れないように）
+const MAX_DEPTH: usize = 96;
+/// 投稿 ID の最大桁数（既存の検証と同じ）
+const MAX_ID_DIGITS: usize = 30;
+
+/// 投稿者
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Author {
+    pub id: Option<String>,
+    pub user_name: Option<String>,
+    pub name: Option<String>,
+}
+
+/// 投稿 1 件（出力の欄は従来の `normalize` と同じ）。取れなかった欄は `None`・`false`・空のまま
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Post {
+    pub id: String,
+    pub text: String,
+    pub created_at: Option<String>,
+    pub author: Option<Author>,
+    pub is_reply: bool,
+    pub is_retweet: bool,
+    pub is_quote: bool,
+}
+
+impl Post {
+    /// 出力の JSON（`id`・`url`・`text`・`createdAt`・`author`・`isReply`・`isRetweet`・`isQuote`）
+    pub fn to_json(&self) -> Value {
+        let author = self
+            .author
+            .as_ref()
+            .map(|a| json!({"id": a.id, "userName": a.user_name, "name": a.name}));
+        json!({
+            "id": self.id,
+            "url": format!("https://x.com/i/status/{}", self.id),
+            "text": self.text,
+            "createdAt": self.created_at,
+            "author": author,
+            "isReply": self.is_reply,
+            "isRetweet": self.is_retweet,
+            "isQuote": self.is_quote,
+        })
+    }
+}
+
+/// 応答の本文の形（X の本文・メッセージは見ず、形だけを分ける）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Shape {
+    /// タイムラインの `instructions` か投稿が見つかった（0 件でも正しい形）
+    Timeline,
+    /// `errors` だけで、タイムラインが無い
+    ErrorsOnly,
+    /// どちらでもない（形が認識できない）
+    #[default]
+    Unrecognized,
+}
+
+/// 1 つの応答から抜き出した結果
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Extracted {
+    /// 本文の形
+    pub shape: Shape,
+    /// `instructions`（配列）が見つかった
+    has_instructions: bool,
+    /// 紙面の順（広告を除く。重複の除去は呼び出し側）
+    pub posts: Vec<Post>,
+    /// 除いた広告の項目数
+    pub skipped_promoted: usize,
+    /// `cursorType:"Bottom"` の値（無ければ `None`）
+    pub bottom_cursor: Option<String>,
+}
+
+/// 応答の JSON から投稿・広告数・ボトムの cursor を抜き出す
+pub fn extract(root: &Value) -> Extracted {
+    let mut out = Extracted::default();
+    walk(root, &mut out, 0);
+    let has_errors = root["errors"].as_array().is_some_and(|e| !e.is_empty());
+    out.shape = if out.has_instructions || !out.posts.is_empty() || out.skipped_promoted > 0 {
+        Shape::Timeline
+    } else if has_errors {
+        Shape::ErrorsOnly
+    } else {
+        Shape::Unrecognized
+    };
+    out
+}
+
+/// 投稿 ID（数字だけの文字列）どうしの大小。桁数、同じ桁数なら辞書順
+pub fn compare_ids(a: &str, b: &str) -> Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+/// 投稿 ID として使える文字列か（数字だけ・1〜30桁）
+pub fn is_post_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_ID_DIGITS && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// X の日時（`Wed Oct 10 20:19:24 +0000 2018`）をエポック秒にする
+pub fn parse_created_at(s: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_str(s, "%a %b %d %H:%M:%S %z %Y")
+        .ok()
+        .map(|t| t.timestamp())
+}
+
+fn walk(v: &Value, out: &mut Extracted, depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    match v {
+        Value::Array(items) => items.iter().for_each(|i| walk(i, out, depth + 1)),
+        Value::Object(map) => {
+            if is_promoted(v) {
+                if contains_tweet(v, 0) {
+                    out.skipped_promoted += 1;
+                }
+                return;
+            }
+            if let Some(post) = tweet_from(v) {
+                out.posts.push(post);
+                return;
+            }
+            if map.get("instructions").is_some_and(Value::is_array) {
+                out.has_instructions = true;
+            }
+            if out.bottom_cursor.is_none() {
+                out.bottom_cursor = bottom_cursor(v);
+            }
+            map.values().for_each(|c| walk(c, out, depth + 1));
+        }
+        _ => {}
+    }
+}
+
+fn is_promoted(v: &Value) -> bool {
+    v.get("promotedMetadata").is_some_and(|m| !m.is_null())
+        || v.get("entryId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.starts_with("promoted"))
+}
+
+fn contains_tweet(v: &Value, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    match v {
+        Value::Array(items) => items.iter().any(|i| contains_tweet(i, depth + 1)),
+        Value::Object(map) => {
+            v["__typename"] == "Tweet" || map.values().any(|c| contains_tweet(c, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+fn bottom_cursor(v: &Value) -> Option<String> {
+    if v["cursorType"] != "Bottom" {
+        return None;
+    }
+    v["value"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// `TweetWithVisibilityResults` の包みを外して、`Tweet` を返す
+fn inner_tweet(result: &Value) -> Option<&Value> {
+    let tweet = if result["__typename"] == "TweetWithVisibilityResults" {
+        result.get("tweet")?
+    } else {
+        result
+    };
+    (tweet["__typename"] == "Tweet").then_some(tweet)
+}
+
+fn tweet_from(v: &Value) -> Option<Post> {
+    if v["__typename"] != "Tweet" {
+        return None;
+    }
+    let id = v["rest_id"].as_str().filter(|s| is_post_id(s))?;
+    let legacy = v.get("legacy").filter(|l| l.is_object())?;
+    let author = author_of(v);
+    let retweeted = legacy
+        .get("retweeted_status_result")
+        .and_then(|r| r.get("result"))
+        .and_then(inner_tweet);
+    let text = match retweeted {
+        Some(inner) => retweet_text(inner, v),
+        None => text_of(v),
+    };
+    Some(Post {
+        id: id.to_string(),
+        text,
+        created_at: legacy["created_at"].as_str().map(str::to_string),
+        author,
+        is_reply: legacy["in_reply_to_status_id_str"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        is_retweet: retweeted.is_some(),
+        is_quote: legacy["is_quote_status"] == true || v["quoted_status_result"].is_object(),
+    })
+}
+
+/// リポストは、省略された `RT @user: …` ではなく元の投稿の全文を使う
+fn retweet_text(inner: &Value, outer: &Value) -> String {
+    match author_of(inner).and_then(|a| a.user_name) {
+        Some(user) => format!("RT @{user}: {}", text_of(inner)),
+        None => text_of(outer),
+    }
+}
+
+/// 長文（note_tweet）があればその全文、無ければ `legacy.full_text`
+fn text_of(tweet: &Value) -> String {
+    tweet["note_tweet"]["note_tweet_results"]["result"]["text"]
+        .as_str()
+        .or_else(|| tweet["legacy"]["full_text"].as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn author_of(tweet: &Value) -> Option<Author> {
+    let user = tweet.get("core")?.get("user_results")?.get("result")?;
+    if !user.is_object() {
+        return None;
+    }
+    let pick = |key: &str| {
+        user["core"][key]
+            .as_str()
+            .or_else(|| user["legacy"][key].as_str())
+            .map(str::to_string)
+    };
+    let author = Author {
+        id: user["rest_id"].as_str().map(str::to_string),
+        user_name: pick("screen_name"),
+        name: pick("name"),
+    };
+    (author != Author::default()).then_some(author)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SEARCH: &str = include_str!("testdata/search_timeline.json");
+
+    fn extracted() -> Extracted {
+        extract(&serde_json::from_str::<Value>(SEARCH).unwrap())
+    }
+
+    #[test]
+    fn extracts_posts_in_page_order_without_ads_or_nested_tweets() {
+        let e = extracted();
+        let ids: Vec<&str> = e.posts.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["1002", "1001", "1000", "999"]);
+        assert_eq!(e.skipped_promoted, 1);
+        assert_eq!(e.bottom_cursor.as_deref(), Some("bottom-token"));
+    }
+
+    #[test]
+    fn long_post_uses_note_tweet_and_new_user_layout() {
+        let p = &extracted().posts[0];
+        assert_eq!(p.text, "full long text from note tweet");
+        let a = p.author.as_ref().unwrap();
+        assert_eq!(a.user_name.as_deref(), Some("alice_example"));
+        assert_eq!(a.name.as_deref(), Some("Alice Example"));
+        assert_eq!(a.id.as_deref(), Some("501"));
+        assert_eq!(
+            p.created_at.as_deref(),
+            Some("Wed Oct 10 20:19:24 +0000 2018")
+        );
+    }
+
+    #[test]
+    fn visibility_wrapper_reply_and_quote_flags() {
+        let p = &extracted().posts[1];
+        assert_eq!(p.id, "1001");
+        assert!(p.is_reply && p.is_quote && !p.is_retweet);
+        assert_eq!(
+            p.author.as_ref().unwrap().user_name.as_deref(),
+            Some("bob_example")
+        );
+    }
+
+    #[test]
+    fn retweet_takes_the_original_full_text() {
+        let p = &extracted().posts[2];
+        assert!(p.is_retweet);
+        assert_eq!(p.text, "RT @carol_example: original full text");
+    }
+
+    #[test]
+    fn output_json_keeps_the_existing_fields() {
+        let v = extracted().posts[3].to_json();
+        assert_eq!(v["url"], "https://x.com/i/status/999");
+        assert_eq!(v["author"], Value::Null);
+        assert_eq!(v["createdAt"], Value::Null);
+        assert_eq!(v["isReply"], false);
+    }
+
+    #[test]
+    fn id_helpers() {
+        assert_eq!(compare_ids("99", "100"), Ordering::Less);
+        assert_eq!(compare_ids("100", "100"), Ordering::Equal);
+        assert!(is_post_id("123") && !is_post_id("") && !is_post_id("12a"));
+        assert!(!is_post_id(&"1".repeat(31)));
+        assert_eq!(
+            parse_created_at("Wed Oct 10 20:19:24 +0000 2018"),
+            Some(1539202764)
+        );
+        assert_eq!(parse_created_at("garbage"), None);
+    }
+}

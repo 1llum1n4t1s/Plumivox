@@ -1,6 +1,8 @@
 # 配布成果物の保存と取得
 
-開発用の配布CIはWindows x64、macOS ARM64（Apple Silicon）、Linux x86_64・aarch64の静的リンクVPSインストーラーをCloudflare R2へ保存します。OSごとのビルド・検証結果を配布準備へ渡すための保管先です。WindowsのSetup版は別の公開バケットから配信し（[Setup（Velopack）の配信](#setupvelopackの配信)）、プラグイン版はGitHubの最新`main`に同梱した`dist`から起動し、VPSインストーラーは同梱した`setup/vps`の実行物を使います。R2の資格情報、Rust、Node.js、Wrangler、起動時ダウンロードは要求しません。
+開発用の配布CIはWindows x64とmacOS ARM64（Apple Silicon）の実行ファイルをCloudflare R2へ保存します。OSごとのビルド・検証結果を配布準備へ渡すための保管先です。WindowsのSetup版は別の公開バケットから配信し（[Setup（Velopack）の配信](#setupvelopackの配信)）、プラグイン版はGitHubの最新`main`に同梱した`dist`から起動します。R2の資格情報、Rust、Node.js、Wrangler、起動時ダウンロードは要求しません。
+
+配布物は`plumivox`の実行ファイル（Windowsは`plumivox.exe`）とライセンス文書だけです。VPS用のインストーラー（`plumivox-vps-setup-*`・`setup/vps/`）は無くなりました。Plumivoxは、VPS・プロキシ・TwitterAPI.io・APIキーを使わなくなり、PCのChromeだけで動くためです。以前の版が保存したR2上の成果物や、利用者のPCにある旧設定・旧ファイルには触れません。今の`cargo xtask artifact-download`は`vps-linux-*`を受け付けないので、非公開R2に残る旧VPS成果物を取り出すときは、VPS撤去前のコミットのxtaskを使います。
 
 ## 管理者の設定
 
@@ -20,20 +22,17 @@
 
 GitHub Actionsの「Distribution」（`distribution.yml`）は、`main`のコミットに付けた軽量タグ`v<版>`のpush（同じタグでの手動再実行を含む。`gh workflow run distribution.yml --ref v<版>`）で起動します。元リポジトリ`1llum1n4t1s/Plumivox`だけが対象で、PRやforkからR2へ書き込みません。`v<版>`タグのpushは公開操作なので、`vava`（版の更新・公開の依頼）でだけ行います。ワークフローは4つのjobで構成します。
 - `guard`：版タグの実行だけで動き、Environmentも署名用Secretsも持ちません。タグであること・厳密な`v<x.y.z>`の形・軽量タグでSHAが一致すること・既定ブランチ（`main`）の祖先であること・Cargo.tomlの版との一致を確かめ、`windows`と`velopack`の前提になります。
-- `unix`：macOS（GitHub提供のApple Siliconランナー）とLinux x86_64・aarch64。Environmentを付けず、署名用Secretsは届きません。
+- `unix`：macOS（GitHub提供のApple Siliconランナー）。Environmentを付けず、署名用Secretsは届きません。
 - `windows`：Windows x64。Environment `release`（版タグ`v[0-9]*.[0-9]*.[0-9]*`限定、承認待ちなし）で実行し、署名用Secretsはこのjobの署名stepだけへ渡します。
 - `velopack`：`windows`の成功後に、Environment `r2-velopack`（版タグ限定）でWindowsのSetupを梱包・署名して公開R2へ配信します（[Setup（Velopack）の配信](#setupvelopackの配信)）。
 
-`main`の手動起動で動くのは`unix`のmacOSとLinuxだけで、非公開R2へ成果物を保存します（`guard`・`windows`・`velopack`は版タグ以外では動きません）。CIは固定Git URLから対象のcommit SHAを取得・照合し、各runnerでRust/Cargo 1.100.0を使って次を実行します。Node製Actionは使いません（Windowsの署名に使うSigiluneのactionはPowerShellのcomposite actionです）。
+`main`の手動起動で動くのは`unix`のmacOSだけで、非公開R2へ成果物を保存します（`guard`・`windows`・`velopack`は版タグ以外では動きません）。CIは固定Git URLから対象のcommit SHAを取得・照合し、各runnerでRust/Cargo 1.100.0を使って次を実行します。Node製Actionは使いません（Windowsの署名に使うSigiluneのactionはPowerShellのcomposite actionです）。
 
 1. 依存の固定取得、`cargo xtask check`、`cargo xtask test-e2e`。
-2. macOSは専用の一時KeychainでOSの保存機能を検証し、既定Keychainと検索一覧の不変を確認。終了時は成功・失敗を問わず専用Keychainを清掃。
-3. fixture機能なしで準備用成果物を再ビルド。Windowsは続くstepでSigiluneが署名し、`cargo xtask ci-windows-verify-signature`が本人の署名・発行者・タイムスタンプを確認してから保存する（[コード署名](#windows配布物のコード署名)）。macOSはaarch64-apple-darwinを明示してビルドし、ARM64単独を確認。
-4. `cargo xtask artifact-upload`で成果物をR2へ保存。
+2. fixture機能なしで準備用成果物を再ビルド。Windowsは続くstepでSigiluneが署名し、`cargo xtask ci-windows-verify-signature`が本人の署名・発行者・タイムスタンプを確認してから保存する（[コード署名](#windows配布物のコード署名)）。macOSはaarch64-apple-darwinを明示してビルドし、ARM64単独を確認。
+3. `cargo xtask artifact-upload`で成果物をR2へ保存。
 
-Linuxはx86_64とaarch64それぞれのnative runnerを使います。`sshd`・`ssh-keygen`を導入し、`cargo xtask ci-vps-test`でインストーラーのunit・CLIテストと実sshdを使うignoredテストを明示実行します。不足ツールはskipせず失敗させます。続いて各CPUのmuslターゲットをrust-lld・self-containedでビルドし、ELF64のCPU、動的ローダー・共有ライブラリ依存がないことと、生成した実行物の起動を確認してR2へ保存します。これは実VPSへの導入やsystemd・UFWの適用確認を代用しません。
-
-Linux開発端末での単独ビルドは、対象のRust muslターゲットを導入したうえで`cargo xtask build-vps x86_64`または`cargo xtask build-vps aarch64`を使います。Cargoが返した実行物を検証して`setup/vps`へコピーするため、独自の`CARGO_TARGET_DIR`も使用できます。
+CIのE2Eは偽Chromeを使い、本物のChromeにもx.comにも触れません（[検証方針](verification.md)）。
 
 保存先は`plumivox/ci/{commit}/{run}/{attempt}/{target}/`です。各targetの実行ファイルと`THIRD-PARTY-LICENSES.txt`の2件を保存し、identity・サイズ・SHA256を含む`manifest.json`を最後に保存します。
 
@@ -41,8 +40,6 @@ Linux開発端末での単独ビルドは、対象のRust muslターゲットを
 | --- | --- | --- |
 | `windows-x64` | `plumivox.exe` | `dist` |
 | `macos-arm64` | `plumivox` | `dist` |
-| `vps-linux-x86_64` | `plumivox-vps-setup-x86_64` | `setup/vps` |
-| `vps-linux-aarch64` | `plumivox-vps-setup-aarch64` | `setup/vps` |
 
 ライセンスの入力・同梱先は全targetで`dist`です。ファイル名と入力先は固定し、manifestに任意の相対パスを許可しません。条件付きPUTで既存オブジェクトへの再書込みを拒否します。途中で失敗した場合は同じidentityへ追記して直さず、GitHubの再実行で増えるattemptを使います。
 
@@ -55,17 +52,15 @@ Linux開発端末での単独ビルドは、対象のRust muslターゲットを
 ```powershell
 cargo xtask artifact-download --commit <commit> --run <run> --attempt <attempt> --target windows-x64 --output D:\Artifacts\Plumivox\<run>-<attempt>-windows
 cargo xtask artifact-download --commit <commit> --run <run> --attempt <attempt> --target macos-arm64 --output D:\Artifacts\Plumivox\<run>-<attempt>-macos
-cargo xtask artifact-download --commit <commit> --run <run> --attempt <attempt> --target vps-linux-x86_64 --output D:\Artifacts\Plumivox\<run>-<attempt>-vps-x86_64
-cargo xtask artifact-download --commit <commit> --run <run> --attempt <attempt> --target vps-linux-aarch64 --output D:\Artifacts\Plumivox\<run>-<attempt>-vps-aarch64
 ```
 
 取得先は未存在のディレクトリにし、その親フォルダーは先に用意します。取得時はmanifestのidentity・ファイル名・サイズ・SHA256を検証します。SHA256は保存内容との一致確認で、独立したコード署名ではありません。失敗時は出力を配布に使わず、原因を確認してください。macOS上の取得では実行権限も設定します。
 
 保存先には本人が管理する信頼できる階層を使います。Windowsは出力先とファイルを本人限定の権限で作り、ディレクトリハンドルを保持します。Unixは親の所有者・書込み権限・リンクを検査し、出力先を700で作成して、開いた同じファイルハンドルで実行権限を設定します。Unixの拡張ACLと、同一ユーザーによる悪意ある並行変更までは検査・防止しません。
 
-`main`の手動起動で取得できるのは`macos-arm64`と`vps-linux-x86_64`・`vps-linux-aarch64`です。`windows-x64`は`v<版>`タグのpushで起動したCIだけが保存するため、`main`の配布準備ではWindowsの実行ファイルを手元で署名して作ります（`cargo xtask build`）。
+`main`の手動起動で取得できるのは`macos-arm64`だけです。`windows-x64`は`v<版>`タグのpushで起動したCIだけが保存するため、`main`の配布準備ではWindowsの実行ファイルを手元で署名して作ります（`cargo xtask build`）。
 
-取得成功だけではプラグインへ反映されません。配布準備では対象commitと各OS・CPUのCI結果を確認し、取得した実行ファイルを上表の同梱先へ、ライセンスを`dist`へ反映してレビューします。同じcommitのライセンス内容が全targetで一致することも確認します。コミット・pushは別の明示依頼に従い、利用者はGitHub mainの更新後に通常のプラグイン更新を行います。バージョン更新やリリース告知はこのCIに含めません。
+取得成功だけではプラグインへ反映されません。配布準備では対象commitと各OS・CPUのCI結果を確認し、取得した実行ファイルとライセンスを`dist`へ反映してレビューします。同じcommitのライセンス内容が全targetで一致することも確認します。コミット・pushは別の明示依頼に従い、利用者はGitHub mainの更新後に通常のプラグイン更新を行います。バージョン更新やリリース告知はこのCIに含めません。
 
 ## Windows配布物のコード署名
 
