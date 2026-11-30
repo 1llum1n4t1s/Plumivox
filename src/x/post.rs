@@ -431,6 +431,7 @@ fn resume_prepare(
         *stage = STAGE_IMAGE;
         staged = Some(attach_images(page, &mut observer, request, cancel, sent)?);
     }
+    close_typeahead(page, cancel)?;
     poll_view_scrolled(page, cancel, SETTLE_BEFORE_CLICK, |view| {
         account_check::require_ready(view, request.user_name)?;
         view_is_allowed(view)?;
@@ -510,6 +511,7 @@ fn prepare_steps(
     }
 
     // クリック前の最終確認: 覆い・投稿欄の文字・添付の枚数・投稿ボタン
+    close_typeahead(page, cancel)?;
     poll_view_scrolled(page, cancel, SETTLE_BEFORE_CLICK, |view| {
         // 入力・添付の間にアカウントが切り替わっていないか、画面で照合し直す
         account_check::require_ready(view, request.user_name)?;
@@ -545,6 +547,8 @@ pub fn submit(
     let before_click = |e: AppError| tag_prepare(e, stage, uploads);
     let point = (|| -> Result<Point, AppError> {
         cancel.check()?;
+        // 候補が開いたままなら、Escape を1回だけ送る（ループにしない）
+        close_typeahead(page, cancel)?;
         // クリックの直前に、どの経路でも添付の枚数が画像の数と等しいことを確かめる
         let view = poll_view_scrolled(page, cancel, SETTLE_BEFORE_CLICK, |view| {
             account_check::require_ready(view, &prepared.user_name)?;
@@ -787,6 +791,10 @@ fn type_text(
         ));
     }
     page.insert_text(text, cancel)?;
+    // 本文が #… や @… で終わると、候補（typeahead）と、外側クリック用の透明な全画面の要素が開き、投稿ボタンを覆う。
+    // Escape を1回送って閉じる（/home のインライン欄では、本文も作成欄も変わらないことを本物の X で観測した）。
+    // その後の本文の照合が、本文が変わっていないことを確かめる
+    press_escape(page, cancel)?;
     poll_view(page, cancel, SETTLE_BEFORE_CLICK, |view| {
         check_composer_text(view, text)
     })
@@ -822,9 +830,40 @@ fn check_composer_text(view: &PageView, text: &str) -> Result<(), AppError> {
 }
 
 /// 投稿ボタンを1つに絞り、押せる状態（見えている・有効・覆われていない）を確かめて、クリックする点を返す
+/// 押せないときの失敗には、理由の固定語（`postButton`）と、候補（typeahead）が開いていたか（`typeaheadOpen`）を足す
 fn select_post_button(view: &PageView) -> Result<Point, AppError> {
-    let (_, button) = post_button(view)?;
-    Ok(clickable_point(button)?)
+    let picked =
+        post_button(view).and_then(|(_, button)| clickable_point(button).map_err(AppError::from));
+    picked.map_err(|mut error| {
+        if !error.details.is_object() {
+            error.details = json!({});
+        }
+        error.details["postButton"] = json!(post_button_state(view));
+        error.details["typeaheadOpen"] = json!(typeahead_open(view));
+        error
+    })
+}
+
+/// ハッシュタグ・メンションの候補（typeahead の `listbox`・`typeaheadResult`）が開いているか。
+/// 候補が開くと、外側クリック用の透明な全画面の要素（testid・role 無し）が投稿ボタンを覆う
+fn typeahead_open(view: &PageView) -> bool {
+    view.candidates
+        .iter()
+        .any(|c| c.testid.starts_with("typeahead") || c.role == "listbox")
+}
+
+/// Escape を1回送る（候補を閉じる。再試行はしない）。投稿ボタンは押さない
+fn press_escape(page: &CdpPage, cancel: &CancelSignal) -> Result<(), AppError> {
+    page.press_key("Escape", 27, cancel)?;
+    Ok(())
+}
+
+/// クリック前の確認の直前に、候補が開いたままなら Escape を1回だけ送る（開いていなければ何もしない）
+fn close_typeahead(page: &CdpPage, cancel: &CancelSignal) -> Result<(), AppError> {
+    if typeahead_open(&collect(page, cancel)?) {
+        press_escape(page, cancel)?;
+    }
+    Ok(())
 }
 
 /// 投稿欄の中の投稿ボタン（1つだけ）の、候補の位置と候補
@@ -1047,6 +1086,7 @@ fn wait_for_uploads(
                     "pendingRequests": observer.in_flight().len(),
                     "postButtonReady": select_post_button(&view).is_ok(),
                     "postButton": post_button_state(&view),
+                    "typeaheadOpen": typeahead_open(&view),
                     "windowHeight": view.page.height,
                 }
             });

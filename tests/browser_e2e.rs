@@ -452,6 +452,15 @@ pub fn post_clicks(trace: &[Value]) -> usize {
         .count()
 }
 
+/// Escape キーを押した回数（rawKeyDown）
+pub fn escapes(trace: &[Value]) -> usize {
+    trace
+        .iter()
+        .filter(|e| e["method"] == "Input.dispatchKeyEvent")
+        .filter(|e| e["params"]["key"] == "Escape" && e["params"]["type"] == "rawKeyDown")
+        .count()
+}
+
 /// 記録のうち、CDP メソッドの要求の数
 pub fn cdp_calls(trace: &[Value]) -> usize {
     trace.iter().filter(|e| e["method"].is_string()).count()

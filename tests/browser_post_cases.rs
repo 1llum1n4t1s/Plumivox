@@ -1106,6 +1106,76 @@ async fn posting(h: &mut Harness) -> Result<()> {
     );
     case!(
         h,
+        "A post ending in a hashtag closes the suggestions with Escape, then clicks once",
+        {
+            // 本文が #… で終わると、候補と透明な全画面の壁が出て投稿ボタンを覆う。Escape を1回送ると消える
+            let env = one_account(h)?;
+            env.scene("alice", "post-ok,hashtag-wall")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(&c, "post_tweet", json!({"text":"tagged #ClaudeCode"})).await?;
+            ensure!(v["tweetId"].is_string(), "No post ID: {v}");
+            let trace = env.trace("alice");
+            ensure!(post_clicks(&trace) == 1, "Expected exactly one click");
+            ensure!(
+                escapes(&trace) == 1,
+                "Expected one Escape: {}",
+                escapes(&trace)
+            );
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "With an image, a post ending in a hashtag also closes the suggestions with Escape before the click",
+        {
+            let env = one_account(h)?;
+            env.scene("alice", "post-ok,hashtag-wall")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(
+                &c,
+                "post_tweet",
+                json!({"text":"tagged #ClaudeCode","images":[path_str(&env.png)]}),
+            )
+            .await?;
+            ensure!(v["tweetId"].is_string(), "No post ID: {v}");
+            let trace = env.trace("alice");
+            ensure!(post_clicks(&trace) == 1, "Expected exactly one click");
+            ensure!(
+                escapes(&trace) == 1,
+                "Expected one Escape: {}",
+                escapes(&trace)
+            );
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "Suggestions that Escape cannot close stop the post before the click and say they are open",
+        {
+            let env = one_account(h)?;
+            env.scene("alice", "post-ok,hashtag-wall-stuck")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let e = call_err(&c, "post_tweet", json!({"text":"tagged #ClaudeCode"})).await?;
+            ensure!(
+                e["code"] == "BROWSER_UNEXPECTED_SCREEN"
+                    && e["postAttempted"] == false
+                    && e["postButton"] == "covered"
+                    && e["typeaheadOpen"] == true,
+                "Unexpected error: {e}"
+            );
+            let trace = env.trace("alice");
+            ensure!(post_clicks(&trace) == 0, "Clicked a covered button");
+            // 入力の直後に1回、クリック前の確認の前に1回だけ（ループにしない）
+            ensure!(
+                escapes(&trace) == 2,
+                "Expected two Escapes: {}",
+                escapes(&trace)
+            );
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
         "The post button is scrolled into view again right before the click",
         {
             // `button-rescroll`: スクロールは要求した呼び出しの間だけ。クリック直前の確認が自分でスクロールしなければ見つからない

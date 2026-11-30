@@ -21,6 +21,8 @@
 //   スクロールされると出る）、`button-stuck`（`button-offscreen` と一緒に使う。要求を受けてもスクロールされない）、
 //   `button-rescroll`（`button-offscreen` と一緒に使う。スクロールは要求した呼び出しの間だけで、求めない収集では戻る）。
 //   `bottom-bar`（窓の下端に固定のバー `BottomBar` があり、余白 100px 未満のスクロールだと投稿ボタンが覆われる）。
+//   `hashtag-wall`（本文が #… で終わると、候補と透明な全画面の壁が出て投稿ボタンを覆い、Escape で消える）、
+//   `hashtag-wall-stuck`（同じだが Escape でも閉じない）。
 //   `<user-data-dir>/fake-no-scroll.txt` ができた後に `scrollPostButton` を受けたら、その呼び出しを失敗にする
 // - S7 の場面: `post-hold`（クリックの後、`<user-data-dir>/fake-release.txt` ができるまで応答のイベントを保留する。
 //   送信中の別プロセス・プロセスの強制終了の試験用）、`slow-home[=ms]`（`Page.navigate` の応答を遅らせる。クリック前に
@@ -119,6 +121,8 @@ struct PageModel {
     scrolled: bool,
     /// `bottom-bar`: 直近のスクロールの要求の余白（px。要求が無ければ 0）
     scroll_margin: f64,
+    /// `hashtag-wall`: Escape を受けて、候補（と透明な壁）を閉じたか（文字を入れ直すと開き直す）
+    typeahead_closed: bool,
     /// `unexpected-dialog` の覆いを閉じたか（`Page.navigate` で元に戻る）
     dialog_dismissed: bool,
     next_request: u64,
@@ -778,6 +782,7 @@ fn handle_command(
         "Input.insertText" => {
             if state.page.focused {
                 state.page.composer.push_str(text("text"));
+                state.page.typeahead_closed = false;
             }
             Ok(json!({}))
         }
@@ -808,6 +813,9 @@ fn handle_command(
             // Escape は覆いを閉じる
             if text("key") == "Escape" && text("type") == "rawKeyDown" {
                 state.page.dialog_dismissed = true;
+                if !state.has("hashtag-wall-stuck") {
+                    state.page.typeahead_closed = true;
+                }
             }
             Ok(json!({}))
         }
@@ -991,6 +999,38 @@ fn page_view(state: &State) -> Value {
         button["inComposer"] = json!(true);
         button["disabled"] = json!(page.composer.trim().is_empty());
         // `button-offscreen`: スクロールされるまで、投稿ボタンは窓の外にあって候補に出ない
+        // `hashtag-wall`（`hashtag-wall-stuck` は Escape で閉じない）: 本文が #… で終わると、候補（listbox・typeaheadResult）と、
+        // 外側クリック用の透明な全画面の要素（testid・role 無し。position:fixed）が出て、投稿ボタンを覆う
+        let tag_end = page
+            .composer
+            .rsplit(|c: char| c.is_whitespace())
+            .next()
+            .is_some_and(|w| w.starts_with('#') && w.len() > 1);
+        let wall = (state.has("hashtag-wall") || state.has("hashtag-wall-stuck"))
+            && tag_end
+            && !page.typeahead_closed;
+        if wall {
+            button["hit"] = json!(false);
+            button["coveredBy"] = json!({ "tag": "div", "testid": "", "role": "" });
+            let mut listbox = element(
+                candidates.len(),
+                "div",
+                "",
+                "listbox",
+                [100.0, 300.0, 300.0, 100.0],
+            );
+            listbox["inComposer"] = json!(false);
+            candidates.push(listbox);
+            let mut result = element(
+                candidates.len(),
+                "div",
+                "typeaheadResult",
+                "",
+                [100.0, 300.0, 300.0, 30.0],
+            );
+            result["inComposer"] = json!(false);
+            candidates.push(result);
+        }
         if state.has("bottom-bar") && page.scroll_margin < 100.0 {
             button["hit"] = json!(false);
             button["coveredBy"] = json!({ "tag": "div", "testid": "BottomBar", "role": "" });
