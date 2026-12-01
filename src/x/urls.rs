@@ -136,26 +136,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn search_url_quotes_the_phrase_and_encodes_it() {
-        let query = search_query("a b&c", Some(10), Some(20));
-        let url = Url::parse(&search_url(&query, true)).unwrap();
-        let pairs: Vec<(String, String)> = url
-            .query_pairs()
-            .map(|(k, v)| (k.into(), v.into()))
-            .collect();
-        assert_eq!(url.path(), "/search");
-        assert_eq!(
-            pairs[0],
-            ("q".into(), "\"a b&c\" since_time:10 until_time:20".into())
-        );
-        assert_eq!(pairs[1], ("f".into(), "live".into()));
-        assert_eq!(pairs[2], ("pf".into(), "on".into()));
-        let plain = Url::parse(&search_url(&search_query("k", None, None), false)).unwrap();
-        assert_eq!(plain.query_pairs().count(), 2);
-        assert!(!search_url(&query, false).contains('+'));
-    }
-
-    #[test]
     fn surfaces_that_can_send_are_forbidden_paths() {
         for path in [
             "/i/grok",

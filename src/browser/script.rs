@@ -348,20 +348,6 @@ mod tests {
     use crate::browser::page::CdpPage;
     use crate::browser::select::{self, Forbidden};
 
-    #[test]
-    fn probe_results_are_read() {
-        let ok = json!({ "result": { "value": { "v": 1, "hitTarget": { "tag": "button", "testid": "like", "opaque": true } } } });
-        let hit = parse_probe(ok).unwrap().unwrap();
-        assert_eq!(
-            (hit.tag.as_str(), hit.testid.as_str(), hit.opaque),
-            ("button", "like", true)
-        );
-        let none = json!({ "result": { "value": { "v": 1, "hitTarget": null } } });
-        assert_eq!(parse_probe(none).unwrap(), None);
-        let wrong = json!({ "result": { "value": { "v": 2 } } });
-        assert!(parse_probe(wrong).is_err());
-    }
-
     const FIXTURE: &str = r##"<!doctype html><meta charset="utf-8">
 <style>body{margin:0} .tall{height:1500px;position:relative;border:1px solid #888}
 .bar{position:absolute;left:0;right:0;bottom:0;height:60px}

@@ -1389,10 +1389,7 @@ pub(crate) mod tests {
                     if matches!(
                         e.kind(),
                         std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
-                    ) =>
-                {
-                    ()
-                }
+                    ) => {}
                 other => panic!("curl connection was not closed: {other:?}"),
             }
         });

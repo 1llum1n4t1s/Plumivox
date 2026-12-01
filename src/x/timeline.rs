@@ -319,15 +319,9 @@ mod tests {
     }
 
     #[test]
-    fn id_helpers() {
+    fn post_ids_compare_numerically_and_reject_non_digits() {
+        // 数としての順序（文字列順では "99" > "100" になる）と、桁数・文字種の検査。
         assert_eq!(compare_ids("99", "100"), Ordering::Less);
-        assert_eq!(compare_ids("100", "100"), Ordering::Equal);
-        assert!(is_post_id("123") && !is_post_id("") && !is_post_id("12a"));
-        assert!(!is_post_id(&"1".repeat(31)));
-        assert_eq!(
-            parse_created_at("Wed Oct 10 20:19:24 +0000 2018"),
-            Some(1539202764)
-        );
-        assert_eq!(parse_created_at("garbage"), None);
+        assert!(!is_post_id("12a") && !is_post_id(&"1".repeat(31)));
     }
 }

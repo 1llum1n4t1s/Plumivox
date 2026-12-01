@@ -135,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn status_path_needs_exact_shape() {
+    fn picks_the_authors_own_first_status_link_per_article() {
         assert_eq!(status_path("/alice/status/123"), Some(("alice", "123")));
         for no in [
             "/alice/status/123/photo/1",
@@ -147,10 +147,6 @@ mod tests {
         ] {
             assert_eq!(status_path(no), None, "{no}");
         }
-    }
-
-    #[test]
-    fn picks_the_authors_own_first_status_link_per_article() {
         let candidates = vec![
             article("@Alice"),
             link("/alice", None),

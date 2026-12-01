@@ -10,11 +10,11 @@
 //! - ログイン用（`--login`）の口は [`BrowserHost::open_login_window`]（ポートも CDP も無い普通の Chrome。窓が閉じるまで待つ）
 
 use std::collections::HashSet;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -31,7 +31,8 @@ use super::launcher::{
 use super::page::CdpPage;
 use crate::error::AppError;
 use crate::storage::{
-    bounded_read, is_link, new_private_file, private_directory, state_root, validate_directory,
+    bounded_read, is_link, new_private_file, now_unix, private_directory, state_root,
+    validate_directory,
 };
 
 type Result<T> = std::result::Result<T, BrowserError>;
@@ -127,11 +128,8 @@ impl BrowserHost {
     fn lock_wait_for(&self, purpose: Purpose) -> Duration {
         // 試験用ビルドだけが、環境変数でロックの待ち上限を短くできる（他のプロセスが使用中の場面を待たせないため）
         #[cfg(feature = "test-fixture")]
-        if let Some(ms) = std::env::var("PLUMIVOX_BROWSER_LOCK_WAIT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-        {
-            return Duration::from_millis(ms);
+        if let Some(wait) = crate::test_support::env_ms("PLUMIVOX_BROWSER_LOCK_WAIT_MS") {
+            return wait;
         }
         self.lock_wait.unwrap_or(match purpose {
             Purpose::Read => READ_LOCK_WAIT,
@@ -254,7 +252,7 @@ impl BrowserHost {
         let Ok(entries) = std::fs::read_dir(&root) else {
             return;
         };
-        let now = now_secs();
+        let now = now_unix();
         for entry in entries.flatten() {
             let dir = entry.path();
             let is_plain =
@@ -484,7 +482,7 @@ fn attach_running(
 
 /// `sessions.json` に、このプロセスが残した期限内のタブとして記録されているか
 fn is_own_live_tab(dir: &Path, target_id: &str) -> bool {
-    let now = now_secs();
+    let now = now_unix();
     let pid = std::process::id();
     read_tabs(dir)
         .iter()
@@ -521,12 +519,12 @@ fn settle(
                 let created_at = tabs
                     .iter()
                     .find(|t| &t.target_id == target_id && t.created_at > 0)
-                    .map_or_else(now_secs, |t| t.created_at);
+                    .map_or_else(now_unix, |t| t.created_at);
                 tabs.retain(|t| &t.target_id != target_id);
                 tabs.push(TabRecord {
                     target_id: target_id.clone(),
                     pid: std::process::id(),
-                    expires_at: now_secs().saturating_add(ttl.as_secs().max(1)),
+                    expires_at: now_unix().saturating_add(ttl.as_secs().max(1)),
                     created_at,
                 });
                 kept_id = Some(target_id.as_str());
@@ -535,7 +533,7 @@ fn settle(
         }
     }
     let existing = page_target_ids(client, &never);
-    let now = now_secs();
+    let now = now_unix();
     let mut remaining = Vec::new();
     for tab in tabs.drain(..) {
         let stale = is_stale(&tab, now);
@@ -604,12 +602,6 @@ fn page_target_ids(client: &CdpClient, cancel: &CancelSignal) -> Option<HashSet<
             .map(str::to_string)
             .collect(),
     )
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// フォルダーを（無ければ作って）確かめる。リンク・フォルダー以外は拒否する。既にあったかを返す
@@ -740,20 +732,13 @@ fn open_lock_file(path: &Path) -> Result<File> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
+    // リンクをたどらない開き方（storage::read_options）に、書込み・作成・本人限定の権限を足す。
+    let mut options = crate::storage::read_options();
+    options.write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_FLAG_OPEN_REPARSE_POINT: リンクをたどらない
-        options.custom_flags(0x0020_0000);
+        options.mode(0o600);
     }
     Ok(options.open(path)?)
 }

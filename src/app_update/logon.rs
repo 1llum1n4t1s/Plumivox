@@ -301,7 +301,6 @@ mod macos {
                 std::fs::read_to_string(dir.join("com.example.other.plist")).unwrap(),
                 "other"
             );
-            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
@@ -525,14 +524,14 @@ pub(crate) mod windows {
     mod tests {
         use super::*;
 
-        fn scratch_hive() -> (RegKey, std::path::PathBuf) {
+        fn scratch_hive() -> (RegKey, crate::test_dir::TestDir) {
             let dir = crate::app_update::tests::scratch("run-hive");
             (RegKey::load_app_hive(&dir.join("hive.dat")).unwrap(), dir)
         }
 
         #[test]
         fn run_value_is_created_updated_and_removed_only_for_the_own_install() {
-            let (hive, dir) = scratch_hive();
+            let (hive, _dir) = scratch_hive();
             let mine = Path::new(r"C:\Apps\PlumivoxApp\current\plumivox.exe");
             let other = Path::new(r"D:\Elsewhere\current\plumivox.exe");
             // 他の製品の値は、登録・解除のどちらでも変わらない。
@@ -577,7 +576,6 @@ pub(crate) mod windows {
             assert!(!unregister_in(&hive, RUN_SUBKEY, "TestApp", mine).unwrap());
             drop(key);
             drop(hive);
-            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }

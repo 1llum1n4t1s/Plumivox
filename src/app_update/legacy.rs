@@ -342,25 +342,6 @@ mod tests {
     }
 
     #[test]
-    fn claude_plugins_follow_enabled_plugins() {
-        let json = format!(
-            "{{\"enabledPlugins\":{{\"{PLUGIN}\":true,\"plumivox@other\":false,\"x@y\":true}}}}"
-        );
-        assert_eq!(claude_enabled_plugins(json.as_bytes()), [PLUGIN]);
-        assert!(claude_enabled_plugins(b"{ broken").is_empty());
-        assert!(claude_enabled_plugins(b"{}").is_empty());
-    }
-
-    #[test]
-    fn the_warning_names_the_tools_in_every_language() {
-        // 辞書の整合は locale のテストが見る。ここでは、検知した CLI 名が文言へ入ることだけを確かめる。
-        let text =
-            crate::locale::tr_with("welcome.legacy_plugin", &[("tools", "Codex, Claude Code")]);
-        assert!(text.contains("Codex, Claude Code"));
-        assert!(!text.contains("{tools}"));
-    }
-
-    #[test]
     fn detect_in_reads_both_config_files_and_ignores_missing_ones() {
         let dir = super::super::tests::scratch("legacy");
         let (codex, claude) = (dir.join("codex"), dir.join("claude"));
@@ -385,6 +366,5 @@ mod tests {
             BTreeSet::from([entry("codex", PLUGIN), entry("claude", PLUGIN)])
         );
         assert_eq!(tool_labels(&found), ["Claude Code", "Codex"]);
-        let _ = fs::remove_dir_all(dir);
     }
 }

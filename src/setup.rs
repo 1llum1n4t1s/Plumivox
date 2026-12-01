@@ -133,8 +133,6 @@ mod native {
     use super::windows::{lock, path_ok};
     use super::*;
     use crate::locale::tr_with;
-    #[cfg(target_os = "macos")]
-    use fs2::FileExt;
     use serde_json::{Map, Value, json};
     #[cfg(target_os = "macos")]
     use std::fs;
@@ -216,7 +214,7 @@ mod native {
     fn read_snapshot(path: &Path, private_required: bool) -> Result<Option<Vec<u8>>> {
         #[cfg(windows)]
         {
-            return super::windows::snapshot(path, private_required);
+            super::windows::snapshot(path, private_required)
         }
         #[cfg(target_os = "macos")]
         {
@@ -270,7 +268,7 @@ mod native {
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         let file = options.open(&lock_path).map_err(|_| fail("ACL_UNSAFE"))?;
         private(&lock_path, false)?;
-        file.try_lock_exclusive().map_err(|_| fail("SETUP_BUSY"))?;
+        file.try_lock().map_err(|_| fail("SETUP_BUSY"))?;
         Ok(file)
     }
     #[cfg(target_os = "macos")]

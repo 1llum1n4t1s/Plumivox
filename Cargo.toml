@@ -38,13 +38,13 @@ path = "tests/cli-stub.rs"
 required-features = ["update-feed-test"]
 
 [features]
-test-fixture = []
+test-fixture = ["tokio/macros"]
 # 隔離したSetup（Velopack）E2E専用。更新元をローカルフォルダーへ差し替える PLUMIVOX_UPDATE_FEED_DIR と、
 # 未署名パッケージの適用許可 PLUMIVOX_UPDATE_ALLOW_UNSIGNED=1 を有効にする。本番ビルド・署名梱包には含めない。
 update-feed-test = []
 
 [dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "io-std", "io-util", "fs", "signal", "time", "sync"] }
 tokio-util = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -66,7 +66,7 @@ rand = "0.10"
 velopack = { version = "=1.3.39-g8d2844f", default-features = false, features = ["public-utils"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
+tokio = { version = "1", features = ["test-util", "process", "macros"] }
 anyhow = "1.0.104"
 
 # CDP クライアント・ページ操作を、127.0.0.1 の偽 WebSocket サーバーで確かめる（Chrome は起動しない）。
@@ -115,9 +115,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globali
 zip = { version = "9.4.1", default-features = false, features = ["deflate"] }
 
 # Rust 1.100 の cargo::unused_dependencies に合わせ、利用するOSだけで取得する。
-# fs2・libc は Unix の排他ロック・権限確認で使う。
+# libc は Unix の権限確認で使う。
 [target.'cfg(unix)'.dependencies]
-fs2 = "0.4"
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]

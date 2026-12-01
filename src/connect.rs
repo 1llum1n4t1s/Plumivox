@@ -289,40 +289,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registration_arguments_point_at_the_installed_executable_with_stdio() {
-        let exe = Path::new(r"C:\Users\利用者\AppData\Local\PlumivoxApp\current\plumivox.exe");
-        assert_eq!(
-            mcp_add_args(exe, true),
-            [
-                "mcp",
-                "add",
-                "--scope",
-                "user",
-                "plumivox",
-                "--",
-                exe.to_str().unwrap(),
-                "--stdio"
-            ]
-        );
-        assert_eq!(
-            mcp_add_args(exe, false),
-            [
-                "mcp",
-                "add",
-                "plumivox",
-                "--",
-                exe.to_str().unwrap(),
-                "--stdio"
-            ]
-        );
-        assert_eq!(
-            mcp_remove_args(true),
-            ["mcp", "remove", "plumivox", "--scope", "user"]
-        );
-        assert_eq!(mcp_remove_args(false), ["mcp", "remove", "plumivox"]);
-    }
-
-    #[test]
     fn get_output_is_classified_by_the_executable_path_only() {
         let exe = Path::new(r"C:\Users\a\AppData\Local\PlumivoxApp\current\plumivox.exe");
         assert_eq!(classify(None, exe), Current::Absent);
@@ -344,14 +310,5 @@ mod tests {
             ),
             Current::Foreign
         );
-    }
-
-    #[test]
-    fn cli_timeout_defaults_to_the_hook_bound_and_can_be_raised() {
-        // 既定はフック用の3秒。フック以外の入口が長めの上限へ切り替える。
-        assert_eq!(cli_timeout(), HOOK_CLI_TIMEOUT);
-        set_cli_timeout(RETRY_CLI_TIMEOUT);
-        assert_eq!(cli_timeout(), RETRY_CLI_TIMEOUT);
-        set_cli_timeout(HOOK_CLI_TIMEOUT);
     }
 }

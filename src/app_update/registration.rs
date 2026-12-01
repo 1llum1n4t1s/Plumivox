@@ -1001,6 +1001,5 @@ mod tests {
         assert_eq!(load(&dir), State::default());
         assert!(forget(&dir).unwrap());
         assert!(!forget(&dir).unwrap());
-        let _ = fs::remove_dir_all(dir);
     }
 }

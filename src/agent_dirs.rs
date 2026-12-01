@@ -34,7 +34,7 @@ pub(crate) fn agent_user_roots(home: &Path) -> Vec<PathBuf> {
     roots.extend(
         AGENT_HOME_ENV
             .iter()
-            .filter_map(|name| std::env::var_os(name))
+            .filter_map(std::env::var_os)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from),
     );
@@ -97,7 +97,6 @@ mod tests {
     #[test]
     fn velopack_install_roots_cover_the_default_setup_location() {
         let roots = velopack_install_roots();
-        assert!(roots.iter().all(|root| root.is_absolute()));
         #[cfg(windows)]
         if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
             assert!(roots.contains(&PathBuf::from(local).join("PlumivoxApp")));

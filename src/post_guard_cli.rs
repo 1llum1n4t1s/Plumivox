@@ -8,9 +8,8 @@
 use crate::{
     locale::{tr, tr_with},
     post_guard::{self, Entry, Status, Target},
-    storage,
+    storage::{self, date_text},
 };
-use chrono::{DateTime, SecondsFormat};
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -78,12 +77,6 @@ fn parse_command(args: &[String]) -> Option<Command> {
         }
         _ => None,
     }
-}
-
-fn date_text(seconds: u64) -> String {
-    DateTime::from_timestamp(seconds as i64, 0)
-        .map(|time| time.to_rfc3339_opts(SecondsFormat::Secs, true))
-        .unwrap_or_default()
 }
 
 /// 残り時間（`1h 05m 10s` の形。単位は言語によらない）。

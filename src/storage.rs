@@ -237,9 +237,128 @@ pub(crate) fn read_options() -> OpenOptions {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x00200000);
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
     options
+}
+
+/// 排他ロックの結果（失敗は `Err`）。
+pub(crate) enum Lock {
+    Held(File),
+    /// 約500ms待っても取れなかった（他が保持している）。
+    Busy,
+}
+
+/// ロックを取る試行の間隔と回数（合計約500ms）。
+const LOCK_STEP: std::time::Duration = std::time::Duration::from_millis(20);
+const LOCK_ATTEMPTS: u32 = 25;
+
+/// 排他ロックファイルを開いて（無ければ本人限定で作って）ロックを取る。リンクは開かない。
+/// 約500msまで待って取れなければ `Busy`、開けない・通常ファイルでない・検査失敗は `Err`。
+pub(crate) fn lock_file(path: &Path) -> Result<Lock> {
+    let mut options = read_options();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path).map_err(|_| storage())?;
+    let meta = file.metadata().map_err(|_| storage())?;
+    if !meta.is_file() || is_link(&meta) {
+        return Err(storage());
+    }
+    for _ in 0..LOCK_ATTEMPTS {
+        match file.try_lock() {
+            Ok(()) => return Ok(Lock::Held(file)),
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(LOCK_STEP),
+            Err(std::fs::TryLockError::Error(_)) => return Err(storage()),
+        }
+    }
+    Ok(Lock::Busy)
+}
+
+/// 状態ルートの下の `name\` を検査して返す。`create` が偽でフォルダーが無ければ None。
+/// `create` が真なら、無ければ作り、作成後・既存のどちらでも本人限定にする。
+/// 状態ルート・フォルダーがリンク・検査失敗なら Err（書かない・消さない）。
+pub(crate) fn checked_directory(root: &Path, name: &str, create: bool) -> Result<Option<PathBuf>> {
+    validate_directory(root)?;
+    let dir = root.join(name);
+    validate_directory(&dir)?;
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() && !is_link(&meta) => {}
+        Ok(_) => return Err(storage()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if !create {
+                return Ok(None);
+            }
+            fs::create_dir_all(&dir).map_err(|_| storage())?;
+            validate_directory(&dir)?;
+        }
+        Err(_) => return Err(storage()),
+    }
+    if create {
+        private_directory(&normalized_canonical(&dir)?)?;
+    }
+    Ok(Some(dir))
+}
+
+/// 同じフォルダーの一時ファイル `<prefix><16桁16進>.tmp`（本人限定）へ書いてから `dir\name` を置き換える。
+/// 置換先が通常ファイル以外なら書かない。`prefix` は [`remove_temporaries`] と同じものを使う。
+pub(crate) fn replace_file(dir: &Path, name: &str, prefix: &str, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let destination = dir.join(name);
+    match fs::symlink_metadata(&destination) {
+        Ok(meta) if meta.is_file() && !is_link(&meta) => {}
+        Ok(_) => return Err(storage()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(storage()),
+    }
+    let temporary = dir.join(format!("{prefix}{:016x}.tmp", rand::random::<u64>()));
+    let written = (|| -> Result<()> {
+        let mut file = new_private_file(&temporary)?;
+        file.write_all(bytes).map_err(|_| storage())?;
+        file.sync_all().map_err(|_| storage())?;
+        drop(file);
+        fs::rename(&temporary, &destination).map_err(|_| storage())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
+}
+
+/// 書込みの途中で止まって残った一時ファイル（`<prefix>*.tmp`）のうち、リンクでない通常ファイルだけを消す。
+/// 排他を取った状態で呼ぶ（書込み中のものを消さないため）。
+pub(crate) fn remove_temporaries(dir: &Path, prefix: &str) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with(prefix) && name.ends_with(".tmp")) {
+            continue;
+        }
+        let path = entry.path();
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && !is_link(&meta)) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// 現在時刻（UNIX秒）。時計が1970年より前の異常値でも 0 として扱う。
+pub(crate) fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// 秒（UNIX 時刻）を RFC3339（秒精度・Z）にする。変換できなければ空文字。
+pub(crate) fn date_text(seconds: u64) -> String {
+    chrono::DateTime::from_timestamp(seconds as i64, 0)
+        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_default()
 }
 
 /// 上限（2MiB）付きで状態ファイルを読む。リンク・通常ファイルでないもの・上限超えは失敗にする。
@@ -451,25 +570,48 @@ pub(crate) fn make_directory_link(link: &Path, target: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
-    fn scratch(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "plumivox-storage-test-{}-{name}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        root
+    fn scratch(name: &str) -> TestDir {
+        TestDir::new(&format!("storage-{name}"))
     }
 
     #[test]
-    fn state_root_prefers_the_explicit_directory_over_the_os_default() {
-        // 環境変数 PLUMIVOX_STATE_DIR が無い環境でだけ、引数の指定が既定より先になる。
-        if std::env::var_os("PLUMIVOX_STATE_DIR").is_some_and(|v| !v.is_empty()) {
-            return;
-        }
-        let explicit = std::env::temp_dir().join("plumivox-explicit-root");
-        assert_eq!(state_root(Some(explicit.clone())), Some(explicit));
+    fn a_linked_directory_is_refused_without_writing() {
+        let base = scratch("linked");
+        let real = base.join("real");
+        let root = base.join("state");
+        fs::create_dir_all(&real).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        make_directory_link(&root.join("sub"), &real);
+        assert!(checked_directory(&root, "sub", false).is_err());
+        assert!(checked_directory(&root, "sub", true).is_err());
+        assert!(fs::read_dir(&real).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn a_safe_ancestor_alias_is_accepted_and_writes_to_the_real_folder() {
+        let base = scratch("alias");
+        let real = base.join("real-parent");
+        let alias = base.join("alias-parent");
+        fs::create_dir_all(real.join("state")).unwrap();
+        make_directory_link(&alias, &real);
+        let dir = checked_directory(&alias.join("state"), "sub", true)
+            .unwrap()
+            .unwrap();
+        replace_file(&dir, "a.json", ".t-", b"x").unwrap();
+        assert!(real.join("state").join("sub").join("a.json").is_file());
+    }
+
+    #[test]
+    fn lock_file_reports_busy_while_held_by_another_handle() {
+        let dir = scratch("lock");
+        let path = dir.join("x.lock");
+        let first = lock_file(&path).unwrap();
+        assert!(matches!(first, Lock::Held(_)));
+        assert!(matches!(lock_file(&path).unwrap(), Lock::Busy));
+        drop(first);
+        assert!(matches!(lock_file(&path).unwrap(), Lock::Held(_)));
     }
 
     #[test]
@@ -494,7 +636,6 @@ mod tests {
         fs::write(&file, b"x").unwrap();
         #[cfg(unix)]
         assert!(private_directory(&file).is_err());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -511,7 +652,6 @@ mod tests {
         let big = dir.join("big.json");
         fs::write(&big, vec![b'x'; MAX_BYTES as usize + 1]).unwrap();
         assert!(bounded_read(&big).is_err());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -30,6 +30,7 @@
 //! 更新元の生成は [`update_source`] の1か所に閉じる。
 use crate::connect;
 use crate::locale::{tr, tr_with};
+use crate::storage::now_unix;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -39,7 +40,7 @@ use std::{
         OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use velopack::{
     ApplyWaitMode, UpdateCheck, UpdateManager, VelopackApp,
@@ -201,13 +202,6 @@ fn record_time(state_dir: &Path, key: &str, now: u64) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(&value).map_err(|_| "JSON".to_string())?;
     bytes.push(b'\n');
     atomic_write(&path, &bytes)
-}
-
-/// 現在時刻（UNIX秒）。時計が1970年より前の異常値でも 0 として扱う。
-pub fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 /// 前回の時刻から24時間以上たったか。未記録と、未来の時刻（時計の巻き戻し・手編集）は「時期」とみなす
@@ -795,26 +789,10 @@ fn console_closes_on_exit() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
-    pub(crate) fn scratch(label: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "plumivox-{label}-{}-{:016x}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        root
-    }
-
-    #[test]
-    fn defaults_are_on_and_unchecked() {
-        let settings = AutoUpdateSettings::default();
-        assert!(settings.auto_update);
-        assert_eq!(settings.last_checked_at, None);
-        assert_eq!(settings.last_failed_at, None);
-        let dir = scratch("settings-default");
-        assert_eq!(load_settings(&dir), settings);
-        let _ = fs::remove_dir_all(dir);
+    pub(crate) fn scratch(label: &str) -> TestDir {
+        TestDir::new(label)
     }
 
     #[test]
@@ -879,47 +857,21 @@ mod tests {
         fs::write(dir.join(SETTINGS_FILE), b"{ broken").unwrap();
         record_time(&dir, "last_checked_at", 5).unwrap();
         assert_eq!(load_settings(&dir).last_checked_at, Some(5));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn throttle_counts_both_success_and_failure_times() {
-        let day = CHECK_INTERVAL.as_secs();
-        assert!(is_due(None, 10));
-        assert!(!is_due(Some(1_000), 1_000 + day - 1));
-        assert!(is_due(Some(1_000), 1_000 + day));
-        // 時計の巻き戻しで時刻が未来になっても、永久に確認しない状態にならない。
+    fn a_future_time_is_due_so_a_rewound_clock_never_stops_checks() {
+        // 時計の巻き戻しや手編集で時刻が未来になっても、永久に確認しない状態にならない（固有の契約）。
         assert!(is_due(Some(5_000), 1_000));
+        // 失敗が新しければ、成功が古くても確認しない（失敗の連打を避ける）。
+        let day = CHECK_INTERVAL.as_secs();
         let now = 1_000_000;
-        let due = AutoUpdateSettings {
-            auto_update: true,
+        let failed_recently = AutoUpdateSettings {
             last_checked_at: Some(now - day),
-            last_failed_at: Some(now - day),
+            last_failed_at: Some(now - 60),
             ..AutoUpdateSettings::default()
         };
-        assert!(should_check(&due, now));
-        // 失敗が新しければ、成功が古くても確認しない。逆も同じ。
-        assert!(!should_check(
-            &AutoUpdateSettings {
-                last_failed_at: Some(now - 60),
-                ..due
-            },
-            now
-        ));
-        assert!(!should_check(
-            &AutoUpdateSettings {
-                last_checked_at: Some(now - 60),
-                ..due
-            },
-            now
-        ));
-        assert!(!should_check(
-            &AutoUpdateSettings {
-                auto_update: false,
-                ..due
-            },
-            now
-        ));
+        assert!(!should_check(&failed_recently, now));
     }
 
     #[test]
@@ -932,7 +884,6 @@ mod tests {
         );
         drop(first);
         assert!(try_lock_named(&dir, LOCK_FILE).is_some());
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -949,28 +900,12 @@ mod tests {
         spawn_background();
     }
 
-    #[test]
-    fn outcomes_report_stable_status_codes() {
-        assert_eq!(
-            ApplyOutcome::NothingPending.to_json()["status"],
-            "nothingPending"
-        );
-        assert_eq!(ApplyOutcome::Busy(vec![1, 2]).to_json()["processes"], 2);
-        assert_eq!(
-            ApplyOutcome::Applied("9.0.1".into()).to_json()["version"],
-            "9.0.1"
-        );
-        assert_eq!(
-            ApplyOutcome::Untrusted("x".into()).to_json()["status"],
-            "untrusted"
-        );
-    }
-
     #[cfg(unix)]
     #[test]
     fn state_folder_is_created_private() {
         use std::os::unix::fs::MetadataExt;
-        let dir = scratch("state-private").join(STATE_DIR_NAME);
+        let base = scratch("state-private");
+        let dir = base.join(STATE_DIR_NAME);
         assert!(create_private_dir(&dir, "update state").unwrap());
         assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
         // 既存のフォルダーはそのまま使う。

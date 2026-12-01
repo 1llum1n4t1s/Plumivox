@@ -11,12 +11,12 @@
 use crate::{
     error::Result,
     locale::{tr, tr_with},
-    storage,
+    storage::{self, date_text},
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Map, Value, json};
 use std::{
-    fs::{self, File, TryLockError},
+    fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
     time::Duration,
@@ -32,83 +32,26 @@ const MAX_BYTES: usize = 256 * 1024;
 const DEFAULT_DAYS: u64 = 7;
 const MAX_DAYS: u64 = 30;
 const DAY_SECS: u64 = 24 * 60 * 60;
-/// 排他を取る試行の間隔と回数（合計約500ms）。
-const LOCK_STEP: Duration = Duration::from_millis(20);
-const LOCK_ATTEMPTS: u32 = 25;
 const WRITE_DEADLINE: Duration = Duration::from_secs(1);
 
-/// 検査済みの `diagnostics\`。`create` が偽でフォルダーが無ければ None。
-/// `create` が真なら、無ければ作り、作成後・既存のどちらでも本人限定にする。
-/// 状態ルート・フォルダーがリンク・検査失敗なら Err（書かない・消さない）。
+/// 検査済みの `diagnostics\`。`create` が偽でフォルダーが無ければ None（検査の詳細は [`storage::checked_directory`]）。
 fn directory(root: &Path, create: bool) -> Result<Option<PathBuf>> {
-    storage::validate_directory(root)?;
-    let dir = root.join(DIRECTORY);
-    storage::validate_directory(&dir)?;
-    match fs::symlink_metadata(&dir) {
-        Ok(meta) if meta.is_dir() && !storage::is_link(&meta) => {}
-        Ok(_) => return Err(storage::storage()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if !create {
-                return Ok(None);
-            }
-            fs::create_dir_all(&dir).map_err(|_| storage::storage())?;
-            storage::validate_directory(&dir)?;
-        }
-        Err(_) => return Err(storage::storage()),
-    }
-    if create {
-        storage::private_directory(&storage::normalized_canonical(&dir)?)?;
-    }
-    Ok(Some(dir))
+    storage::checked_directory(root, DIRECTORY, create)
 }
 
-/// 排他ロック（`provider-rejections.lock`）。リンクは開かない。約500msまで待って取れなければ Err。
+/// 排他ロック（`provider-rejections.lock`）。約500msまで待って取れなければ Err。
 fn lock(dir: &Path) -> Result<File> {
-    let mut options = storage::read_options();
-    options.write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    match storage::lock_file(&dir.join(LOCK_FILE))? {
+        storage::Lock::Held(file) => Ok(file),
+        storage::Lock::Busy => Err(storage::storage()),
     }
-    let file = options
-        .open(dir.join(LOCK_FILE))
-        .map_err(|_| storage::storage())?;
-    let meta = file.metadata().map_err(|_| storage::storage())?;
-    if !meta.is_file() || storage::is_link(&meta) {
-        return Err(storage::storage());
-    }
-    for _ in 0..LOCK_ATTEMPTS {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_STEP),
-            Err(TryLockError::Error(_)) => return Err(storage::storage()),
-        }
-    }
-    Err(storage::storage())
 }
 
-/// 同じフォルダーの一時ファイル（本人限定）へ書いてから置き換える。置換先が通常ファイル以外なら書かない。
+/// この記録の一時ファイルの接頭辞（書込みと掃除で同じもの）。
+const TEMPORARY_PREFIX: &str = ".rejection-";
+
 fn replace_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
-    let destination = dir.join(name);
-    match fs::symlink_metadata(&destination) {
-        Ok(meta) if meta.is_file() && !storage::is_link(&meta) => {}
-        Ok(_) => return Err(storage::storage()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err(storage::storage()),
-    }
-    let temporary = dir.join(format!(".rejection-{:016x}.tmp", rand::random::<u64>()));
-    let written = (|| -> Result<()> {
-        let mut file = storage::new_private_file(&temporary)?;
-        file.write_all(bytes).map_err(|_| storage::storage())?;
-        file.sync_all().map_err(|_| storage::storage())?;
-        drop(file);
-        fs::rename(&temporary, &destination).map_err(|_| storage::storage())
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    written
+    storage::replace_file(dir, name, TEMPORARY_PREFIX, bytes)
 }
 
 /// 記録ファイルの全文。無ければ空。通常ファイル・非リンク・サイズ上限内でなければ Err。
@@ -230,21 +173,7 @@ fn append_in(root: &Path, entry: Value, now: DateTime<Utc>) -> Result<bool> {
 /// 書込みの途中で止まって残った一時ファイル（`diagnostics\` 直下の `.rejection-*.tmp`）のうち、
 /// リンクでない通常ファイルだけを消す。排他を取った状態で呼ぶ（書込み中のものを消さないため）。
 fn remove_temporaries(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !(name.starts_with(".rejection-") && name.ends_with(".tmp")) {
-            continue;
-        }
-        let path = entry.path();
-        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && !storage::is_link(&meta))
-        {
-            let _ = fs::remove_file(&path);
-        }
-    }
+    storage::remove_temporaries(dir, TEMPORARY_PREFIX);
 }
 
 /// 古いものを消す。`diagnostics\` が無ければ何もしない（フォルダーを作らない）。一時ファイルの消し残しも消す。
@@ -334,12 +263,6 @@ fn write_setting(dir: &Path, until: u64, at: u64) -> Result<()> {
     let bytes = serde_json::to_vec(&json!({"enabled_until": until, "enabled_at": at}))
         .map_err(|_| storage::storage())?;
     replace_file(dir, SETTING_FILE, &bytes)
-}
-
-fn date_text(seconds: u64) -> String {
-    DateTime::from_timestamp(seconds as i64, 0)
-        .map(|time| time.to_rfc3339_opts(SecondsFormat::Secs, true))
-        .unwrap_or_default()
 }
 
 fn record_count(dir: &Path) -> Result<usize> {
@@ -484,6 +407,7 @@ pub fn run_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     fn enable(dir: &Path, now: DateTime<Utc>) {
         let until = now.timestamp() as u64 + 3600;
@@ -495,65 +419,27 @@ mod tests {
         .unwrap();
     }
 
-    fn scratch() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "plumivox-rejection-link-{:016x}",
-            rand::random::<u64>()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
-    fn a_linked_diagnostics_directory_is_refused_without_writing() {
-        let base = scratch();
-        let real = base.join("real");
+    fn a_held_lock_makes_the_log_operations_fail() {
+        let base = TestDir::new("rejection-link");
         let root = base.join("state");
-        fs::create_dir_all(&real).unwrap();
-        fs::create_dir_all(&root).unwrap();
         let now = Utc::now();
-        enable(&real, now);
-        storage::make_directory_link(&root.join(DIRECTORY), &real);
-        // 設定が有効でも、リンクのフォルダーには書かず、有効とも見なさない。
-        assert!(!is_enabled_in(&root, now));
-        assert!(!matches!(
-            append_in(&root, json!({"tool": "post_tweet"}), now),
-            Ok(true)
-        ));
-        // 書込み用の検査（フォルダーを作る側）も、リンクなら失敗する。
-        assert!(directory(&root, true).is_err());
-        let names: Vec<_> = fs::read_dir(&real)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        let _ = fs::remove_dir_all(&base);
-        assert_eq!(names, [std::ffi::OsString::from(SETTING_FILE)]);
-    }
-
-    #[test]
-    fn a_safe_ancestor_alias_is_accepted_and_writes_to_the_real_folder() {
-        let base = scratch();
-        let real = base.join("real-parent");
-        let alias = base.join("alias-parent");
-        let diagnostics = real.join("state").join(DIRECTORY);
+        let diagnostics = root.join(DIRECTORY);
         fs::create_dir_all(&diagnostics).unwrap();
-        let now = Utc::now();
         enable(&diagnostics, now);
-        storage::make_directory_link(&alias, &real);
-        let written = append_in(&alias.join("state"), json!({"tool": "post_tweet"}), now);
-        let logged = diagnostics.join(LOG_FILE).is_file();
-        let _ = fs::remove_dir_all(&base);
-        assert!(matches!(written, Ok(true)));
-        assert!(logged);
+        let held = lock(&diagnostics).unwrap();
+        let appended = append_in(&root, json!({"tool": "post_tweet"}), now);
+        let pruned = prune_in(&root, now);
+        drop(held);
+        let after = append_in(&root, json!({"tool": "post_tweet"}), now);
+        assert!(appended.is_err());
+        assert!(pruned.is_err());
+        assert!(matches!(after, Ok(true)));
     }
 
     #[test]
     fn remove_temporaries_deletes_only_regular_stale_temporaries() {
-        let dir = std::env::temp_dir().join(format!(
-            "plumivox-rejection-tmp-{:016x}",
-            rand::random::<u64>()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("rejection-tmp");
         let stale = dir.join(".rejection-0123456789abcdef.tmp");
         let keep = [
             dir.join(".rejection-0123456789abcdef.txt"),
@@ -567,10 +453,10 @@ mod tests {
         let directory = dir.join(".rejection-folder.tmp");
         fs::create_dir(&directory).unwrap();
         remove_temporaries(&dir);
-        let survived = keep.iter().all(|path| path.exists()) && directory.is_dir();
-        let removed = !stale.exists();
-        fs::remove_dir_all(&dir).unwrap();
-        assert!(removed, "stale temporary file was not removed");
-        assert!(survived, "unrelated entries must be kept");
+        assert!(!stale.exists(), "stale temporary file was not removed");
+        assert!(
+            keep.iter().all(|path| path.exists()) && directory.is_dir(),
+            "unrelated entries must be kept"
+        );
     }
 }

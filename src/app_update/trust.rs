@@ -491,7 +491,6 @@ pub(crate) mod windows {
             writer.finish().unwrap();
             let error = verify_package(&package, EXPECTED_SIGNER_COMMON_NAME).unwrap_err();
             assert!(error.contains("Authenticode"), "{error}");
-            let _ = std::fs::remove_dir_all(dir);
         }
 
         /// 署名済みファイルがある環境でだけ、署名者の CN の取得と照合を確かめる。

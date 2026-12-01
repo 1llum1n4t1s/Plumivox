@@ -21,6 +21,14 @@ fn config() -> &'static Value {
     })
 }
 
+/// 環境変数をミリ秒として読む（未設定・数でないときは `None`）。試験用の待ち時間の上書きに使う。
+pub fn env_ms(name: &str) -> Option<std::time::Duration> {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(std::time::Duration::from_millis)
+}
+
 fn file(name: &str) -> Option<&'static Path> {
     config().get(name)?.as_str().map(Path::new)
 }

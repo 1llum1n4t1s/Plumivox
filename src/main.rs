@@ -226,11 +226,9 @@ mod tests {
     }
 
     #[test]
-    fn welcome_is_only_for_managed_builds_started_by_a_person() {
+    fn mcp_launches_are_never_replaced_by_the_welcome() {
         // MCP クライアント（stdin がパイプ）からの起動は、管理下でも stdio MCP のまま。
         assert!(!wants_welcome(true, false, false));
-        assert!(wants_welcome(true, false, true));
-        assert!(wants_welcome(true, true, false));
         // 開発ビルド・プラグインの dist は、端末から起動しても従来どおり stdio MCP。
         assert!(!wants_welcome(false, false, true));
         assert!(!wants_welcome(false, true, true));

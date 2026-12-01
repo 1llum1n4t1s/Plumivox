@@ -206,11 +206,8 @@ impl Drop for StagedFiles {
 /// クリックの後に応答を待つ時間。試験用ビルドだけが環境変数で短くできる（応答なしの場面を待たせないため）
 fn response_wait() -> Duration {
     #[cfg(feature = "test-fixture")]
-    if let Some(ms) = std::env::var("PLUMIVOX_POST_RESPONSE_WAIT_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-    {
-        return Duration::from_millis(ms);
+    if let Some(wait) = crate::test_support::env_ms("PLUMIVOX_POST_RESPONSE_WAIT_MS") {
+        return wait;
     }
     RESPONSE_WAIT
 }
@@ -218,11 +215,8 @@ fn response_wait() -> Duration {
 /// 画像の添付を待つ上限。試験用ビルドだけが環境変数で短くできる（時間切れの場面を待たせないため）
 fn upload_wait() -> Duration {
     #[cfg(feature = "test-fixture")]
-    if let Some(ms) = std::env::var("PLUMIVOX_POST_UPLOAD_WAIT_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-    {
-        return Duration::from_millis(ms);
+    if let Some(wait) = crate::test_support::env_ms("PLUMIVOX_POST_UPLOAD_WAIT_MS") {
+        return wait;
     }
     UPLOAD_WAIT
 }

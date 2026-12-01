@@ -27,5 +27,7 @@ mod windows_identity;
 // X（x.com）の操作手順（ブラウザ層の上）。
 pub mod x;
 pub use server::{Options, run_stdio};
+#[cfg(test)]
+mod test_dir;
 #[cfg(feature = "test-fixture")]
 pub mod test_support;

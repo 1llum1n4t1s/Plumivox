@@ -120,22 +120,26 @@ pub fn classify_url(raw: &str) -> Option<(RequestKind, String)> {
 
 /// `Network.getResponseBody` の結果を JSON に読む（10MiB 超・base64 の不正・JSON でないものは理由つきで `None`）
 pub fn parse_body(response: &ResponseBody) -> (Option<Value>, Option<BodyIssue>) {
-    let bytes: Vec<u8> = if response.base64_encoded {
+    let parsed = if response.base64_encoded {
         // base64 は元の 4/3 倍。デコード前に大きさだけ見る
         if response.body.len() / 4 * 3 > MAX_BODY_BYTES + 3 {
             return (None, Some(BodyIssue::TooLarge));
         }
-        match base64::engine::general_purpose::STANDARD.decode(response.body.as_bytes()) {
-            Ok(b) => b,
-            Err(_) => return (None, Some(BodyIssue::NotJson)),
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(response.body.as_bytes())
+        else {
+            return (None, Some(BodyIssue::NotJson));
+        };
+        if bytes.len() > MAX_BODY_BYTES {
+            return (None, Some(BodyIssue::TooLarge));
         }
+        serde_json::from_slice::<Value>(&bytes)
     } else {
-        response.body.clone().into_bytes()
+        if response.body.len() > MAX_BODY_BYTES {
+            return (None, Some(BodyIssue::TooLarge));
+        }
+        serde_json::from_str::<Value>(&response.body)
     };
-    if bytes.len() > MAX_BODY_BYTES {
-        return (None, Some(BodyIssue::TooLarge));
-    }
-    match serde_json::from_slice::<Value>(&bytes) {
+    match parsed {
         Ok(v) => (Some(v), None),
         Err(_) => (None, Some(BodyIssue::NotJson)),
     }

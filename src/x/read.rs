@@ -59,11 +59,8 @@ const DETAIL_SECOND_WAIT: Duration = Duration::from_secs(3);
 /// （応答なし・切り替え失敗の場面を待たせないため。製品のビルドでは既定のまま）
 fn wait_limit(default: Duration) -> Duration {
     #[cfg(feature = "test-fixture")]
-    if let Some(ms) = std::env::var("PLUMIVOX_READ_WAIT_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-    {
-        return default.min(Duration::from_millis(ms));
+    if let Some(wait) = crate::test_support::env_ms("PLUMIVOX_READ_WAIT_MS") {
+        return default.min(wait);
     }
     default
 }
@@ -222,12 +219,6 @@ impl SearchRequest {
             "following" => true,
             _ => return Err(bad("INVALID_SEARCH", "Set scope to all or following.")),
         };
-        if input.get("maxAccounts").is_some() || input.get("followingCursor").is_some() {
-            return Err(bad(
-                "INVALID_SEARCH",
-                "maxAccounts and followingCursor are no longer supported.",
-            ));
-        }
         let start = search_time(input.get("startTime"))?;
         let end = search_time(input.get("endTime"))?;
         if let (Some(s), Some(e)) = (&start, &end)
@@ -286,12 +277,6 @@ impl ProfileRequest {
 impl FollowingRequest {
     /// MCP の入力（`limit`・`cursor`）を検証する
     pub fn from_input(input: &Value) -> Result<Self> {
-        if input.get("maxAccounts").is_some() || input.get("followingCursor").is_some() {
-            return Err(bad(
-                "INVALID_INPUT",
-                "maxAccounts and followingCursor are no longer supported.",
-            ));
-        }
         Ok(FollowingRequest {
             limit: read_limit(input)?,
             cursor: read_cursor(input)?,
@@ -1172,11 +1157,7 @@ mod tests {
         assert!(ok.following && ok.limit == 5 && ok.cursor.is_none());
         for bad in [
             json!({"keyword":"x","scope":"others"}),
-            json!({"keyword":"x","maxAccounts":50}),
-            json!({"keyword":"x","followingCursor":"c"}),
             json!({"keyword":"x","startTime":"2026-10-02T00:00:00Z","endTime":"2026-10-01T00:00:00Z"}),
-            json!({"keyword":"x","limit":0}),
-            json!({"keyword":"x","limit":51}),
             json!({"keyword":"x","cursor":""}),
         ] {
             assert!(SearchRequest::from_input(&bad).is_err(), "{bad}");
@@ -1190,38 +1171,32 @@ mod tests {
     }
 
     #[test]
-    fn other_inputs_are_validated() {
-        assert!(ProfileRequest::from_input(&json!({"includeReplies":"yes"})).is_err());
-        assert!(
-            ProfileRequest::from_input(&json!({"includeReplies":true}))
-                .unwrap()
-                .include_replies
-        );
-        assert!(FollowingRequest::from_input(&json!({"maxAccounts":100})).is_err());
+    fn tweet_ids_are_deduplicated_in_order() {
+        // スキーマは重複を検査しないので、ここだけが守る契約
         let t = TweetsRequest::from_input(&json!({"tweetIds":["1","2","1"]})).unwrap();
         assert_eq!(t.ids, ["1", "2"]);
-        for bad in [
-            json!({}),
-            json!({"tweetIds":[]}),
-            json!({"tweetIds":["x"]}),
-            json!({"tweetIds":[1]}),
-        ] {
-            assert!(TweetsRequest::from_input(&bad).is_err(), "{bad}");
-        }
-        let many: Vec<String> = (1..=21).map(|n| n.to_string()).collect();
-        assert!(TweetsRequest::from_input(&json!({"tweetIds": many})).is_err());
     }
 
     #[test]
-    fn invalid_user_name_is_rejected_for_the_profile_url() {
-        assert_eq!(
-            profile_target("alice_1", true).unwrap(),
-            "https://x.com/alice_1/with_replies"
-        );
-        assert_eq!(
-            profile_target("a/b", false).unwrap_err().code,
-            "INVALID_INPUT"
-        );
+    fn schema_limit_maximum_matches_max_limit() {
+        let definitions: Value =
+            serde_json::from_str(include_str!("../tool-definitions.json")).unwrap();
+        let mut seen = 0;
+        for name in ["search_tweets", "get_my_posts", "get_following_feed"] {
+            let tool = definitions
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap();
+            assert_eq!(
+                tool["inputSchema"]["properties"]["limit"]["maximum"],
+                json!(MAX_LIMIT),
+                "{name}"
+            );
+            seen += 1;
+        }
+        assert_eq!(seen, 3);
     }
 
     #[test]

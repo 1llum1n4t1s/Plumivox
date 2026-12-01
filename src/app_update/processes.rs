@@ -225,6 +225,5 @@ mod tests {
         assert!(found.is_some(), "the child process was not detected");
         // 自分の PID として渡したものは除外される。
         assert!(!others_in(&base, child.id()).unwrap().contains(&child.id()));
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

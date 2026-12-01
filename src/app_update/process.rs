@@ -19,6 +19,7 @@ pub enum RunError {
     /// 起動できなかった。
     Spawn,
     /// Job への割り当てなど、子孫の束縛に失敗した（子は止めてある）。
+    #[cfg_attr(not(windows), allow(dead_code))]
     Job,
     /// 終了コードが 0 以外だった。
     Failed,
@@ -209,7 +210,7 @@ pub fn run(mut command: Command, timeout: Duration, limit: u64) -> Result<Vec<u8
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

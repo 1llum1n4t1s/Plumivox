@@ -56,10 +56,10 @@ fn validate_with_patterns<'schema>(
     schema: &'schema Value,
     patterns: &mut HashMap<&'schema str, regex::Regex>,
 ) -> std::result::Result<Value, ()> {
-    if let Some(values) = schema["enum"].as_array() {
-        if !values.contains(input) {
-            return Err(());
-        }
+    if let Some(values) = schema["enum"].as_array()
+        && !values.contains(input)
+    {
+        return Err(());
     }
     match schema["type"].as_str() {
         Some("object") => {
@@ -239,12 +239,7 @@ impl Server {
             Some(claimed) => match self.stop_path(&claimed.id) {
                 Some(path) => Some(path),
                 None => {
-                    self.sessions.remove(&claimed.id);
-                    self.close_tabs(vec![Closing {
-                        user_name: claimed.user_name.clone(),
-                        target_id: claimed.target_id.clone(),
-                    }])
-                    .await;
+                    self.discard_session(claimed).await;
                     return Err(interactive::session_invalid());
                 }
             },
@@ -312,12 +307,7 @@ impl Server {
             // 残したタブが無くなっていた（何も送っていない）。記録に残った古いタブも閉じる（無ければ記録だけが消える）。
             Ok(Ok(None)) => {
                 if let Some(claimed) = &claimed {
-                    self.sessions.remove(&claimed.id);
-                    self.close_tabs(vec![Closing {
-                        user_name: claimed.user_name.clone(),
-                        target_id: claimed.target_id.clone(),
-                    }])
-                    .await;
+                    self.discard_session(claimed).await;
                 }
                 post_guard::release(guard).await;
                 return Err(interactive::session_invalid());
@@ -334,12 +324,7 @@ impl Server {
             // 借りていた残りタブは、使えなくなったので閉じる（外すだけでは Chrome に残る）。
             Err(_) => {
                 if let Some(claimed) = &claimed {
-                    self.sessions.remove(&claimed.id);
-                    self.close_tabs(vec![Closing {
-                        user_name: claimed.user_name.clone(),
-                        target_id: claimed.target_id.clone(),
-                    }])
-                    .await;
+                    self.discard_session(claimed).await;
                 }
                 return post_guard::finish(guard, Err(outcome::uncertain(uploads))).await;
             }
@@ -373,12 +358,7 @@ impl Server {
                 if retryable {
                     self.sessions.release_busy(&claimed.id);
                 } else {
-                    self.sessions.remove(&claimed.id);
-                    self.close_tabs(vec![Closing {
-                        user_name: claimed.user_name.clone(),
-                        target_id: claimed.target_id.clone(),
-                    }])
-                    .await;
+                    self.discard_session(claimed).await;
                 }
             }
             (None, Some(kept)) => {
@@ -428,12 +408,7 @@ impl Server {
         // プロファイルの確認より先に行う（別のユーザー名へ書き換わっていたら、古いタブを残さない）。
         if let Some(id) = input["browserSession"].as_str() {
             let claimed = self.claim_session(id, &selected, Some(tool)).await?;
-            self.sessions.remove(&claimed.id);
-            self.close_tabs(vec![Closing {
-                user_name: claimed.user_name,
-                target_id: claimed.target_id,
-            }])
-            .await;
+            self.discard_session(&claimed).await;
         }
         if !self.browser.profile_exists(&selected.user_name) {
             return Err(account_check::session_required());
@@ -492,13 +467,18 @@ impl Server {
         if config::user_key(&claimed.user_name) == config::user_key(&selected.user_name) {
             return Ok(claimed);
         }
+        self.discard_session(&claimed).await;
+        Err(interactive::session_invalid())
+    }
+
+    /// 借りたセッションを記録から外し、残したタブも閉じる（外すだけでは Chrome に残る）
+    async fn discard_session(&self, claimed: &interactive::Claimed) {
         self.sessions.remove(&claimed.id);
         self.close_tabs(vec![Closing {
-            user_name: claimed.user_name,
-            target_id: claimed.target_id,
+            user_name: claimed.user_name.clone(),
+            target_id: claimed.target_id.clone(),
         }])
         .await;
-        Err(interactive::session_invalid())
     }
 
     /// 閉じるタブを（プロファイルごとにまとめて）閉じる。失敗は無視する（次の掃除・Chrome の終了で片付く）
@@ -562,21 +542,11 @@ impl Server {
             return Err(error);
         }
         if closing_only {
-            self.sessions.remove(&claimed.id);
-            self.close_tabs(vec![Closing {
-                user_name: claimed.user_name,
-                target_id: claimed.target_id,
-            }])
-            .await;
+            self.discard_session(&claimed).await;
             return Ok(json!({"closed": true}));
         }
         if request.is_some() && claimed.actions >= interactive::MAX_ACTIONS {
-            self.sessions.remove(&claimed.id);
-            self.close_tabs(vec![Closing {
-                user_name: claimed.user_name,
-                target_id: claimed.target_id,
-            }])
-            .await;
+            self.discard_session(&claimed).await;
             return Err(AppError::new(
                 "BROWSER_SESSION_LIMIT",
                 "This browser session reached its action limit and was closed.",
@@ -623,23 +593,13 @@ impl Server {
                 ) {
                     self.sessions.release_busy(&claimed.id);
                 } else {
-                    self.sessions.remove(&claimed.id);
-                    self.close_tabs(vec![Closing {
-                        user_name: claimed.user_name.clone(),
-                        target_id: claimed.target_id.clone(),
-                    }])
-                    .await;
+                    self.discard_session(&claimed).await;
                 }
                 Err(error)
             }
             // 手順が異常終了した。セッションを外すだけでなく、残したタブも閉じる。
             Err(_) => {
-                self.sessions.remove(&claimed.id);
-                self.close_tabs(vec![Closing {
-                    user_name: claimed.user_name.clone(),
-                    target_id: claimed.target_id.clone(),
-                }])
-                .await;
+                self.discard_session(&claimed).await;
                 Err(internal_error())
             }
         }
@@ -1031,7 +991,7 @@ async fn serve_stdio(
         let request: Value = match serde_json::from_slice(&line) {
             Ok(value) => value,
             Err(_) => {
-                write_response(&writer, &rpc_error(Value::Null, -32700, "Parse error")).await?;
+                write_response(writer, &rpc_error(Value::Null, -32700, "Parse error")).await?;
                 continue;
             }
         };
@@ -1044,19 +1004,18 @@ async fn serve_stdio(
                 .is_some_and(|id| !(id.is_string() || id.is_i64() || id.is_u64()))
         {
             write_response(
-                &writer,
+                writer,
                 &rpc_error(id.unwrap_or(Value::Null), -32600, "Invalid Request"),
             )
             .await?;
             continue;
         }
         if id.is_none() {
-            if method == "notifications/cancelled" {
-                if let Some(cancel_id) = request["params"].get("requestId") {
-                    if let Some(cancel) = requests.lock().await.get(&cancel_id.to_string()) {
-                        cancel.cancel();
-                    }
-                }
+            if method == "notifications/cancelled"
+                && let Some(cancel_id) = request["params"].get("requestId")
+                && let Some(cancel) = requests.lock().await.get(&cancel_id.to_string())
+            {
+                cancel.cancel();
             }
             continue;
         }
@@ -1090,7 +1049,7 @@ async fn serve_stdio(
                     .iter()
                     .find(|tool| tool["name"] == name);
                 let Some(definition) = definition else {
-                    write_response(&writer, &rpc_error(id, -32602, "Unknown tool")).await?;
+                    write_response(writer, &rpc_error(id, -32602, "Unknown tool")).await?;
                     continue;
                 };
                 let empty = json!({});
@@ -1098,7 +1057,7 @@ async fn serve_stdio(
                 let input = match validate(arguments, &definition["inputSchema"]) {
                     Ok(input) => input,
                     Err(_) => {
-                        write_response(&writer, &rpc_error(id, -32602, "Invalid tool arguments"))
+                        write_response(writer, &rpc_error(id, -32602, "Invalid tool arguments"))
                             .await?;
                         continue;
                     }
@@ -1109,7 +1068,7 @@ async fn serve_stdio(
                 if pending.len() >= 64 || pending.contains_key(&key) {
                     drop(pending);
                     write_response(
-                        &writer,
+                        writer,
                         &rpc_error(id, -32600, "Request limit or duplicate id"),
                     )
                     .await?;

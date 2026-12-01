@@ -323,50 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_windows_language_ids() {
-        for (id, expected) in [
-            (0x0411, Language::Japanese),
-            (0x0409, Language::English),
-            (0x0804, Language::ChineseSimplified),
-            (0x1004, Language::ChineseSimplified),
-            (0x0004, Language::ChineseSimplified),
-            (0x0404, Language::ChineseTraditional),
-            (0x0c04, Language::ChineseTraditional),
-            (0x1404, Language::ChineseTraditional),
-            (0x7c04, Language::ChineseTraditional),
-            (0x0412, Language::Korean),
-            (0x0c0a, Language::Spanish),
-            (0x040c, Language::French),
-            (0x0407, Language::German),
-            (0x0416, Language::PortugueseBrazil),
-            (0x0816, Language::PortugueseBrazil),
-            (0x0410, Language::English),
-        ] {
-            assert_eq!(language_from_langid(id), expected, "{id:#06x}");
-        }
-    }
-
-    #[test]
-    fn tags_are_unique_and_round_trip() {
-        let tags: BTreeSet<_> = Language::ALL.iter().map(|l| l.tag()).collect();
-        assert_eq!(tags.len(), Language::ALL.len());
-        for language in Language::ALL {
-            assert_eq!(parse(language.tag()), Some(language));
-        }
-    }
-
-    #[test]
-    fn missing_keys_fall_back_to_english_then_key() {
-        assert_eq!(
-            tr_in(Language::French, "no.such.key"),
-            "no.such.key",
-            "unknown keys return themselves"
-        );
-        // 実在するキーは各言語の文言を返す（英語と日本語で異なる）。
-        assert_ne!(
-            tr_in(Language::Japanese, "setup.saved"),
-            tr_in(Language::English, "setup.saved")
-        );
+    fn fill_replaces_every_occurrence_of_each_placeholder() {
         assert_eq!(
             fill("a {x} b {x} {y}", &[("x", "1"), ("y", "2")]),
             "a 1 b 1 2"

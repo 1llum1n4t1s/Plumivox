@@ -321,10 +321,10 @@ fn licenses() -> Result {
             .into_iter()
             .filter(|n| pattern.is_match(n))
             .collect::<Vec<_>>();
-        if let Some(name) = package["license_file"].as_str() {
-            if !names.iter().any(|n| n == name) {
-                names.push(name.into());
-            }
+        if let Some(name) = package["license_file"].as_str()
+            && !names.iter().any(|n| n == name)
+        {
+            names.push(name.into());
         }
         names.sort();
         let mut texts = Vec::new();
