@@ -6,7 +6,7 @@
 
 E2Eは偽Chrome（`plumivox-fake-chrome`、`test-fixture`ビルドに限定）と別プロセスのMCPだけを使い、本物のChrome・プロファイル・x.comに触れない。偽Chromeは`DevToolsActivePort`とloopbackのCDPでXの画面を最小限に模倣し、場面を環境変数で選び、受けたCDPのメソッドを記録する（要求ヘッダー・Cookie類は残さない）。単体テストは純粋関数だけを対象にし、`cargo test --locked --lib`はChromeを起動しない。Setup（Velopack）のE2Eは`cargo xtask test-e2e`に含まれず、別に流す。テスト部品の一覧と場面名は [fake-chrome-scenarios.md](../agents/fake-chrome-scenarios.md#テスト部品) を参照する。試験用の環境変数は [e2e-environment.md](../agents/e2e-environment.md) にある。
 
-唯一の例外は任意検証`cargo test --locked --lib real_chrome_page_script -- --ignored`で、本物のChromeで手元のHTMLだけを開いて`page_script.js`を確かめる。必須の4コマンドには含めない。
+唯一の例外は任意検証`cargo test --locked --lib real_chrome_page_script -- --ignored`で、本物のChromeで手元のHTMLだけを開いて`page_script.js`を確かめる。必須の5コマンドには含めない。
 
 ## 冷却ガードと診断記録の検証
 

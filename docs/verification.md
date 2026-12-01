@@ -2,7 +2,7 @@
 
 実装前に想定する失敗を以下に定義する。利用者経路はMCPクライアントから独立したネイティブサーバープロセスを呼び出すE2Eで検証する。署名・文字数・OSの保存・CDPの通信・画面構造の判定などの境界はRustテストでも確認し、両方の結果を区別する。
 
-Chromeは、E2Eではすべて偽Chrome（`tests/fake-chrome.rs`、バイナリ`plumivox-fake-chrome`）に置き換える。偽Chromeは`--user-data-dir`に`DevToolsActivePort`を書き、`/json/version`とCDPのWebSocketを提供して、場面（投稿成功・投稿拒否・ログイン壁・別アカウント・想定外のダイアログなど）を再現し、受けたCDPのメソッドを`cdp-trace.json`へ記録する。本物のChrome・本物のプロファイル・x.comには触れない。`cargo test --locked --lib`はChromeを起動せず、純粋な関数だけを確認する。本物のChromeで手元のHTMLだけを開いてページ内スクリプトを確かめる任意の系統（`cargo test --locked --lib real_chrome_page_script -- --ignored --nocapture`）はあるが、x.comに触れず、必須の4コマンドには含めない。実際のXへの投稿・ログインは、どの検証にも含めない。
+Chromeは、E2Eではすべて偽Chrome（`tests/fake-chrome.rs`、バイナリ`plumivox-fake-chrome`）に置き換える。偽Chromeは`--user-data-dir`に`DevToolsActivePort`を書き、`/json/version`とCDPのWebSocketを提供して、場面（投稿成功・投稿拒否・ログイン壁・別アカウント・想定外のダイアログなど）を再現し、受けたCDPのメソッドを`cdp-trace.json`へ記録する。本物のChrome・本物のプロファイル・x.comには触れない。`cargo test --locked --lib`はChromeを起動せず、純粋な関数だけを確認する。本物のChromeで手元のHTMLだけを開いてページ内スクリプトを確かめる任意の系統（`cargo test --locked --lib real_chrome_page_script -- --ignored --nocapture`）はあるが、x.comに触れず、必須の5コマンドには含めない。実際のXへの投稿・ログインは、どの検証にも含めない。
 
 macOSの対話セットアップE2EはRustで`libc::openpty`により制御TTYを作り、入力が端末から行われることを確認する。PythonやNode.jsは使わない。Windowsの対話セットアップE2Eは、テストが`AllocConsole`で見えるコンソールを作らず、`CREATE_NO_WINDOW`で起動した子の窓を持たない専用コンソールで入力・コードページ・Ctrl+Cを検証する。`xtask`・`tests`が起動する子プロセスは、Windowsでコンソール窓を出さない。
 

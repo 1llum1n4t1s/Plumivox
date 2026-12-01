@@ -22,7 +22,7 @@ cargo xtask test-e2e
 cargo xtask test-setup-velopack-e2e
 ```
 
-`cargo xtask test-e2e`はSetup（Velopack）のE2Eを含まないので、`test-setup-velopack-e2e`は別に流す。OS条件を理由に未実行の系統は明示し、全件成功へ数えない。
+`cargo test --locked --lib`は`cargo xtask test-e2e`の中でも流れる（単独は速い確認用）。`cargo xtask test-e2e`はSetup（Velopack）のE2Eを含まないので、`test-setup-velopack-e2e`は別に流す。OS条件を理由に未実行の系統は明示し、全件成功へ数えない。
 
 ## 主題別の詳細
 
