@@ -614,15 +614,96 @@ mod tests {
         assert!(matches!(lock_file(&path).unwrap(), Lock::Held(_)));
     }
 
-    #[test]
-    fn validate_directory_rejects_relative_parent_and_host_config_paths() {
-        assert!(validate_directory(Path::new("relative/dir")).is_err());
-        let base = std::env::temp_dir();
-        assert!(validate_directory(&base.join("a").join("..").join("b")).is_err());
-        let home = dirs::home_dir().unwrap();
-        assert!(validate_directory(&home.join(".claude").join("plumivox")).is_err());
-        assert!(validate_directory(&home.join(".codex")).is_err());
-        assert!(validate_directory(&base.join("plumivox-ok")).is_ok());
+    mod validate_directory {
+        use super::*;
+
+        fn refused(path: &Path) -> bool {
+            super::super::validate_directory(path).is_err()
+        }
+
+        #[test]
+        fn a_relative_path_is_refused() {
+            assert!(refused(Path::new("relative/dir")));
+        }
+
+        #[test]
+        fn a_parent_component_is_refused() {
+            let base = std::env::temp_dir();
+            assert!(refused(&base.join("a").join("..").join("b")));
+        }
+
+        #[test]
+        fn an_interior_dot_is_dropped_by_path_parsing_and_accepted() {
+            let base = scratch("validate-dot");
+            assert!(!refused(&base.join(".").join("b")));
+        }
+
+        #[test]
+        fn a_filesystem_root_is_refused() {
+            let root = std::env::temp_dir().ancestors().last().unwrap().to_owned();
+            assert!(refused(&root));
+        }
+
+        #[test]
+        fn the_claude_folder_of_the_host_is_refused() {
+            let home = dirs::home_dir().unwrap();
+            assert!(refused(&home.join(".claude")));
+        }
+
+        #[test]
+        fn a_folder_inside_the_claude_folder_is_refused() {
+            let home = dirs::home_dir().unwrap();
+            assert!(refused(&home.join(".claude").join("plumivox")));
+        }
+
+        #[test]
+        fn the_codex_folder_of_the_host_is_refused() {
+            let home = dirs::home_dir().unwrap();
+            assert!(refused(&home.join(".codex")));
+        }
+
+        #[test]
+        fn an_agent_folder_name_outside_the_home_is_refused() {
+            let base = std::env::temp_dir();
+            assert!(refused(&base.join("elsewhere").join(".claude").join("x")));
+        }
+
+        #[test]
+        fn the_source_checkout_is_refused() {
+            assert!(refused(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("state")
+            ));
+        }
+
+        #[test]
+        fn a_link_that_resolves_into_a_refused_folder_is_refused() {
+            let base = scratch("validate-link");
+            let alias = base.join("alias");
+            make_directory_link(&alias, Path::new(env!("CARGO_MANIFEST_DIR")));
+            let refused = refused(&alias.join("state"));
+            fs::remove_dir(&alias).unwrap();
+            assert!(refused);
+        }
+
+        #[test]
+        fn a_regular_file_in_the_path_is_refused() {
+            let base = scratch("validate-file");
+            let file = base.join("file.txt");
+            fs::write(&file, b"x").unwrap();
+            assert!(refused(&file.join("state")));
+        }
+
+        #[test]
+        fn a_new_folder_under_the_temp_folder_is_accepted() {
+            let base = scratch("validate-ok");
+            assert!(!refused(&base.join("not-yet-created")));
+        }
+
+        #[test]
+        fn an_existing_folder_is_accepted() {
+            let base = scratch("validate-existing");
+            assert!(!refused(&base));
+        }
     }
 
     #[test]
@@ -652,6 +733,122 @@ mod tests {
         let big = dir.join("big.json");
         fs::write(&big, vec![b'x'; MAX_BYTES as usize + 1]).unwrap();
         assert!(bounded_read(&big).is_err());
+    }
+
+    mod remove_temporaries {
+        use super::*;
+
+        #[test]
+        fn removes_regular_files_with_the_prefix_and_tmp_suffix() {
+            let dir = scratch("tmp-removed");
+            let stale = dir.join(".t-0123456789abcdef.tmp");
+            fs::write(&stale, b"x").unwrap();
+            super::super::remove_temporaries(&dir, ".t-");
+            assert!(!stale.exists());
+        }
+
+        #[test]
+        fn keeps_files_that_miss_the_prefix_or_the_suffix_and_folders_named_like_one() {
+            let dir = scratch("tmp-kept");
+            let kept = [
+                dir.join(".t-0123456789abcdef.txt"),
+                dir.join("other.tmp"),
+                dir.join("state.json"),
+            ];
+            for path in &kept {
+                fs::write(path, b"x").unwrap();
+            }
+            let folder = dir.join(".t-folder.tmp");
+            fs::create_dir(&folder).unwrap();
+            super::super::remove_temporaries(&dir, ".t-");
+            let survivors = kept
+                .iter()
+                .chain([&folder])
+                .map(|path| path.exists())
+                .collect::<Vec<_>>();
+            assert_eq!(survivors, vec![true; 4]);
+        }
+
+        #[test]
+        fn a_missing_folder_is_ignored() {
+            let dir = scratch("tmp-missing");
+            super::super::remove_temporaries(&dir.join("absent"), ".t-");
+            assert!(!dir.join("absent").exists());
+        }
+    }
+
+    mod replace_file {
+        use super::*;
+
+        #[test]
+        fn replaces_an_existing_file_and_leaves_no_temporary() {
+            let dir = scratch("replace-ok");
+            fs::write(dir.join("a.json"), b"old").unwrap();
+            replace_file(&dir, "a.json", ".t-", b"new").unwrap();
+            let names = fs::read_dir(&*dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                (fs::read(dir.join("a.json")).unwrap(), names),
+                (b"new".to_vec(), vec!["a.json".to_owned()])
+            );
+        }
+
+        #[test]
+        fn refuses_a_destination_that_is_not_a_regular_file_without_writing() {
+            let dir = scratch("replace-folder");
+            fs::create_dir(dir.join("a.json")).unwrap();
+            let result = replace_file(&dir, "a.json", ".t-", b"new");
+            let count = fs::read_dir(&*dir).unwrap().count();
+            assert_eq!((result.is_err(), count), (true, 1));
+        }
+    }
+
+    mod canonical_with_missing_tail {
+        use super::*;
+
+        #[test]
+        fn appends_the_missing_names_to_the_canonical_existing_ancestor() {
+            let base = scratch("tail");
+            let expected = normalized_canonical(&base).unwrap().join("a").join("b");
+            assert_eq!(
+                canonical_with_missing_tail(&base.join("a").join("b")).unwrap(),
+                expected
+            );
+        }
+
+        #[test]
+        fn resolves_a_linked_ancestor_to_its_real_folder() {
+            let base = scratch("tail-link");
+            let real = base.join("real");
+            let alias = base.join("alias");
+            fs::create_dir(&real).unwrap();
+            make_directory_link(&alias, &real);
+            let expected = normalized_canonical(&real).unwrap().join("new");
+            assert_eq!(
+                canonical_with_missing_tail(&alias.join("new")).unwrap(),
+                expected
+            );
+        }
+    }
+
+    mod validate_ancestors {
+        use super::*;
+
+        #[test]
+        fn a_regular_file_among_the_ancestors_is_refused() {
+            let dir = scratch("anc-file");
+            let file = dir.join("file.txt");
+            fs::write(&file, b"x").unwrap();
+            assert!(validate_ancestors(&file.join("child")).is_err());
+        }
+
+        #[test]
+        fn missing_names_below_real_folders_are_accepted() {
+            let dir = scratch("anc-missing");
+            assert!(validate_ancestors(&dir.join("a").join("b")).is_ok());
+        }
     }
 
     #[test]

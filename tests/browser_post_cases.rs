@@ -245,6 +245,9 @@ fn one_account(h: &mut Harness) -> Result<Env> {
 pub async fn run(h: &mut Harness) -> Result<()> {
     accounts_and_sessions(h).await?;
     posting(h).await?;
+    image_upload(h).await?;
+    post_button(h).await?;
+    image_files(h).await?;
     selection(h).await?;
     cancellation(h).await?;
     guard_cases(h).await?;
@@ -657,6 +660,7 @@ async fn accounts_and_sessions(h: &mut Harness) -> Result<()> {
     Ok(())
 }
 
+/// 投稿の結果の分類・プロファイルなし（画像と投稿ボタンは続く関数）
 async fn posting(h: &mut Harness) -> Result<()> {
     case!(
         h,
@@ -702,21 +706,7 @@ async fn posting(h: &mut Harness) -> Result<()> {
             )
             .await?;
             ensure!(e["code"] == "INVALID_IMAGE", "Unexpected error: {e}");
-            let e = call_err(
-                &c,
-                "post_tweet",
-                json!({"text":"image check","images":["relative.png"]}),
-            )
-            .await?;
-            ensure!(e["code"] == "INVALID_IMAGE", "Unexpected error: {e}");
-            // 5 MiB 超・PNG と JPEG 以外・5枚以上
-            let png_header = [137u8, 80, 78, 71, 13, 10, 26, 10];
-            let big = env.dir.join("big.png");
-            let mut bytes = png_header.to_vec();
-            bytes.resize(5 * 1024 * 1024 + 1, 0);
-            std::fs::write(&big, bytes)?;
-            let gif = env.dir.join("anim.gif");
-            std::fs::write(&gif, b"GIF89a-not-a-png-or-jpeg")?;
+            // 画像の中身・大きさ・形式の判定は `x::compose` の単体テストで確かめる（ここは MCP の経路と Chrome 不起動だけ）
             let five = vec![path_str(&env.png); 5];
             // 5枚以上は、入力の定義（maxItems）の段階で JSON-RPC の不正な引数として断られる。
             let refused = c
@@ -728,31 +718,6 @@ async fn posting(h: &mut Harness) -> Result<()> {
                     .is_err_and(|e| e.to_string().contains("-32602"))
                     || refused.as_ref().is_ok_and(|v| v["isError"] == true),
                 "Five images were not refused: {refused:?}"
-            );
-            for (name, images) in [
-                ("over 5 MiB", json!([path_str(&big)])),
-                ("not PNG or JPEG", json!([path_str(&gif)])),
-            ] {
-                let e = call_err(
-                    &c,
-                    "post_tweet",
-                    json!({"text":"image check","images":images}),
-                )
-                .await?;
-                ensure!(
-                    e["code"] == "INVALID_IMAGE",
-                    "Unexpected error ({name}): {e}"
-                );
-            }
-            // 加重文字数は 280 以内でも、投稿欄で照合できない長さ（長い URL は短く数える）は断る
-            let long_url = format!("https://example.com/{}", "a".repeat(4100));
-            let e = call_err(&c, "post_tweet", text_args(&long_url)).await?;
-            ensure!(
-                e["code"] == "INVALID_TEXT"
-                    && e["message"]
-                        .as_str()
-                        .is_some_and(|m| m.contains("too long")),
-                "Unexpected error for a long text: {e}"
             );
             ensure!(
                 env.trace("alice").is_empty(),
@@ -966,6 +931,11 @@ async fn posting(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
+    Ok(())
+}
+
+/// 画像の添付とアップロードの完了の判定
+async fn image_upload(h: &mut Harness) -> Result<()> {
     case!(
         h,
         "Images are counted from the attachments tiles and the INIT, APPEND, FINALIZE upload order",
@@ -1035,6 +1005,11 @@ async fn posting(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
+    Ok(())
+}
+
+/// 投稿ボタンの位置・覆い・ハッシュタグの候補（クリック前の確認）
+async fn post_button(h: &mut Harness) -> Result<()> {
     case!(
         h,
         "A post button below the window is scrolled into view before the click",
@@ -1264,6 +1239,11 @@ async fn posting(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
+    Ok(())
+}
+
+/// 画像のファイル選択と一時フォルダー
+async fn image_files(h: &mut Harness) -> Result<()> {
     case!(
         h,
         "Without exactly one file input in the composer nothing is selected or sent",

@@ -438,25 +438,15 @@ mod tests {
     }
 
     #[test]
-    fn remove_temporaries_deletes_only_regular_stale_temporaries() {
+    fn remove_temporaries_uses_the_rejection_log_prefix() {
+        // 削除規則そのもの（通常ファイルだけ・接尾辞・フォルダーを残す）は storage の単体テストが持つ。
+        // ここは、このログの一時ファイル名の接頭辞と結び付いていることだけを確かめる。
         let dir = TestDir::new("rejection-tmp");
         let stale = dir.join(".rejection-0123456789abcdef.tmp");
-        let keep = [
-            dir.join(".rejection-0123456789abcdef.txt"),
-            dir.join("other.tmp"),
-            dir.join(LOG_FILE),
-        ];
+        let log = dir.join(LOG_FILE);
         fs::write(&stale, b"x").unwrap();
-        for path in &keep {
-            fs::write(path, b"x").unwrap();
-        }
-        let directory = dir.join(".rejection-folder.tmp");
-        fs::create_dir(&directory).unwrap();
+        fs::write(&log, b"x").unwrap();
         remove_temporaries(&dir);
-        assert!(!stale.exists(), "stale temporary file was not removed");
-        assert!(
-            keep.iter().all(|path| path.exists()) && directory.is_dir(),
-            "unrelated entries must be kept"
-        );
+        assert_eq!((stale.exists(), log.exists()), (false, true));
     }
 }

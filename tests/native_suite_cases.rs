@@ -207,35 +207,20 @@ fn windows_acl_evidence(path: &std::path::Path, add_shared: bool) -> Result<Valu
     }
 }
 
+/// 証拠を置いてはならない保護フォルダー（リポジトリ・エージェント設定）。
+pub fn protected_roots() -> Vec<std::path::PathBuf> {
+    vec![
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        dirs::home_dir().unwrap().join(".codex"),
+        dirs::home_dir().unwrap().join(".claude"),
+    ]
+}
+
 /// 証拠の出力先の検査（Suite）。`output` は Suite が持つ作業フォルダー。
+/// パス判定（`support::contains`）だけの確認は、ファイルシステムが要らないので `native_e2e.rs` の単体テストにある。
 pub fn containment(output: &std::path::Path) -> Result<()> {
     {
         {
-            for root in [
-                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
-                dirs::home_dir().unwrap().join(".codex"),
-                dirs::home_dir().unwrap().join(".claude"),
-            ] {
-                // 実際の証拠出力先の検査（support::contains）を通し、
-                // 「.」始まりの子は内側、名前が前方一致するだけの兄弟は外側と判定することを確かめる。
-                // ファイルシステムには触れない。
-                ensure!(crate::support::contains(&root.join(".hidden"), &root));
-                ensure!(!crate::support::contains(
-                    &root.with_file_name(format!(
-                        "{}-other",
-                        root.file_name().unwrap().to_string_lossy()
-                    )),
-                    &root
-                ));
-                // Windowsは大文字小文字を区別しないため、表記違いでも内側と判定する。
-                // 非ASCII文字の大小変換は往復で一致しないことがあるため、ASCIIだけを変える。
-                #[cfg(windows)]
-                ensure!(crate::support::contains(
-                    &std::path::PathBuf::from(root.to_string_lossy().to_ascii_uppercase())
-                        .join(".hidden"),
-                    &root
-                ));
-            }
             let filesystem_root = output.ancestors().last().unwrap().to_path_buf();
             let root_error = crate::support::Suite::new_at(filesystem_root, "synthetic-root-guard")
                 .err()

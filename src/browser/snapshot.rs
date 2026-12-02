@@ -554,4 +554,418 @@ mod tests {
         let roles: Vec<&str> = snap.items.iter().map(|i| i.role.as_str()).collect();
         assert_eq!(roles, ["text", "button"]);
     }
+
+    /// 1 候補だけの画面を作り、その項目の行（ページの行を除く）を返す
+    fn line_of(c: Candidate) -> String {
+        let text = render_text(&build(&view(vec![c])));
+        text.strip_prefix("page: x.com/home\n")
+            .unwrap_or(&text)
+            .to_string()
+    }
+
+    fn item_of_only(c: Candidate) -> Option<Item> {
+        build(&view(vec![c])).items.into_iter().next()
+    }
+
+    mod item_of {
+        use super::*;
+
+        #[test]
+        fn an_article_without_an_author_is_an_unnamed_post() {
+            let mut article = cand("article", "");
+            article.tag = "article".into();
+            assert_eq!(
+                item_of_only(article),
+                Some(Item {
+                    reference: 1,
+                    candidate: 0,
+                    role: "post".into(),
+                    name: String::new(),
+                    value: None,
+                    states: Vec::new(),
+                    region: None,
+                    href: None,
+                })
+            );
+        }
+
+        #[test]
+        fn an_article_author_is_redacted() {
+            let mut article = cand("article", "");
+            article.author = Some("mail a@example.com".into());
+            assert_eq!(
+                item_of_only(article).map(|i| i.name),
+                Some("mail [email]".into())
+            );
+        }
+
+        #[test]
+        fn an_invisible_article_is_dropped() {
+            let mut article = cand("article", "");
+            article.author = Some("@alice".into());
+            let mut v = view(vec![article]);
+            v.candidates[0].visible = false;
+            assert_eq!(build(&v).items, Vec::new());
+        }
+
+        #[test]
+        fn a_nameless_element_with_a_role_keeps_its_role() {
+            assert_eq!(
+                item_of_only(cand("textbox", "")).map(|i| i.role),
+                Some("textbox".into())
+            );
+        }
+
+        #[test]
+        fn a_roleless_named_element_is_text() {
+            assert_eq!(
+                item_of_only(cand("", "Nothing here")).map(|i| i.role),
+                Some("text".into())
+            );
+        }
+
+        #[test]
+        fn a_name_is_redacted() {
+            let c = cand("link", "call 123456 now");
+            assert_eq!(
+                item_of_only(c).map(|i| i.name),
+                Some("call [number] now".into())
+            );
+        }
+
+        #[test]
+        fn a_name_is_joined_onto_one_line() {
+            let c = cand("link", "a\n  b\tc");
+            assert_eq!(item_of_only(c).map(|i| i.name), Some("a b c".into()));
+        }
+
+        #[test]
+        fn a_name_of_exactly_the_short_limit_is_not_cut() {
+            let name = format!("{}abcdefgh", "abcdefg ".repeat(14));
+            assert_eq!(name.chars().count(), 120);
+            let item = item_of_only(cand("link", &name));
+            assert_eq!(item.map(|i| i.name), Some(name));
+        }
+
+        #[test]
+        fn a_name_one_character_over_the_short_limit_is_cut() {
+            let name = format!("{}abcdefghi", "abcdefg ".repeat(14));
+            let expected = format!("{}abcdefgh…", "abcdefg ".repeat(14));
+            let item = item_of_only(cand("link", &name));
+            assert_eq!(item.map(|i| i.name), Some(expected));
+        }
+
+        #[test]
+        fn status_alert_and_alert_dialog_names_use_the_long_limit() {
+            let long = "word ".repeat(100);
+            let counts: Vec<usize> = ["status", "alert", "alertdialog"]
+                .iter()
+                .filter_map(|role| item_of_only(cand(role, &long)))
+                .map(|i| i.name.chars().count())
+                .collect();
+            assert_eq!(counts, vec![301, 301, 301]);
+        }
+
+        #[test]
+        fn a_name_inside_an_alert_uses_the_long_limit() {
+            let long = "word ".repeat(100);
+            let mut c = cand("link", &long);
+            c.in_alert = true;
+            assert_eq!(item_of_only(c).map(|i| i.name.chars().count()), Some(301));
+        }
+
+        #[test]
+        fn a_name_inside_a_sheet_uses_the_long_limit() {
+            let long = "word ".repeat(100);
+            let mut c = cand("link", &long);
+            c.in_sheet = true;
+            assert_eq!(item_of_only(c).map(|i| i.name.chars().count()), Some(301));
+        }
+
+        #[test]
+        fn a_value_is_redacted() {
+            let mut c = cand("textbox", "Email");
+            c.value = Some("me@example.com".into());
+            assert_eq!(
+                item_of_only(c).and_then(|i| i.value),
+                Some("[email]".into())
+            );
+        }
+
+        #[test]
+        fn a_value_is_cut_at_two_hundred_characters() {
+            let mut c = cand("textbox", "Bio");
+            c.value = Some("ab ".repeat(100));
+            assert_eq!(
+                item_of_only(c)
+                    .and_then(|i| i.value)
+                    .map(|v| v.chars().count()),
+                Some(201)
+            );
+        }
+
+        #[test]
+        fn an_element_without_a_value_has_none() {
+            assert_eq!(
+                item_of_only(cand("textbox", "Bio")).map(|i| i.value),
+                Some(None)
+            );
+        }
+
+        #[test]
+        fn a_password_without_a_value_is_masked() {
+            let mut c = cand("textbox", "Password");
+            c.input_type = "password".into();
+            assert_eq!(
+                item_of_only(c).and_then(|i| i.value),
+                Some("(masked)".into())
+            );
+        }
+
+        #[test]
+        fn every_state_is_listed_in_a_fixed_order() {
+            let mut c = cand("button", "Menu");
+            c.disabled = true;
+            c.checked = Some(true);
+            c.expanded = Some(false);
+            c.selected = Some(true);
+            c.focused = true;
+            assert_eq!(
+                item_of_only(c).map(|i| i.states),
+                Some(vec![
+                    "disabled",
+                    "checked",
+                    "collapsed",
+                    "selected",
+                    "focused"
+                ])
+            );
+        }
+
+        #[test]
+        fn expanded_is_listed_when_true() {
+            let mut c = cand("button", "Menu");
+            c.expanded = Some(true);
+            assert_eq!(item_of_only(c).map(|i| i.states), Some(vec!["expanded"]));
+        }
+
+        #[test]
+        fn a_selected_flag_that_is_false_is_not_listed() {
+            let mut c = cand("tab", "Home");
+            c.selected = Some(false);
+            assert_eq!(item_of_only(c).map(|i| i.states), Some(Vec::new()));
+        }
+
+        #[test]
+        fn the_region_prefers_sheet_then_alert_then_dialog_then_composer() {
+            let mut all = cand("button", "Go");
+            all.in_sheet = true;
+            all.in_alert = true;
+            all.in_dialog = true;
+            all.in_composer = true;
+            let mut no_sheet = all.clone();
+            no_sheet.in_sheet = false;
+            let mut no_alert = no_sheet.clone();
+            no_alert.in_alert = false;
+            let mut composer_only = no_alert.clone();
+            composer_only.in_dialog = false;
+            let regions: Vec<Option<&str>> = [all, no_sheet, no_alert, composer_only]
+                .into_iter()
+                .map(|c| item_of_only(c).and_then(|i| i.region))
+                .collect();
+            assert_eq!(
+                regions,
+                vec![
+                    Some("sheet"),
+                    Some("alert"),
+                    Some("dialog"),
+                    Some("composer")
+                ]
+            );
+        }
+
+        #[test]
+        fn an_empty_href_path_has_no_href() {
+            let mut c = cand("link", "Home");
+            c.href_path = Some(String::new());
+            assert_eq!(item_of_only(c).map(|i| i.href), Some(None));
+        }
+
+        #[test]
+        fn an_href_keeps_only_the_redacted_path() {
+            let mut c = cand("link", "Post");
+            c.href_path = Some("/someone/status/1234567890?ref=abc".into());
+            assert_eq!(
+                item_of_only(c).and_then(|i| i.href),
+                Some("/someone/status/[number]".into())
+            );
+        }
+
+        #[test]
+        fn an_external_host_hides_the_path() {
+            let mut c = cand("link", "Out");
+            c.href_path = Some("/secret".into());
+            c.href_host = Some("example.com".into());
+            assert_eq!(
+                item_of_only(c).and_then(|i| i.href),
+                Some("(external)".into())
+            );
+        }
+
+        #[test]
+        fn each_structural_role_is_dropped() {
+            let roles = [
+                "list",
+                "listitem",
+                "group",
+                "row",
+                "cell",
+                "columnheader",
+                "form",
+                "img",
+                "main",
+                "banner",
+            ];
+            let kept: Vec<&str> = roles
+                .into_iter()
+                .filter(|role| item_of_only(cand(role, "named")).is_some())
+                .collect();
+            assert_eq!(kept, Vec::<&str>::new());
+        }
+
+        #[test]
+        fn an_element_inside_an_article_is_dropped() {
+            let mut c = cand("link", "body");
+            c.in_article = true;
+            assert_eq!(item_of_only(c), None);
+        }
+    }
+
+    mod render_item {
+        use super::*;
+
+        #[test]
+        fn an_unnamed_post() {
+            let mut article = cand("article", "");
+            article.author = None;
+            assert_eq!(line_of(article), "[1] [post]\n");
+        }
+
+        #[test]
+        fn a_named_post() {
+            let mut article = cand("article", "");
+            article.author = Some("@alice".into());
+            assert_eq!(line_of(article), "[1] [post @alice]\n");
+        }
+
+        #[test]
+        fn a_nameless_element_shows_only_its_role() {
+            assert_eq!(line_of(cand("textbox", "")), "[1] textbox\n");
+        }
+
+        #[test]
+        fn a_value_follows_the_name() {
+            let mut c = cand("textbox", "Search");
+            c.value = Some("rust".into());
+            assert_eq!(line_of(c), "[1] textbox \"Search\" value=\"rust\"\n");
+        }
+
+        #[test]
+        fn quotes_and_backslashes_in_a_name_are_escaped() {
+            assert_eq!(
+                line_of(cand("link", "say \"hi\" \\ bye")),
+                "[1] link \"say \\\"hi\\\" \\\\ bye\"\n"
+            );
+        }
+
+        #[test]
+        fn quotes_in_a_value_are_escaped() {
+            let mut c = cand("textbox", "Q");
+            c.value = Some("a\"b".into());
+            assert_eq!(line_of(c), "[1] textbox \"Q\" value=\"a\\\"b\"\n");
+        }
+
+        #[test]
+        fn states_follow_the_value_in_braces() {
+            let mut c = cand("switch", "Alerts");
+            c.checked = Some(true);
+            c.focused = true;
+            assert_eq!(line_of(c), "[1] switch \"Alerts\" {checked focused}\n");
+        }
+
+        #[test]
+        fn a_region_follows_the_states() {
+            let mut c = cand("button", "Go");
+            c.disabled = true;
+            c.in_composer = true;
+            assert_eq!(line_of(c), "[1] button \"Go\" {disabled} (composer)\n");
+        }
+
+        #[test]
+        fn a_href_comes_last() {
+            let mut c = cand("link", "Home");
+            c.in_dialog = true;
+            c.href_path = Some("/home".into());
+            assert_eq!(line_of(c), "[1] link \"Home\" (dialog) -> /home\n");
+        }
+
+        #[test]
+        fn every_part_in_order() {
+            let mut c = cand("combobox", "Lang");
+            c.value = Some("ja".into());
+            c.expanded = Some(true);
+            c.in_sheet = true;
+            c.href_path = Some("/i/lang".into());
+            assert_eq!(
+                line_of(c),
+                "[1] combobox \"Lang\" value=\"ja\" {expanded} (sheet) -> /i/lang\n"
+            );
+        }
+    }
+
+    mod build {
+        use super::*;
+
+        #[test]
+        fn the_page_host_and_path_are_cleaned() {
+            let mut v = view(Vec::new());
+            v.page.host = "a@example.com".into();
+            v.page.path = "/someone/status/1234567890?x=1#t".into();
+            let snap = build(&v);
+            assert_eq!(
+                (snap.host, snap.path),
+                (
+                    "[email]".to_string(),
+                    "/someone/status/[number]".to_string()
+                )
+            );
+        }
+
+        #[test]
+        fn a_view_that_the_page_script_cut_stays_truncated() {
+            let mut v = view(vec![cand("button", "Go")]);
+            v.truncated = true;
+            assert!(build(&v).truncated);
+        }
+
+        #[test]
+        fn exactly_the_item_limit_is_not_truncated() {
+            let many: Vec<Candidate> = (0..MAX_ITEMS)
+                .map(|i| cand("button", &format!("b{i}")))
+                .collect();
+            assert!(!build(&view(many)).truncated);
+        }
+
+        #[test]
+        fn dropped_candidates_do_not_consume_reference_numbers_but_keep_their_index() {
+            let snap = build(&view(vec![cand("list", ""), cand("button", "Go")]));
+            assert_eq!(
+                snap.items
+                    .iter()
+                    .map(|i| (i.reference, i.candidate))
+                    .collect::<Vec<_>>(),
+                vec![(1, 1)]
+            );
+        }
+    }
 }

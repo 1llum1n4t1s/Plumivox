@@ -667,6 +667,87 @@ mod native {
         }
     }
 
+    #[cfg(test)]
+    mod accounts_to_write {
+        use super::*;
+
+        fn written(doc: Value) -> Value {
+            Value::Object(accounts_to_write(&doc))
+        }
+
+        #[test]
+        fn a_document_without_any_account_section() {
+            assert_eq!(written(json!({})), json!({}));
+        }
+
+        #[test]
+        fn an_existing_x_accounts_section_is_kept_as_is() {
+            let doc = json!({
+                "x_accounts": {"default_account": "main", "main": {"user_name": "alice", "extra": 1}},
+                "twitterapi_io": {"legacy": {"user_name": "bob"}}
+            });
+            assert_eq!(
+                written(doc),
+                json!({"default_account": "main", "main": {"user_name": "alice", "extra": 1}})
+            );
+        }
+
+        #[test]
+        fn an_empty_x_accounts_section_hides_the_legacy_section() {
+            let doc = json!({"x_accounts": {}, "twitterapi_io": {"legacy": {"user_name": "bob"}}});
+            assert_eq!(written(doc), json!({}));
+        }
+
+        #[test]
+        fn a_non_object_x_accounts_section_falls_back_to_the_legacy_section() {
+            let doc =
+                json!({"x_accounts": "broken", "twitterapi_io": {"legacy": {"user_name": "bob"}}});
+            assert_eq!(written(doc), json!({"legacy": {"user_name": "bob"}}));
+        }
+
+        #[test]
+        fn a_non_object_legacy_section() {
+            assert_eq!(written(json!({"twitterapi_io": "broken"})), json!({}));
+        }
+
+        #[test]
+        fn a_legacy_account_keeps_only_its_user_name() {
+            let doc =
+                json!({"twitterapi_io": {"main": {"user_name": "alice", "api_key": "secret"}}});
+            assert_eq!(written(doc), json!({"main": {"user_name": "alice"}}));
+        }
+
+        #[test]
+        fn a_legacy_account_without_a_user_name() {
+            let doc = json!({"twitterapi_io": {"main": {"api_key": "secret"}}});
+            assert_eq!(written(doc), json!({"main": {}}));
+        }
+
+        #[test]
+        fn a_legacy_account_with_a_non_string_user_name() {
+            let doc = json!({"twitterapi_io": {"main": {"user_name": 5}}});
+            assert_eq!(written(doc), json!({"main": {}}));
+        }
+
+        #[test]
+        fn a_legacy_entry_that_is_not_an_object() {
+            let doc = json!({"twitterapi_io": {"main": "alice"}});
+            assert_eq!(written(doc), json!({}));
+        }
+
+        #[test]
+        fn a_legacy_string_default_account_is_carried_over() {
+            let doc = json!({"twitterapi_io": {"default_account": "main", "main": {}}});
+            assert_eq!(written(doc), json!({"default_account": "main", "main": {}}));
+        }
+
+        #[test]
+        fn a_legacy_non_string_default_account_is_dropped() {
+            let doc = json!({"twitterapi_io": {"default_account": {"name": "main"}, "main": {}}});
+            assert_eq!(written(doc), json!({"main": {}}));
+        }
+    }
+
     #[cfg(all(test, target_os = "macos"))]
     mod tests {
         use super::*;
@@ -776,27 +857,272 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn conflicting_setup_modes_and_secret_arguments_are_rejected() {
-        for args in [
-            vec!["--check", "--login"],
-            vec!["--login", "--no-login"],
-            vec!["--set-default-account", "main", "--default-account", "main"],
-            vec!["--set-default-account", "main", "--no-login"],
-            vec!["--api-key", "secret"],
-            vec!["--prepare-key"],
-            vec!["--private-key-path", "key"],
-            vec!["--account", "default_account"],
-        ] {
-            assert!(
-                Options::parse(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).is_err()
+
+    mod options_parse {
+        use super::*;
+
+        fn parse(args: &[&str]) -> Result<Options> {
+            Options::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+        }
+
+        fn rejected_with(args: &[&str]) -> Option<String> {
+            parse(args).err().map(|e| e.code)
+        }
+
+        #[test]
+        fn no_arguments() {
+            let o = parse(&[]).unwrap();
+            assert_eq!(
+                (
+                    o.check,
+                    o.settings,
+                    o.account,
+                    o.default,
+                    o.set_default,
+                    o.login
+                ),
+                (false, None, None, None, None, None)
             );
         }
-        let options = Options::parse(&["--set-default-account".into(), "main".into()]).unwrap();
-        assert_eq!(options.set_default.as_deref(), Some("main"));
-        let options =
-            Options::parse(&["--account".into(), "work".into(), "--no-login".into()]).unwrap();
-        assert_eq!(options.account.as_deref(), Some("work"));
-        assert_eq!(options.login, Some(false));
+
+        #[test]
+        fn the_setup_flag_alone() {
+            assert!(!parse(&["--setup"]).unwrap().check);
+        }
+
+        #[test]
+        fn the_check_flag() {
+            assert!(parse(&["--check"]).unwrap().check);
+        }
+
+        #[test]
+        fn the_login_flag() {
+            assert_eq!(parse(&["--login"]).unwrap().login, Some(true));
+        }
+
+        #[test]
+        fn the_no_login_flag() {
+            assert_eq!(parse(&["--no-login"]).unwrap().login, Some(false));
+        }
+
+        #[test]
+        fn login_and_no_login_together() {
+            assert_eq!(
+                rejected_with(&["--login", "--no-login"]).as_deref(),
+                Some("MODE_INVALID")
+            );
+        }
+
+        #[test]
+        fn the_login_flag_twice() {
+            assert_eq!(
+                rejected_with(&["--login", "--login"]).as_deref(),
+                Some("MODE_INVALID")
+            );
+        }
+
+        #[test]
+        fn a_settings_path() {
+            assert_eq!(
+                parse(&["--settings-path", "C:/x/settings.json"])
+                    .unwrap()
+                    .settings,
+                Some(PathBuf::from("C:/x/settings.json"))
+            );
+        }
+
+        #[test]
+        fn an_account_name() {
+            assert_eq!(
+                parse(&["--account", "work"]).unwrap().account.as_deref(),
+                Some("work")
+            );
+        }
+
+        #[test]
+        fn a_default_account() {
+            assert_eq!(
+                parse(&["--default-account", "main"])
+                    .unwrap()
+                    .default
+                    .as_deref(),
+                Some("main")
+            );
+        }
+
+        #[test]
+        fn a_set_default_account() {
+            assert_eq!(
+                parse(&["--set-default-account", "main"])
+                    .unwrap()
+                    .set_default
+                    .as_deref(),
+                Some("main")
+            );
+        }
+
+        #[test]
+        fn an_account_with_no_login() {
+            let o = parse(&["--account", "work", "--no-login"]).unwrap();
+            assert_eq!((o.account.as_deref(), o.login), (Some("work"), Some(false)));
+        }
+
+        #[test]
+        fn a_default_account_with_login() {
+            let o = parse(&["--default-account", "main", "--login"]).unwrap();
+            assert_eq!((o.default.as_deref(), o.login), (Some("main"), Some(true)));
+        }
+
+        #[test]
+        fn a_value_flag_at_the_end() {
+            assert_eq!(
+                rejected_with(&["--account"]).as_deref(),
+                Some("MODE_INVALID")
+            );
+        }
+
+        #[test]
+        fn an_empty_value() {
+            assert_eq!(
+                rejected_with(&["--account", ""]).as_deref(),
+                Some("MODE_INVALID")
+            );
+        }
+
+        #[test]
+        fn a_value_that_looks_like_a_flag() {
+            assert_eq!(
+                rejected_with(&["--account", "--login"]).as_deref(),
+                Some("MODE_INVALID")
+            );
+        }
+
+        #[test]
+        fn an_unknown_flag() {
+            assert_eq!(
+                rejected_with(&["--no-such-option"]).as_deref(),
+                Some("MODE_INVALID")
+            );
+        }
+
+        #[test]
+        fn a_removed_secret_argument() {
+            assert_eq!(
+                rejected_with(&["--api-key", "secret"]).as_deref(),
+                Some("MODE_INVALID")
+            );
+        }
+
+        #[test]
+        fn a_removed_prepare_key_flag() {
+            assert_eq!(
+                rejected_with(&["--prepare-key"]).as_deref(),
+                Some("MODE_INVALID")
+            );
+        }
+
+        #[test]
+        fn a_removed_private_key_path() {
+            assert_eq!(
+                rejected_with(&["--private-key-path", "key"]).as_deref(),
+                Some("MODE_INVALID")
+            );
+        }
+
+        #[test]
+        fn check_with_login() {
+            assert_eq!(
+                rejected_with(&["--check", "--login"]).as_deref(),
+                Some("MODE_INVALID")
+            );
+        }
+
+        #[test]
+        fn check_with_a_default_account() {
+            assert_eq!(
+                rejected_with(&["--check", "--default-account", "main"]).as_deref(),
+                Some("MODE_INVALID")
+            );
+        }
+
+        #[test]
+        fn set_default_with_check() {
+            assert_eq!(
+                rejected_with(&["--set-default-account", "main", "--check"]).as_deref(),
+                Some("MODE_INVALID")
+            );
+        }
+
+        #[test]
+        fn set_default_with_a_default_account() {
+            assert_eq!(
+                rejected_with(&["--set-default-account", "main", "--default-account", "main"])
+                    .as_deref(),
+                Some("MODE_INVALID")
+            );
+        }
+
+        #[test]
+        fn set_default_with_no_login() {
+            assert_eq!(
+                rejected_with(&["--set-default-account", "main", "--no-login"]).as_deref(),
+                Some("MODE_INVALID")
+            );
+        }
+
+        #[test]
+        fn the_reserved_account_name() {
+            assert_eq!(
+                rejected_with(&["--account", "default_account"]).as_deref(),
+                Some("ACCOUNT_INVALID")
+            );
+        }
+
+        #[test]
+        fn the_reserved_account_name_in_another_case() {
+            assert_eq!(
+                rejected_with(&["--account", "Default_Account"]).as_deref(),
+                Some("ACCOUNT_INVALID")
+            );
+        }
+
+        #[test]
+        fn an_account_name_with_a_space() {
+            assert_eq!(
+                rejected_with(&["--account", "my work"]).as_deref(),
+                Some("ACCOUNT_INVALID")
+            );
+        }
+
+        #[test]
+        fn an_account_name_with_non_ascii_letters() {
+            assert_eq!(
+                rejected_with(&["--account", "仕事"]).as_deref(),
+                Some("ACCOUNT_INVALID")
+            );
+        }
+
+        #[test]
+        fn an_account_name_of_the_longest_allowed_length() {
+            let name = "a".repeat(64);
+            assert_eq!(parse(&["--account", &name]).unwrap().account, Some(name));
+        }
+
+        #[test]
+        fn an_account_name_one_character_too_long() {
+            let name = "a".repeat(65);
+            assert_eq!(
+                rejected_with(&["--account", &name]).as_deref(),
+                Some("ACCOUNT_INVALID")
+            );
+        }
+
+        #[test]
+        fn an_account_name_with_a_trailing_newline() {
+            assert_eq!(
+                rejected_with(&["--account", "work\n"]).as_deref(),
+                Some("ACCOUNT_INVALID")
+            );
+        }
     }
 }

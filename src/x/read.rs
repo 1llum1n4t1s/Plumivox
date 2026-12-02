@@ -1107,67 +1107,235 @@ mod tests {
         }
     }
 
-    #[test]
-    fn keyword_rules_are_kept() {
-        assert_eq!(validate_keyword("  hello world ").unwrap(), "hello world");
-        for no in [
-            "",
-            "   ",
-            "a\"b",
-            "a\\b",
-            "a\nb",
-            "a\u{2028}b",
-            &"x".repeat(513),
-        ] {
-            assert_eq!(
-                validate_keyword(no).unwrap_err().code,
-                "INVALID_SEARCH",
-                "{no:?}"
-            );
+    fn invalid_search_code<T>(result: Result<T>) -> String {
+        match result {
+            Ok(_) => "accepted".to_string(),
+            Err(e) => e.code.to_string(),
         }
-        assert!(validate_keyword(&"x".repeat(512)).is_ok());
     }
 
-    #[test]
-    fn search_time_needs_iso_with_zone() {
-        let (epoch, text) = search_time(Some(&json!("2026-10-01T00:00:00+09:00")))
-            .unwrap()
+    mod validate_keyword {
+        use super::*;
+
+        fn code(keyword: &str) -> String {
+            invalid_search_code(validate_keyword(keyword))
+        }
+
+        #[test]
+        fn a_phrase_with_surrounding_spaces_is_trimmed() {
+            assert_eq!(validate_keyword("  hello world ").unwrap(), "hello world");
+        }
+
+        #[test]
+        fn an_empty_phrase() {
+            assert_eq!(code(""), "INVALID_SEARCH");
+        }
+
+        #[test]
+        fn a_phrase_of_spaces_only() {
+            assert_eq!(code("   "), "INVALID_SEARCH");
+        }
+
+        #[test]
+        fn a_double_quote() {
+            assert_eq!(code("a\"b"), "INVALID_SEARCH");
+        }
+
+        #[test]
+        fn a_backslash() {
+            assert_eq!(code("a\\b"), "INVALID_SEARCH");
+        }
+
+        #[test]
+        fn a_control_character() {
+            assert_eq!(code("a\nb"), "INVALID_SEARCH");
+        }
+
+        #[test]
+        fn a_unicode_line_separator() {
+            assert_eq!(code("a\u{2028}b"), "INVALID_SEARCH");
+        }
+
+        #[test]
+        fn a_unicode_paragraph_separator() {
+            assert_eq!(code("a\u{2029}b"), "INVALID_SEARCH");
+        }
+
+        #[test]
+        fn the_longest_phrase_of_512_characters() {
+            assert_eq!(validate_keyword(&"x".repeat(512)).unwrap().len(), 512);
+        }
+
+        #[test]
+        fn a_phrase_of_513_characters() {
+            assert_eq!(code(&"x".repeat(513)), "INVALID_SEARCH");
+        }
+
+        #[test]
+        fn multibyte_characters_count_in_utf16_units() {
+            // 絵文字は UTF-16 で 2 単位。256 個でちょうど 512、257 個で超える
+            assert_eq!(
+                validate_keyword(&"😀".repeat(256)).unwrap().chars().count(),
+                256
+            );
+            assert_eq!(code(&"😀".repeat(257)), "INVALID_SEARCH");
+        }
+    }
+
+    mod search_time {
+        use super::*;
+
+        fn code(v: &Value) -> String {
+            invalid_search_code(search_time(Some(v)))
+        }
+
+        #[test]
+        fn an_offset_time_becomes_epoch_seconds_and_utc_text() {
+            assert_eq!(
+                search_time(Some(&json!("2026-10-01T00:00:00+09:00"))).unwrap(),
+                Some((1_790_780_400, "2026-09-30T15:00:00Z".to_string()))
+            );
+        }
+
+        #[test]
+        fn a_utc_time() {
+            assert_eq!(
+                search_time(Some(&json!("2026-10-01T00:00:00Z"))).unwrap(),
+                Some((1_790_812_800, "2026-10-01T00:00:00Z".to_string()))
+            );
+        }
+
+        #[test]
+        fn no_value() {
+            assert_eq!(search_time(None).unwrap(), None);
+        }
+
+        #[test]
+        fn a_null_value() {
+            assert_eq!(search_time(Some(&Value::Null)).unwrap(), None);
+        }
+
+        #[test]
+        fn a_date_without_a_time() {
+            assert_eq!(code(&json!("2026-10-01")), "INVALID_SEARCH");
+        }
+
+        #[test]
+        fn a_time_without_a_zone() {
+            assert_eq!(code(&json!("2026-10-01T00:00:00")), "INVALID_SEARCH");
+        }
+
+        #[test]
+        fn a_month_that_does_not_exist() {
+            assert_eq!(code(&json!("2026-13-01T00:00:00Z")), "INVALID_SEARCH");
+        }
+
+        #[test]
+        fn a_leap_second() {
+            assert_eq!(code(&json!("2026-10-01T00:00:60Z")), "INVALID_SEARCH");
+        }
+
+        #[test]
+        fn an_empty_string() {
+            assert_eq!(code(&json!("")), "INVALID_SEARCH");
+        }
+
+        #[test]
+        fn a_number() {
+            assert_eq!(code(&json!(5)), "INVALID_SEARCH");
+        }
+    }
+
+    mod search_request_from_input {
+        use super::*;
+
+        fn code(input: Value) -> String {
+            invalid_search_code(SearchRequest::from_input(&input))
+        }
+
+        #[test]
+        fn every_field_given() {
+            let request = SearchRequest::from_input(&json!({
+                "keyword": "rust",
+                "scope": "following",
+                "startTime": "2026-10-01T00:00:00Z",
+                "endTime": "2026-10-02T00:00:00Z",
+                "limit": 5,
+                "cursor": "c",
+            }))
             .unwrap();
-        assert_eq!(epoch, 1_790_780_400);
-        assert_eq!(text, "2026-09-30T15:00:00Z");
-        assert_eq!(search_time(None).unwrap(), None);
-        for no in [
-            "2026-10-01",
-            "2026-10-01T00:00:00",
-            "2026-13-01T00:00:00Z",
-            "2026-10-01T00:00:60Z",
-            "",
-        ] {
             assert_eq!(
-                search_time(Some(&json!(no))).unwrap_err().code,
-                "INVALID_SEARCH",
-                "{no}"
+                (
+                    request.keyword.as_str(),
+                    request.following,
+                    request.start,
+                    request.end,
+                    request.limit,
+                    request.cursor,
+                ),
+                (
+                    "rust",
+                    true,
+                    Some((1_790_812_800, "2026-10-01T00:00:00Z".to_string())),
+                    Some((1_790_899_200, "2026-10-02T00:00:00Z".to_string())),
+                    5,
+                    Some("c".to_string()),
+                )
             );
         }
-    }
 
-    #[test]
-    fn search_input_is_validated() {
-        let ok = SearchRequest::from_input(&json!({"keyword":"rust","scope":"following","startTime":"2026-10-01T00:00:00Z","endTime":"2026-10-02T00:00:00Z","limit":5})).unwrap();
-        assert!(ok.following && ok.limit == 5 && ok.cursor.is_none());
-        for bad in [
-            json!({"keyword":"x","scope":"others"}),
-            json!({"keyword":"x","startTime":"2026-10-02T00:00:00Z","endTime":"2026-10-01T00:00:00Z"}),
-            json!({"keyword":"x","cursor":""}),
-        ] {
-            assert!(SearchRequest::from_input(&bad).is_err(), "{bad}");
+        #[test]
+        fn only_a_keyword_uses_the_defaults() {
+            let request = SearchRequest::from_input(&json!({"keyword":"x"})).unwrap();
+            assert_eq!(
+                (
+                    request.following,
+                    request.start,
+                    request.end,
+                    request.limit,
+                    request.cursor
+                ),
+                (false, None, None, DEFAULT_LIMIT, None)
+            );
         }
-        assert_eq!(
-            SearchRequest::from_input(&json!({"keyword":"x"}))
-                .unwrap()
-                .limit,
-            DEFAULT_LIMIT
-        );
+
+        #[test]
+        fn a_scope_that_is_not_all_or_following() {
+            assert_eq!(
+                code(json!({"keyword":"x","scope":"others"})),
+                "INVALID_SEARCH"
+            );
+        }
+
+        #[test]
+        fn a_start_after_the_end() {
+            assert_eq!(
+                code(
+                    json!({"keyword":"x","startTime":"2026-10-02T00:00:00Z","endTime":"2026-10-01T00:00:00Z"})
+                ),
+                "INVALID_SEARCH"
+            );
+        }
+
+        #[test]
+        fn a_start_equal_to_the_end() {
+            assert_eq!(
+                code(
+                    json!({"keyword":"x","startTime":"2026-10-01T00:00:00Z","endTime":"2026-10-01T00:00:00Z"})
+                ),
+                "INVALID_SEARCH"
+            );
+        }
+
+        #[test]
+        fn an_empty_cursor() {
+            assert_eq!(code(json!({"keyword":"x","cursor":""})), "INVALID_CURSOR");
+        }
+
+        #[test]
+        fn a_limit_above_the_maximum() {
+            assert_eq!(code(json!({"keyword":"x","limit":51})), "INVALID_INPUT");
+        }
     }
 
     #[test]
@@ -1199,203 +1367,487 @@ mod tests {
         assert_eq!(seen, 3);
     }
 
-    #[test]
-    fn interpret_maps_statuses_and_rate_limits() {
-        let ok = observation(
-            Some(200),
-            Some(json!({"data": {"timeline": {"instructions": []}}})),
-            false,
-        );
-        assert!(matches!(interpret(&ok), Ok(Parsed::Body(_))));
-        let unrecognized = observation(Some(200), Some(json!({"data": {}})), false);
-        assert!(matches!(interpret(&unrecognized), Ok(Parsed::NoBody)));
-        let errors_only = observation(
-            Some(200),
-            Some(json!({"errors":[{"code":131,"message":"x"}]})),
-            false,
-        );
-        assert!(matches!(interpret(&errors_only), Ok(Parsed::ErrorsOnly)));
-        let mut run = Run {
-            collector: Collector::new(10, Skip::Off),
-            reached_end: false,
-            dom: false,
-            scrolls: 0,
-            last_cursor: None,
-        };
-        assert_eq!(
-            run.handle(&errors_only).err().unwrap().code,
-            "BROWSER_UNEXPECTED_SCREEN"
-        );
-        let no_body = observation(Some(200), None, false);
-        assert!(matches!(interpret(&no_body), Ok(Parsed::NoBody)));
-        let limited = observation(Some(429), None, false);
-        assert_eq!(interpret(&limited).err().unwrap().code, "RATE_LIMITED");
-        let by_code = observation(
-            Some(200),
-            Some(json!({"errors":[{"code":88,"message":"x"}]})),
-            false,
-        );
-        assert_eq!(interpret(&by_code).err().unwrap().code, "RATE_LIMITED");
-        let by_text = observation(
-            Some(200),
-            Some(json!({"errors":[{"message":"Rate limit exceeded"}]})),
-            false,
-        );
-        assert_eq!(interpret(&by_text).err().unwrap().code, "RATE_LIMITED");
-        for bad in [
-            observation(Some(500), None, false),
-            observation(None, None, true),
-            observation(Some(403), None, false),
-        ] {
+    fn code_of(result: Result<Parsed>) -> String {
+        match result {
+            Ok(_) => "accepted".to_string(),
+            Err(e) => e.code.to_string(),
+        }
+    }
+
+    fn body(value: Value) -> Observation {
+        observation(Some(200), Some(value), false)
+    }
+
+    mod interpret {
+        use super::*;
+
+        #[test]
+        fn a_timeline_body() {
+            let ok = body(json!({"data": {"timeline": {"instructions": []}}}));
+            assert!(matches!(interpret(&ok), Ok(Parsed::Body(_))));
+        }
+
+        #[test]
+        fn a_body_of_an_unrecognized_shape_is_filled_in_from_the_dom() {
+            let unrecognized = body(json!({"data": {}}));
+            assert!(matches!(interpret(&unrecognized), Ok(Parsed::NoBody)));
+        }
+
+        #[test]
+        fn a_body_that_could_not_be_read_is_filled_in_from_the_dom() {
+            assert!(matches!(
+                interpret(&observation(Some(200), None, false)),
+                Ok(Parsed::NoBody)
+            ));
+        }
+
+        #[test]
+        fn an_errors_only_body() {
+            let errors_only = body(json!({"errors":[{"code":131,"message":"x"}]}));
+            assert!(matches!(interpret(&errors_only), Ok(Parsed::ErrorsOnly)));
+        }
+
+        #[test]
+        fn the_last_success_status_299() {
+            assert!(matches!(
+                interpret(&observation(Some(299), None, false)),
+                Ok(Parsed::NoBody)
+            ));
+        }
+
+        #[test]
+        fn http_429_is_rate_limited() {
             assert_eq!(
-                interpret(&bad).err().unwrap().code,
+                code_of(interpret(&observation(Some(429), None, false))),
+                "RATE_LIMITED"
+            );
+        }
+
+        #[test]
+        fn rate_limit_code_88_in_a_200_body() {
+            let by_code = body(json!({"errors":[{"code":88,"message":"x"}]}));
+            assert_eq!(code_of(interpret(&by_code)), "RATE_LIMITED");
+        }
+
+        #[test]
+        fn rate_limit_text_in_any_case_in_a_200_body() {
+            let by_text = body(json!({"errors":[{"message":"RATE LIMIT EXCEEDED for you"}]}));
+            assert_eq!(code_of(interpret(&by_text)), "RATE_LIMITED");
+        }
+
+        #[test]
+        fn a_server_error_status() {
+            assert_eq!(
+                code_of(interpret(&observation(Some(500), None, false))),
+                "BROWSER_UNEXPECTED_SCREEN"
+            );
+        }
+
+        #[test]
+        fn a_forbidden_status() {
+            assert_eq!(
+                code_of(interpret(&observation(Some(403), None, false))),
+                "BROWSER_UNEXPECTED_SCREEN"
+            );
+        }
+
+        #[test]
+        fn the_first_non_success_status_300() {
+            assert_eq!(
+                code_of(interpret(&observation(Some(300), None, false))),
+                "BROWSER_UNEXPECTED_SCREEN"
+            );
+        }
+
+        #[test]
+        fn a_failed_load() {
+            assert_eq!(
+                code_of(interpret(&observation(None, None, true))),
+                "BROWSER_UNEXPECTED_SCREEN"
+            );
+        }
+
+        #[test]
+        fn a_failed_load_that_still_has_a_200_status() {
+            assert_eq!(
+                code_of(interpret(&observation(Some(200), None, true))),
                 "BROWSER_UNEXPECTED_SCREEN"
             );
         }
     }
 
-    #[test]
-    fn collector_dedups_truncates_and_reports_overflow() {
-        let mut c = Collector::new(2, Skip::Off);
-        c.ingest(posts(&["5", "4", "4"]), 1);
-        c.ingest(posts(&["3", "5"]), 2);
-        assert_eq!(ids(&c), ["5", "4"]);
-        assert!(c.overflow && c.full());
-        assert_eq!(c.skipped_promoted, 3);
+    mod collector {
+        use super::*;
+
+        #[test]
+        fn duplicates_in_one_batch_are_dropped() {
+            let mut c = Collector::new(5, Skip::Off);
+            c.ingest(posts(&["5", "4", "4"]), 0);
+            assert_eq!(ids(&c), ["5", "4"]);
+        }
+
+        #[test]
+        fn a_post_seen_in_an_earlier_batch_is_dropped() {
+            let mut c = Collector::new(5, Skip::Off);
+            c.ingest(posts(&["5", "4"]), 0);
+            c.ingest(posts(&["3", "5"]), 0);
+            assert_eq!(ids(&c), ["5", "4", "3"]);
+        }
+
+        #[test]
+        fn posts_beyond_the_limit_are_dropped_and_reported_as_overflow() {
+            let mut c = Collector::new(2, Skip::Off);
+            c.ingest(posts(&["5", "4", "3"]), 0);
+            assert_eq!(
+                (ids(&c), c.overflow, c.full()),
+                (vec!["5", "4"], true, true)
+            );
+        }
+
+        #[test]
+        fn exactly_the_limit_is_not_an_overflow() {
+            let mut c = Collector::new(2, Skip::Off);
+            c.ingest(posts(&["5", "4"]), 0);
+            assert_eq!(
+                (ids(&c), c.overflow, c.full()),
+                (vec!["5", "4"], false, true)
+            );
+        }
+
+        #[test]
+        fn promoted_counts_add_up_across_batches() {
+            let mut c = Collector::new(2, Skip::Off);
+            c.ingest(posts(&["5"]), 1);
+            c.ingest(posts(&[]), 2);
+            assert_eq!(c.skipped_promoted, 3);
+        }
+
+        #[test]
+        fn a_search_resume_drops_the_boundary_and_newer_posts() {
+            let mut c = Collector::new(5, Skip::AtOrAbove("100".into()));
+            c.ingest(posts(&["101", "100", "99", "98"]), 0);
+            assert_eq!(ids(&c), ["99", "98"]);
+        }
+
+        #[test]
+        fn a_search_resume_compares_ids_numerically() {
+            // 文字列順では "99" > "100" になるが、99 は境界 100 より古い
+            let mut c = Collector::new(5, Skip::AtOrAbove("100".into()));
+            c.ingest(posts(&["99"]), 0);
+            assert_eq!(ids(&c), ["99"]);
+        }
+
+        fn until_100() -> Skip {
+            Skip::UntilBoundary {
+                id: "100".into(),
+                newer_seen: false,
+                passed: false,
+            }
+        }
+
+        #[test]
+        fn a_boundary_resume_waits_while_only_newer_posts_arrive() {
+            let mut c = Collector::new(5, until_100());
+            c.ingest(posts(&["130", "120"]), 0);
+            assert_eq!((c.posts.is_empty(), c.awaiting_boundary()), (true, true));
+        }
+
+        #[test]
+        fn a_boundary_resume_keeps_the_posts_after_the_boundary() {
+            let mut c = Collector::new(5, until_100());
+            c.ingest(posts(&["130", "120"]), 0);
+            c.ingest(posts(&["100", "90", "80"]), 0);
+            assert_eq!((ids(&c), c.awaiting_boundary()), (vec!["90", "80"], false));
+        }
+
+        #[test]
+        fn a_boundary_resume_restarts_at_the_first_older_post_when_the_boundary_is_gone() {
+            let mut c = Collector::new(5, until_100());
+            c.ingest(posts(&["130", "95", "90"]), 0);
+            assert_eq!(ids(&c), ["95", "90"]);
+        }
+
+        #[test]
+        fn a_pinned_old_post_at_the_top_is_not_taken_for_passing_the_boundary() {
+            let mut c = Collector::new(5, until_100());
+            c.ingest(posts(&["10", "130", "100", "90"]), 0);
+            assert_eq!(ids(&c), ["90"]);
+        }
     }
 
-    #[test]
-    fn search_resume_drops_already_returned_ids() {
-        let mut c = Collector::new(5, Skip::AtOrAbove("100".into()));
-        c.ingest(posts(&["101", "100", "99", "98"]), 0);
-        assert_eq!(ids(&c), ["99", "98"]);
+    mod run_handle {
+        use super::*;
+
+        fn new_run() -> Run {
+            Run {
+                collector: Collector::new(5, Skip::Off),
+                reached_end: false,
+                dom: false,
+                scrolls: 0,
+                last_cursor: None,
+            }
+        }
+
+        fn page(entries: Value) -> Observation {
+            body(json!({"data": {"timeline": {"instructions": [
+                {"type": "TimelineAddEntries", "entries": entries}
+            ]}}}))
+        }
+
+        fn cursor_entry(value: &str) -> Value {
+            json!([{"content": {"cursorType": "Bottom", "value": value}}])
+        }
+
+        #[test]
+        fn an_empty_page_with_a_new_bottom_cursor_is_not_the_end() {
+            let mut run = new_run();
+            run.handle(&page(cursor_entry("a"))).unwrap();
+            assert_eq!(
+                (run.reached_end, run.last_cursor.as_deref()),
+                (false, Some("a"))
+            );
+        }
+
+        #[test]
+        fn an_empty_page_repeating_the_last_bottom_cursor_is_the_end() {
+            let mut run = new_run();
+            run.handle(&page(cursor_entry("a"))).unwrap();
+            run.handle(&page(cursor_entry("a"))).unwrap();
+            assert!(run.reached_end);
+        }
+
+        #[test]
+        fn an_empty_page_with_a_different_bottom_cursor_is_not_the_end() {
+            let mut run = new_run();
+            run.handle(&page(cursor_entry("a"))).unwrap();
+            run.handle(&page(cursor_entry("b"))).unwrap();
+            assert_eq!(
+                (run.reached_end, run.last_cursor.as_deref()),
+                (false, Some("b"))
+            );
+        }
+
+        #[test]
+        fn an_empty_page_without_a_cursor_is_the_end() {
+            let mut run = new_run();
+            run.handle(&page(json!([]))).unwrap();
+            assert!(run.reached_end);
+        }
+
+        #[test]
+        fn a_page_with_a_post_is_not_the_end() {
+            let mut run = new_run();
+            let entry =
+                json!([{"__typename": "Tweet", "rest_id": "7", "legacy": {"full_text": "t"}}]);
+            run.handle(&page(entry)).unwrap();
+            assert_eq!((run.reached_end, run.collector.posts.len()), (false, 1));
+        }
+
+        #[test]
+        fn a_page_with_only_an_ad_is_not_the_end() {
+            let mut run = new_run();
+            let entry = json!([{
+                "entryId": "promoted-1",
+                "content": {"__typename": "Tweet", "rest_id": "8", "legacy": {}}
+            }]);
+            run.handle(&page(entry)).unwrap();
+            assert_eq!(
+                (run.reached_end, run.collector.skipped_promoted),
+                (false, 1)
+            );
+        }
+
+        #[test]
+        fn an_unrecognized_body_switches_to_the_dom_instead_of_ending() {
+            let mut run = new_run();
+            run.handle(&body(json!({"data": {}}))).unwrap();
+            assert_eq!((run.reached_end, run.dom), (false, true));
+        }
+
+        #[test]
+        fn an_errors_only_body_fails_the_read() {
+            let mut run = new_run();
+            let errors_only = body(json!({"errors":[{"code":131,"message":"x"}]}));
+            assert_eq!(
+                run.handle(&errors_only).err().unwrap().code,
+                "BROWSER_UNEXPECTED_SCREEN"
+            );
+        }
+
+        #[test]
+        fn a_rate_limited_response_fails_the_read() {
+            let mut run = new_run();
+            let limited = observation(Some(429), None, false);
+            assert_eq!(run.handle(&limited).err().unwrap().code, "RATE_LIMITED");
+        }
     }
 
-    #[test]
-    fn boundary_resume_skips_through_the_boundary() {
-        let skip = || Skip::UntilBoundary {
-            id: "100".into(),
-            newer_seen: false,
-            passed: false,
-        };
-        let mut c = Collector::new(5, skip());
-        c.ingest(posts(&["130", "120"]), 0);
-        assert!(c.awaiting_boundary() && c.posts.is_empty());
-        c.ingest(posts(&["100", "90", "80"]), 0);
-        assert_eq!(ids(&c), ["90", "80"]);
-        assert!(!c.awaiting_boundary());
-        // 境界の投稿が消えていても、それより古い最初の投稿から再開する
-        let mut gone = Collector::new(5, skip());
-        gone.ingest(posts(&["130", "95", "90"]), 0);
-        assert_eq!(ids(&gone), ["95", "90"]);
-        // 先頭の古い固定投稿を境界の通過と取り違えない
-        let mut pinned = Collector::new(5, skip());
-        pinned.ingest(posts(&["10", "130", "100", "90"]), 0);
-        assert_eq!(ids(&pinned), ["90"]);
+    mod page_json {
+        use super::*;
+
+        fn outcome(n: &[&str], reached_end: bool, overflow: bool, missed: bool) -> Outcome {
+            Outcome {
+                posts: posts(n),
+                skipped_promoted: 2,
+                scrolls: 3,
+                reached_end,
+                overflow,
+                dom: false,
+                boundary_missed: missed,
+            }
+        }
+
+        fn binding() -> Binding<'static> {
+            Binding {
+                tool: TOOL_PROFILE,
+                account: "main",
+                user_name: "Alice",
+                conditions: "h",
+            }
+        }
+
+        fn page(out: &Outcome, limit: usize) -> Value {
+            let host = BrowserHost::new(None);
+            let cancel = CancelSignal::never();
+            let kept = std::sync::Mutex::new(None);
+            let ctx = ReadContext {
+                host: &host,
+                cancel: &cancel,
+                account: "main",
+                user_name: "Alice",
+                verify_account: None,
+                kept: &kept,
+            };
+            page_json(&ctx, out, limit, &binding())
+        }
+
+        #[test]
+        fn the_end_of_the_timeline() {
+            let v = page(&outcome(&["2", "1"], true, false, false), 20);
+            assert_eq!(
+                (
+                    &v["hasNextPage"],
+                    &v["nextCursor"],
+                    &v["coverage"]["stoppedBy"],
+                    &v["coverage"]["reachedEnd"],
+                    &v["coverage"]["skippedPromoted"],
+                    &v["coverage"]["source"],
+                ),
+                (
+                    &json!(false),
+                    &Value::Null,
+                    &json!("end"),
+                    &json!(true),
+                    &json!(2),
+                    &json!("network"),
+                )
+            );
+        }
+
+        #[test]
+        fn the_limit_reached_gives_a_cursor_at_the_oldest_post() {
+            let v = page(&outcome(&["2", "1"], false, false, false), 2);
+            assert_eq!(
+                (
+                    &v["hasNextPage"],
+                    &v["coverage"]["stoppedBy"],
+                    &v["coverage"]["tweetContinuationAvailable"]
+                ),
+                (&json!(true), &json!("limit"), &json!(true))
+            );
+            let next = v["nextCursor"].as_str().unwrap();
+            assert_eq!(cursor::decode(next, &binding()).unwrap().oldest_id, "1");
+        }
+
+        #[test]
+        fn overflow_after_the_end_still_counts_as_the_limit() {
+            let v = page(&outcome(&["2", "1"], true, true, false), 2);
+            assert_eq!(
+                (&v["hasNextPage"], &v["coverage"]["stoppedBy"]),
+                (&json!(true), &json!("limit"))
+            );
+        }
+
+        #[test]
+        fn a_timeout_with_posts_has_a_next_page() {
+            let v = page(&outcome(&["2", "1"], false, false, false), 20);
+            assert_eq!(
+                (
+                    &v["hasNextPage"],
+                    &v["coverage"]["stoppedBy"],
+                    &v["coverage"]["reachedEnd"]
+                ),
+                (&json!(true), &json!("timeout"), &json!(false))
+            );
+        }
+
+        #[test]
+        fn a_timeout_without_posts_has_no_next_page() {
+            let v = page(&outcome(&[], false, false, false), 20);
+            assert_eq!(
+                (
+                    &v["hasNextPage"],
+                    &v["nextCursor"],
+                    &v["coverage"]["stoppedBy"]
+                ),
+                (&json!(false), &Value::Null, &json!("timeout"))
+            );
+        }
+
+        #[test]
+        fn a_boundary_that_was_not_reached() {
+            let v = page(&outcome(&[], false, false, true), 20);
+            assert_eq!(
+                (
+                    &v["hasNextPage"],
+                    &v["nextCursor"],
+                    &v["coverage"]["tweetContinuationUnavailableReason"],
+                ),
+                (&json!(true), &Value::Null, &json!("scroll_limit"))
+            );
+        }
+
+        #[test]
+        fn an_oldest_post_whose_id_cannot_make_a_cursor() {
+            let v = page(&outcome(&["x"], false, false, false), 1);
+            assert_eq!(
+                (
+                    &v["hasNextPage"],
+                    &v["nextCursor"],
+                    &v["coverage"]["tweetContinuationUnavailableReason"],
+                ),
+                (&json!(true), &Value::Null, &json!("cursor_unavailable"))
+            );
+        }
+
+        #[test]
+        fn posts_read_from_the_dom_report_the_dom_source() {
+            let mut out = outcome(&["2"], true, false, false);
+            out.dom = true;
+            assert_eq!(page(&out, 20)["coverage"]["source"], "dom");
+        }
     }
 
-    #[test]
-    fn end_needs_a_timeline_with_no_posts_and_no_new_bottom_cursor() {
-        let page = |entries: Value| {
-            observation(
-                Some(200),
-                Some(json!({"data": {"timeline": {"instructions": [
-                    {"type": "TimelineAddEntries", "entries": entries}
-                ]}}})),
-                false,
-            )
-        };
-        let cursor = |value: &str| json!([{"content": {"cursorType": "Bottom", "value": value}}]);
-        let mut run = Run {
-            collector: Collector::new(5, Skip::Off),
-            reached_end: false,
-            dom: false,
-            scrolls: 0,
-            last_cursor: None,
-        };
-        // 空でも新しい Bottom cursor があれば、末尾ではない
-        run.handle(&page(cursor("a"))).unwrap();
-        assert!(!run.reached_end);
-        // 前回と同じ Bottom cursor の空ページは末尾
-        run.handle(&page(cursor("a"))).unwrap();
-        assert!(run.reached_end);
-        // cursor の無い空ページも末尾
-        run.reached_end = false;
-        run.handle(&page(json!([]))).unwrap();
-        assert!(run.reached_end);
-        // 形が認識できない本文は末尾ではなく DOM へ回す
-        run.reached_end = false;
-        run.handle(&observation(Some(200), Some(json!({"data": {}})), false))
-            .unwrap();
-        assert!(!run.reached_end && run.dom);
-    }
+    mod post_time {
+        use super::*;
 
-    #[test]
-    fn page_json_reports_coverage_and_cursor() {
-        let outcome = |n: &[&str], reached_end: bool, overflow: bool, missed: bool| Outcome {
-            posts: posts(n),
-            skipped_promoted: 2,
-            scrolls: 3,
-            reached_end,
-            overflow,
-            dom: false,
-            boundary_missed: missed,
-        };
-        let host = BrowserHost::new(None);
-        let cancel = CancelSignal::never();
-        let kept = std::sync::Mutex::new(None);
-        let ctx = ReadContext {
-            host: &host,
-            cancel: &cancel,
-            account: "main",
-            user_name: "Alice",
-            verify_account: None,
-            kept: &kept,
-        };
-        let conditions = "h";
-        let binding = Binding {
-            tool: TOOL_PROFILE,
-            account: "main",
-            user_name: "Alice",
-            conditions,
-        };
+        #[test]
+        fn a_post_with_a_created_at() {
+            let mut p = post("1");
+            p.created_at = Some("Wed Oct 10 20:19:24 +0000 2018".into());
+            assert_eq!(post_time(&p), 1_539_202_764);
+        }
 
-        let end = page_json(
-            &ctx,
-            &outcome(&["2", "1"], true, false, false),
-            20,
-            &binding,
-        );
-        assert_eq!(end["hasNextPage"], false);
-        assert_eq!(end["nextCursor"], Value::Null);
-        assert_eq!(end["coverage"]["stoppedBy"], "end");
-        assert_eq!(end["coverage"]["skippedPromoted"], 2);
+        #[test]
+        fn a_post_without_a_created_at_uses_the_snowflake_id() {
+            assert_eq!(post_time(&post("1")), 1_288_834_974);
+        }
 
-        let limit = page_json(
-            &ctx,
-            &outcome(&["2", "1"], false, false, false),
-            2,
-            &binding,
-        );
-        assert_eq!(limit["hasNextPage"], true);
-        assert_eq!(limit["coverage"]["stoppedBy"], "limit");
-        let next = limit["nextCursor"].as_str().unwrap();
-        assert_eq!(cursor::decode(next, &binding).unwrap().oldest_id, "1");
-
-        let missed = page_json(&ctx, &outcome(&[], false, false, true), 20, &binding);
-        assert_eq!(missed["hasNextPage"], true);
-        assert_eq!(missed["nextCursor"], Value::Null);
-        assert_eq!(
-            missed["coverage"]["tweetContinuationUnavailableReason"],
-            "scroll_limit"
-        );
-    }
-
-    #[test]
-    fn post_time_falls_back_to_the_snowflake() {
-        let mut p = post("1539202764000000000");
-        p.created_at = Some("Wed Oct 10 20:19:24 +0000 2018".into());
-        assert_eq!(post_time(&p), 1_539_202_764);
-        assert_eq!(post_time(&post("1")), 1_288_834_974);
+        #[test]
+        fn a_created_at_that_does_not_parse_uses_the_snowflake_id() {
+            let mut p = post("1");
+            p.created_at = Some("yesterday".into());
+            assert_eq!(post_time(&p), 1_288_834_974);
+        }
     }
 }

@@ -1294,4 +1294,158 @@ mod tests {
             Err(Forbidden::Location)
         );
     }
+
+    /// `check_element` の分岐の隙間（アカウント項目の判定と、判定の優先順位）
+    mod check_element {
+        use super::*;
+
+        fn in_sheet(mut c: Candidate) -> Candidate {
+            c.in_sheet = true;
+            c
+        }
+
+        fn in_dialog(mut c: Candidate) -> Candidate {
+            c.in_dialog = true;
+            c
+        }
+
+        #[test]
+        fn a_sheet_link_with_a_handle_is_an_account_item() {
+            let c = in_sheet(cand("UserCell", "link", "Bob @bob"));
+            assert_eq!(check_click(&c), Err(Forbidden::Testid));
+        }
+
+        #[test]
+        fn a_dialog_button_with_a_handle_is_an_account_item_not_a_dialog_button() {
+            let c = in_dialog(cand("", "button", "Bob @bob"));
+            assert_eq!(check_click(&c), Err(Forbidden::Testid));
+        }
+
+        #[test]
+        fn a_menu_item_with_a_full_width_handle_is_an_account_item() {
+            let c = cand("", "menuitem", "Bob ＠bob");
+            assert_eq!(check_click(&c), Err(Forbidden::Testid));
+        }
+
+        #[test]
+        fn a_radio_menu_item_naming_an_account_action_is_an_account_item() {
+            let c = cand("", "menuitemradio", "Log out");
+            assert_eq!(check_click(&c), Err(Forbidden::Testid));
+        }
+
+        #[test]
+        fn a_link_naming_an_action_on_a_handle_is_an_account_item() {
+            let c = cand("", "link", "Follow @bob");
+            assert_eq!(check_click(&c), Err(Forbidden::Testid));
+        }
+
+        #[test]
+        fn a_link_with_a_handle_and_no_verb_outside_a_dialog() {
+            let c = cand("", "link", "Bob @bob");
+            assert_eq!(check_click(&c), Ok(()));
+        }
+
+        #[test]
+        fn a_dialog_link_without_a_handle_is_not_an_account_item() {
+            let c = in_dialog(cand("", "link", "Home"));
+            assert_eq!(check_click(&c), Ok(()));
+        }
+
+        #[test]
+        fn a_button_in_a_post_whose_name_is_forbidden_reports_the_name_first() {
+            let mut c = cand("", "button", "Reply");
+            c.in_article = true;
+            assert_eq!(check_click(&c), Err(Forbidden::Testid));
+        }
+
+        #[test]
+        fn a_tab_in_a_post_is_a_post_button() {
+            let mut c = cand("", "tab", "Media");
+            c.in_article = true;
+            assert_eq!(check_click(&c), Err(Forbidden::ArticleButton));
+        }
+
+        #[test]
+        fn a_link_in_a_post_is_not_a_post_button() {
+            let mut c = cand("", "link", "Home");
+            c.in_article = true;
+            assert_eq!(check_click(&c), Ok(()));
+        }
+
+        #[test]
+        fn a_search_box_in_the_composer_is_allowed() {
+            let mut c = cand("", "searchbox", "Search");
+            c.in_composer = true;
+            assert_eq!(check_click(&c), Ok(()));
+        }
+
+        #[test]
+        fn a_link_in_the_composer_is_a_composer_button() {
+            let mut c = cand("", "link", "Home");
+            c.in_composer = true;
+            assert_eq!(check_click(&c), Err(Forbidden::ComposerButton));
+        }
+
+        #[test]
+        fn a_menu_item_in_a_dialog_that_is_not_a_close_control() {
+            let c = in_dialog(cand("", "menuitem", "Settings help"));
+            assert_eq!(check_click(&c), Err(Forbidden::DialogButton));
+        }
+
+        #[test]
+        fn a_dialog_button_with_a_close_name_in_upper_case_and_extra_spaces() {
+            let c = in_dialog(cand("", "button", "  NOT   now "));
+            assert_eq!(check_click(&c), Ok(()));
+        }
+
+        #[test]
+        fn a_dialog_button_whose_testid_ends_with_dismiss() {
+            let c = in_dialog(cand("sheetDismiss", "button", ""));
+            assert_eq!(check_click(&c), Ok(()));
+        }
+
+        #[test]
+        fn a_dialog_button_whose_testid_ends_with_back() {
+            let c = in_dialog(cand("app-bar-back", "button", ""));
+            assert_eq!(check_click(&c), Ok(()));
+        }
+    }
+
+    mod find {
+        use super::*;
+
+        #[test]
+        fn candidates_matching_every_condition_in_their_original_order() {
+            let list = vec![
+                cand("a", "button", "Close"),
+                cand("b", "link", "Close"),
+                cand("c", "button", "Close"),
+            ];
+            let found: Vec<&str> = find(&list, &Query::new().role("button"))
+                .iter()
+                .map(|c| c.testid.as_str())
+                .collect();
+            assert_eq!(found, vec!["a", "c"]);
+        }
+
+        #[test]
+        fn a_query_with_no_conditions_matches_everything() {
+            let list = vec![cand("a", "button", "x"), cand("b", "link", "y")];
+            assert_eq!(find(&list, &Query::new()).len(), 2);
+        }
+
+        #[test]
+        fn an_article_and_composer_region_filter() {
+            let mut in_post = cand("a", "button", "Share");
+            in_post.in_article = true;
+            let mut in_composer = cand("b", "button", "Share");
+            in_composer.in_composer = true;
+            let list = vec![in_post, in_composer, cand("c", "button", "Share")];
+            let found: Vec<&str> = find(&list, &Query::new().in_article(true))
+                .iter()
+                .map(|c| c.testid.as_str())
+                .collect();
+            assert_eq!(found, vec!["a"]);
+        }
+    }
 }

@@ -755,120 +755,551 @@ mod tests {
         items.iter().map(|item| item.to_string()).collect()
     }
 
-    #[test]
-    fn pack_options_refuse_signing_test_packages() {
-        let work = env::temp_dir().join("velopack-work");
-        let work_text = work.to_str().unwrap();
-        let parsed = PackOptions::parse(&strings(&["--work", work_text, "--sign"])).unwrap();
-        assert!(parsed.sign && parsed.pack_id == PROD_PACK_ID && parsed.version.is_none());
-        // 署名はビルド済みの実行ファイル（CI の前段の step の成果物）とは併用できる。
-        let binary = env::temp_dir().join("plumivox.exe");
-        assert!(
-            PackOptions::parse(&strings(&[
-                "--work",
-                work_text,
-                "--sign",
-                "--binary",
-                binary.to_str().unwrap()
-            ]))
-            .is_ok()
-        );
-        for bad in [
-            &["--work", work_text, "--sign", "--pack-id", TEST_PACK_ID][..],
-            &["--work", work_text, "--sign", "--version", "9.0.0"],
-            &["--work", work_text, "--pack-id", "1bad"],
-            &["--work", work_text, "--version", "9.0"],
-            &["--work", work_text, "--version", "09.0.0"],
-            &["--work", "relative"],
-            &["--sign"],
-            &["--work", work_text, "--work", work_text],
-            &["--work", work_text, "--unknown"],
-        ] {
-            assert!(PackOptions::parse(&strings(bad)).is_err(), "{bad:?}");
+    fn work_text() -> String {
+        env::temp_dir()
+            .join("velopack-work")
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    mod parse_options {
+        use super::*;
+
+        const VALUED: &[&str] = &["--work", "--version"];
+        const FLAGS: &[&str] = &["--sign"];
+
+        fn parse(args: &[&str]) -> Result<std::collections::BTreeMap<String, Option<String>>> {
+            parse_options(&strings(args), VALUED, FLAGS)
         }
-        let test = PackOptions::parse(&strings(&[
-            "--work",
-            work_text,
-            "--pack-id",
-            TEST_PACK_ID,
-            "--version",
-            "9.0.1",
-        ]))
-        .unwrap();
-        assert!(test.is_test_package());
+
+        #[test]
+        fn a_valued_option_keeps_its_value() {
+            let options = parse(&["--work", "/w"]).unwrap();
+            assert_eq!(options.get("--work"), Some(&Some("/w".to_string())));
+        }
+
+        #[test]
+        fn a_flag_has_no_value() {
+            let options = parse(&["--sign"]).unwrap();
+            assert_eq!(options.get("--sign"), Some(&None));
+        }
+
+        #[test]
+        fn no_arguments_give_no_options() {
+            assert_eq!(parse(&[]).unwrap().len(), 0);
+        }
+
+        #[test]
+        fn a_valued_option_at_the_end_is_refused() {
+            let error = parse(&["--work"]).unwrap_err().to_string();
+            assert_eq!(error, "--workに値が必要です");
+        }
+
+        #[test]
+        fn a_value_that_looks_like_an_option_is_refused() {
+            let error = parse(&["--work", "--sign"]).unwrap_err().to_string();
+            assert_eq!(error, "--workに値が必要です");
+        }
+
+        #[test]
+        fn an_empty_value_is_refused() {
+            let error = parse(&["--work", ""]).unwrap_err().to_string();
+            assert_eq!(error, "--workに値が必要です");
+        }
+
+        #[test]
+        fn an_unknown_option_is_refused() {
+            let error = parse(&["--other"]).unwrap_err().to_string();
+            assert_eq!(error, "未知のオプションです: --other");
+        }
+
+        #[test]
+        fn a_repeated_option_is_refused() {
+            let error = parse(&["--work", "/a", "--work", "/b"])
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, "--workが重複しています");
+        }
+
+        #[test]
+        fn a_repeated_flag_is_refused() {
+            let error = parse(&["--sign", "--sign"]).unwrap_err().to_string();
+            assert_eq!(error, "--signが重複しています");
+        }
     }
 
-    #[test]
-    fn package_version_is_read_without_cargo() {
-        let manifest = "[package]\nname = \"plumivox\"\nversion = \"1.0.14\"\n\n[dependencies]\nfoo = { version = \"9.9.9\" }\n";
-        assert_eq!(package_version(manifest).unwrap(), "1.0.14");
-        assert!(package_version("[package]\nversion = \"1.0\"\n").is_err());
-        assert!(package_version("[dependencies]\nversion = \"1.0.0\"\n").is_err());
-        // 実際の Cargo.toml も読める。
-        package_version(&fs::read_to_string(root().join("Cargo.toml")).unwrap()).unwrap();
+    mod pack_options {
+        use super::*;
+
+        fn parse(extra: &[&str]) -> Result<PackOptions> {
+            let work = work_text();
+            let mut args = vec!["--work", work.as_str()];
+            args.extend_from_slice(extra);
+            PackOptions::parse(&strings(&args))
+        }
+
+        fn refused(extra: &[&str]) -> String {
+            parse(extra).unwrap_err().to_string()
+        }
+
+        #[test]
+        fn signing_defaults_to_the_production_package_and_cargo_version() {
+            let parsed = parse(&["--sign"]).unwrap();
+            assert_eq!(
+                parsed,
+                PackOptions {
+                    work: PathBuf::from(work_text()),
+                    sign: true,
+                    pack_id: PROD_PACK_ID.into(),
+                    version: None,
+                    binary: None,
+                }
+            );
+        }
+
+        #[test]
+        fn signing_can_use_a_prebuilt_executable() {
+            let binary = env::temp_dir().join("plumivox.exe");
+            let parsed = parse(&["--sign", "--binary", binary.to_str().unwrap()]).unwrap();
+            assert_eq!(parsed.binary, Some(binary));
+        }
+
+        #[test]
+        fn signing_a_test_package_id_is_refused() {
+            assert_eq!(
+                refused(&["--sign", "--pack-id", TEST_PACK_ID]),
+                "--signは--pack-id・--version（隔離検証用）と併用できません"
+            );
+        }
+
+        #[test]
+        fn signing_an_explicit_version_is_refused() {
+            assert_eq!(
+                refused(&["--sign", "--version", "9.0.0"]),
+                "--signは--pack-id・--version（隔離検証用）と併用できません"
+            );
+        }
+
+        #[test]
+        fn a_pack_id_starting_with_a_digit_is_refused() {
+            assert_eq!(
+                refused(&["--pack-id", "1bad"]),
+                "packIdは英字で始まる英数字にしてください"
+            );
+        }
+
+        #[test]
+        fn a_pack_id_with_a_symbol_is_refused() {
+            assert_eq!(
+                refused(&["--pack-id", "Bad-Id"]),
+                "packIdは英字で始まる英数字にしてください"
+            );
+        }
+
+        #[test]
+        fn a_two_part_version_is_refused() {
+            assert_eq!(
+                refused(&["--version", "9.0"]),
+                "--versionはx.y.zで指定してください"
+            );
+        }
+
+        #[test]
+        fn a_version_with_a_leading_zero_is_refused() {
+            assert_eq!(
+                refused(&["--version", "09.0.0"]),
+                "--versionはx.y.zで指定してください"
+            );
+        }
+
+        #[test]
+        fn a_relative_work_folder_is_refused() {
+            let error = PackOptions::parse(&strings(&["--work", "relative"]))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error,
+                "--workには親参照を含まない絶対パスを指定してください"
+            );
+        }
+
+        #[test]
+        fn a_missing_work_folder_is_refused() {
+            let error = PackOptions::parse(&strings(&["--sign"]))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, "--work（空の作業フォルダー）が必要です");
+        }
+
+        #[test]
+        fn a_test_package_with_a_version_is_a_test_package() {
+            let parsed = parse(&["--pack-id", TEST_PACK_ID, "--version", "9.0.1"]).unwrap();
+            assert!(parsed.is_test_package());
+        }
+
+        #[test]
+        fn the_production_package_is_not_a_test_package() {
+            assert!(!parse(&[]).unwrap().is_test_package());
+        }
     }
 
-    #[test]
-    fn nupkg_must_hold_one_main_executable_and_updater() {
-        let base = strings(&[
-            "PlumivoxApp.nuspec",
-            "lib/app/plumivox.exe",
-            "lib/app/Squirrel.exe",
-            "lib/app/Plumivox_ExecutionStub.exe",
-            "lib/app/sq.version",
-        ]);
-        assert_eq!(package_pe_names(&base).unwrap().len(), 3);
-        assert!(package_pe_names(&base[..2]).is_err());
-        let mut duplicated = base.clone();
-        duplicated.push("LIB/APP/PLUMIVOX.EXE".into());
-        assert!(package_pe_names(&duplicated).is_err());
-        let mut ambiguous = base;
-        ambiguous.push("lib/../x.exe".into());
-        assert!(package_pe_names(&ambiguous).is_err());
-        assert!(contains_bytes(
-            b"xxPLUMIVOX_UPDATE_FEED_DIRyy",
-            TEST_BUILD_MARKER
-        ));
-        assert!(!contains_bytes(b"PLUMIVOX_UPDATE", TEST_BUILD_MARKER));
+    mod package_version {
+        use super::*;
+
+        #[test]
+        fn the_package_section_version_is_read_not_a_dependency_version() {
+            let manifest = "[package]\nname = \"plumivox\"\nversion = \"1.0.14\"\n\n[dependencies]\nfoo = { version = \"9.9.9\" }\n";
+            assert_eq!(package_version(manifest).unwrap(), "1.0.14");
+        }
+
+        #[test]
+        fn a_version_that_is_not_x_y_z_is_refused() {
+            let error = package_version("[package]\nversion = \"1.0\"\n")
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, "Cargo.tomlのversionがx.y.zではありません");
+        }
+
+        #[test]
+        fn a_version_outside_the_package_section_is_refused() {
+            let error = package_version("[dependencies]\nversion = \"1.0.0\"\n")
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, "Cargo.tomlの[package]のversionを読めません");
+        }
+
+        #[test]
+        fn the_real_cargo_toml_is_readable() {
+            let manifest = fs::read_to_string(root().join("Cargo.toml")).unwrap();
+            assert!(package_version(&manifest).is_ok());
+        }
     }
 
-    #[test]
-    fn publish_plan_puts_versioned_objects_first_and_the_manifest_last() {
-        let names = strings(&[
-            "releases.win.json",
-            "RELEASES",
-            "assets.win.json",
-            "PlumivoxApp-win-Setup.exe",
-            "PlumivoxApp-1.0.15-win-Setup.exe",
-            "PlumivoxApp-1.0.15-full.nupkg",
-        ]);
-        let plan = plan_uploads(&names, "win", PROD_PACK_ID).unwrap();
-        let order: Vec<_> = plan.iter().map(|upload| upload.name.as_str()).collect();
-        assert_eq!(
-            order,
-            [
-                "PlumivoxApp-1.0.15-full.nupkg",
-                "PlumivoxApp-1.0.15-win-Setup.exe",
-                "PlumivoxApp-win-Setup.exe",
-                "assets.win.json",
+    mod package_pe_names {
+        use super::*;
+
+        fn base() -> Vec<String> {
+            strings(&[
+                "PlumivoxApp.nuspec",
+                "lib/app/plumivox.exe",
+                "lib/app/Squirrel.exe",
+                "lib/app/Plumivox_ExecutionStub.exe",
+                "lib/app/sq.version",
+            ])
+        }
+
+        fn refused(names: &[String]) -> String {
+            package_pe_names(names).unwrap_err().to_string()
+        }
+
+        #[test]
+        fn only_exe_and_dll_names_are_returned() {
+            let mut names = base();
+            names.push("lib/app/native.DLL".into());
+            assert_eq!(
+                package_pe_names(&names).unwrap(),
+                [
+                    "lib/app/plumivox.exe",
+                    "lib/app/Squirrel.exe",
+                    "lib/app/Plumivox_ExecutionStub.exe",
+                    "lib/app/native.DLL"
+                ]
+            );
+        }
+
+        #[test]
+        fn a_missing_updater_is_refused() {
+            assert_eq!(
+                refused(&base()[..2]),
+                "nupkgにはlib/app/plumivox.exeとlib/app/Squirrel.exeがちょうど1つずつ必要です"
+            );
+        }
+
+        #[test]
+        fn a_duplicated_main_executable_in_another_case_is_refused() {
+            let mut names = base();
+            names.push("LIB/APP/PLUMIVOX.EXE".into());
+            assert_eq!(
+                refused(&names),
+                "nupkgにはlib/app/plumivox.exeとlib/app/Squirrel.exeがちょうど1つずつ必要です"
+            );
+        }
+
+        #[test]
+        fn a_parent_reference_is_refused() {
+            let mut names = base();
+            names.push("lib/../x.exe".into());
+            assert_eq!(
+                refused(&names),
+                "nupkgに許可されない名前があります: lib/../x.exe"
+            );
+        }
+
+        #[test]
+        fn a_backslash_is_refused() {
+            let mut names = base();
+            names.push("lib\\x.exe".into());
+            assert_eq!(
+                refused(&names),
+                "nupkgに許可されない名前があります: lib\\x.exe"
+            );
+        }
+
+        #[test]
+        fn an_alternate_data_stream_name_is_refused() {
+            let mut names = base();
+            names.push("lib/app/plumivox.exe:stream".into());
+            assert_eq!(
+                refused(&names),
+                "nupkgに許可されない名前があります: lib/app/plumivox.exe:stream"
+            );
+        }
+
+        #[test]
+        fn an_absolute_name_is_refused() {
+            let mut names = base();
+            names.push("/lib/x.exe".into());
+            assert_eq!(
+                refused(&names),
+                "nupkgに許可されない名前があります: /lib/x.exe"
+            );
+        }
+    }
+
+    mod contains_bytes {
+        use super::*;
+
+        #[test]
+        fn the_marker_inside_other_bytes_is_found() {
+            assert!(contains_bytes(
+                b"xxPLUMIVOX_UPDATE_FEED_DIRyy",
+                TEST_BUILD_MARKER
+            ));
+        }
+
+        #[test]
+        fn a_partial_marker_is_not_found() {
+            assert!(!contains_bytes(b"PLUMIVOX_UPDATE", TEST_BUILD_MARKER));
+        }
+    }
+
+    mod require_empty_plain_directory {
+        use super::*;
+
+        fn new_directory(label: &str) -> PathBuf {
+            let directory = env::temp_dir().join(format!(
+                "velopack-dir-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&directory).unwrap();
+            directory
+        }
+
+        fn refused(path: &Path) -> String {
+            require_empty_plain_directory(path).unwrap_err().to_string()
+        }
+
+        #[test]
+        fn an_empty_folder_outside_the_repository_is_accepted() {
+            let directory = new_directory("empty");
+            let result = require_empty_plain_directory(&directory);
+            fs::remove_dir(&directory).unwrap();
+            assert!(result.is_ok());
+        }
+
+        #[test]
+        fn a_missing_folder_is_refused() {
+            let missing = env::temp_dir().join("velopack-dir-missing-never-created");
+            assert_eq!(
+                refused(&missing),
+                "作業フォルダーは既存の空フォルダーにしてください"
+            );
+        }
+
+        #[test]
+        fn a_folder_with_a_file_is_refused() {
+            let directory = new_directory("filled");
+            fs::write(directory.join("keep.txt"), b"x").unwrap();
+            let error = refused(&directory);
+            fs::remove_dir_all(&directory).unwrap();
+            assert_eq!(error, "作業フォルダーは既存の空フォルダーにしてください");
+        }
+
+        #[test]
+        fn a_file_instead_of_a_folder_is_refused() {
+            let directory = new_directory("file");
+            let file = directory.join("plain.txt");
+            fs::write(&file, b"x").unwrap();
+            let error = refused(&file);
+            fs::remove_dir_all(&directory).unwrap();
+            assert_eq!(error, "作業フォルダーは既存の空フォルダーにしてください");
+        }
+
+        #[test]
+        fn an_empty_folder_inside_the_repository_is_refused() {
+            let directory = root()
+                .join("target")
+                .join(format!("velopack-dir-inside-{}", std::process::id()));
+            fs::create_dir_all(&directory).unwrap();
+            let error = refused(&directory);
+            fs::remove_dir(&directory).unwrap();
+            assert_eq!(error, "作業フォルダーはリポジトリの外にしてください");
+        }
+    }
+
+    mod order {
+        use super::*;
+
+        #[test]
+        fn the_releases_manifest_goes_last() {
+            assert_eq!(order("releases.win.json"), 3);
+        }
+
+        #[test]
+        fn the_legacy_releases_list_goes_before_the_manifest() {
+            assert_eq!(order("RELEASES"), 2);
+        }
+
+        #[test]
+        fn the_assets_manifest_goes_before_the_legacy_list() {
+            assert_eq!(order("assets.win.json"), 1);
+        }
+
+        #[test]
+        fn other_files_go_first() {
+            assert_eq!(order("PlumivoxApp-1.0.15-full.nupkg"), 0);
+        }
+    }
+
+    mod plan_uploads {
+        use super::*;
+
+        fn names() -> Vec<String> {
+            strings(&[
+                "releases.win.json",
                 "RELEASES",
-                "releases.win.json"
-            ]
-        );
-        let immutable: Vec<_> = plan.iter().map(|upload| upload.immutable).collect();
-        assert_eq!(immutable, [true, true, false, false, false, false]);
-        assert_eq!(plan[5].content_type, "application/json");
-        assert_eq!(plan[5].cache_control, "no-cache, must-revalidate");
-        assert_eq!(plan[0].cache_control, "public, max-age=31536000, immutable");
-        // 一覧・nupkg が無い、想定外の名前は拒否する。
-        assert!(plan_uploads(&names[1..], "win", PROD_PACK_ID).is_err());
-        assert!(plan_uploads(&strings(&["releases.win.json"]), "win", PROD_PACK_ID).is_err());
-        let mut odd = names.clone();
-        odd.push("../x".into());
-        assert!(plan_uploads(&odd, "win", PROD_PACK_ID).is_err());
-        let mut hidden = names;
-        hidden.push(".secret".into());
-        assert!(plan_uploads(&hidden, "win", PROD_PACK_ID).is_err());
+                "assets.win.json",
+                "PlumivoxApp-win-Setup.exe",
+                "PlumivoxApp-1.0.15-win-Setup.exe",
+                "PlumivoxApp-1.0.15-full.nupkg",
+            ])
+        }
+
+        fn plan(names: &[String]) -> Vec<Upload> {
+            plan_uploads(names, "win", PROD_PACK_ID).unwrap()
+        }
+
+        fn refused(names: &[String]) -> String {
+            plan_uploads(names, "win", PROD_PACK_ID)
+                .unwrap_err()
+                .to_string()
+        }
+
+        #[test]
+        fn versioned_objects_come_first_and_the_manifest_last() {
+            let plan = plan(&names());
+            let order: Vec<_> = plan.iter().map(|upload| upload.name.as_str()).collect();
+            assert_eq!(
+                order,
+                [
+                    "PlumivoxApp-1.0.15-full.nupkg",
+                    "PlumivoxApp-1.0.15-win-Setup.exe",
+                    "PlumivoxApp-win-Setup.exe",
+                    "assets.win.json",
+                    "RELEASES",
+                    "releases.win.json"
+                ]
+            );
+        }
+
+        #[test]
+        fn only_versioned_names_are_immutable() {
+            let plan = plan(&names());
+            let immutable: Vec<_> = plan.iter().map(|upload| upload.immutable).collect();
+            assert_eq!(immutable, [true, true, false, false, false, false]);
+        }
+
+        #[test]
+        fn the_manifest_is_json_and_must_be_revalidated() {
+            let plan = plan(&names());
+            assert_eq!(
+                (plan[5].content_type, plan[5].cache_control),
+                ("application/json", "no-cache, must-revalidate")
+            );
+        }
+
+        #[test]
+        fn a_versioned_nupkg_is_cached_forever() {
+            let plan = plan(&names());
+            assert_eq!(
+                (plan[0].content_type, plan[0].cache_control),
+                (
+                    "application/octet-stream",
+                    "public, max-age=31536000, immutable"
+                )
+            );
+        }
+
+        #[test]
+        fn an_executable_is_a_portable_executable() {
+            let plan = plan(&names());
+            assert_eq!(
+                plan[2].content_type,
+                "application/vnd.microsoft.portable-executable"
+            );
+        }
+
+        #[test]
+        fn the_legacy_list_is_plain_text() {
+            let plan = plan(&names());
+            assert_eq!(plan[4].content_type, "text/plain; charset=utf-8");
+        }
+
+        #[test]
+        fn a_missing_manifest_is_refused() {
+            let without_manifest = names()[1..].to_vec();
+            assert_eq!(refused(&without_manifest), "releases.win.jsonがありません");
+        }
+
+        #[test]
+        fn a_missing_full_nupkg_is_refused() {
+            assert_eq!(
+                refused(&strings(&["releases.win.json"])),
+                "full nupkgがありません"
+            );
+        }
+
+        #[test]
+        fn a_full_nupkg_of_another_package_is_refused() {
+            let names = strings(&["releases.win.json", "Other-1.0.15-full.nupkg"]);
+            assert_eq!(refused(&names), "full nupkgがありません");
+        }
+
+        #[test]
+        fn a_name_with_a_path_separator_is_refused() {
+            let mut names = names();
+            names.push("../x".into());
+            assert_eq!(refused(&names), "公開できない名前です: ../x");
+        }
+
+        #[test]
+        fn a_hidden_name_is_refused() {
+            let mut names = names();
+            names.push(".secret".into());
+            assert_eq!(refused(&names), "公開できない名前です: .secret");
+        }
+
+        #[test]
+        fn an_empty_name_is_refused() {
+            let mut names = names();
+            names.push(String::new());
+            assert_eq!(refused(&names), "公開できない名前です: ");
+        }
     }
 
     fn fixture_directory(files: &[(&str, &[u8])]) -> PathBuf {
@@ -888,65 +1319,206 @@ mod tests {
     }
 
     /// 実 curl と偽の S3 サーバーで、条件付き作成・置き換え・読み直し・順序を確かめる。
-    #[test]
-    fn publish_is_conditional_for_versioned_objects_and_verifies_bytes() {
-        let nupkg: &[u8] = b"nupkg bytes";
-        let manifest: &[u8] = b"{\"Assets\":[]}";
-        let directory = fixture_directory(&[
-            ("PlumivoxApp-1.0.15-full.nupkg", nupkg),
-            ("releases.win.json", manifest),
-        ]);
-        let uploads = plan_uploads(
-            &strings(&["PlumivoxApp-1.0.15-full.nupkg", "releases.win.json"]),
-            "win",
-            PROD_PACK_ID,
-        )
-        .unwrap();
-        let (store, handle) = crate::r2::tests::server(vec![
-            ("200 OK", vec![]),
-            ("200 OK", nupkg.to_vec()),
-            ("200 OK", vec![]),
-            ("200 OK", manifest.to_vec()),
-        ]);
-        publish_uploads(&store, &directory, &uploads).unwrap();
-        let requests = handle.join().unwrap();
-        let text: Vec<String> = requests
-            .iter()
-            .map(|request| String::from_utf8_lossy(request).to_lowercase())
-            .collect();
-        assert!(text[0].starts_with("put /velopack/plumivoxapp-1.0.15-full.nupkg "));
-        assert!(text[0].contains("if-none-match: *"));
-        assert!(text[0].contains("cache-control: public, max-age=31536000, immutable"));
-        assert!(text[1].starts_with("get /velopack/plumivoxapp-1.0.15-full.nupkg "));
-        assert!(text[2].starts_with("put /velopack/releases.win.json "));
-        assert!(!text[2].contains("if-none-match"));
-        assert!(text[2].contains("content-type: application/json"));
-        assert!(text[2].contains("cache-control: no-cache, must-revalidate"));
-        assert!(requests[2].ends_with(manifest));
+    mod publish_uploads {
+        use super::*;
 
-        // 既存（412）でも同じ内容なら成功、違えば失敗し、一覧は置かない。
-        let (store, handle) = crate::r2::tests::server(vec![
-            ("412 Precondition Failed", vec![]),
-            ("200 OK", nupkg.to_vec()),
-            ("200 OK", vec![]),
-            ("200 OK", manifest.to_vec()),
-        ]);
-        publish_uploads(&store, &directory, &uploads).unwrap();
-        handle.join().unwrap();
-        let (store, handle) = crate::r2::tests::server(vec![
-            ("412 Precondition Failed", vec![]),
-            ("200 OK", b"other bytes".to_vec()),
-        ]);
-        let error = publish_uploads(&store, &directory, &uploads)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("上書きしません"), "{error}");
-        let requests = handle.join().unwrap();
-        assert_eq!(requests.len(), 2);
-        // 置き換えのはずの固定名で 412 が返るのは異常として扱う。
-        let (store, handle) = crate::r2::tests::server(vec![("412 Precondition Failed", vec![])]);
-        assert!(publish_uploads(&store, &directory, &uploads[1..]).is_err());
-        handle.join().unwrap();
-        let _ = fs::remove_dir_all(directory);
+        const NUPKG: &[u8] = b"nupkg bytes";
+        const MANIFEST: &[u8] = b"{\"Assets\":[]}";
+
+        /// 偽サーバーの応答を並べて公開し、結果・受けた要求（小文字化）・生の要求を返す。
+        fn publish_with(
+            responses: Vec<(&'static str, Vec<u8>)>,
+            skip_nupkg: bool,
+        ) -> (Result, Vec<String>, Vec<Vec<u8>>) {
+            let directory = fixture_directory(&[
+                ("PlumivoxApp-1.0.15-full.nupkg", NUPKG),
+                ("releases.win.json", MANIFEST),
+            ]);
+            let uploads = plan_uploads(
+                &strings(&["PlumivoxApp-1.0.15-full.nupkg", "releases.win.json"]),
+                "win",
+                PROD_PACK_ID,
+            )
+            .unwrap();
+            let planned = if skip_nupkg {
+                &uploads[1..]
+            } else {
+                &uploads[..]
+            };
+            let (store, handle) = crate::r2::tests::server(responses);
+            let result = publish_uploads(&store, &directory, planned);
+            let requests = handle.join().unwrap();
+            fs::remove_dir_all(directory).unwrap();
+            let text = requests
+                .iter()
+                .map(|request| String::from_utf8_lossy(request).to_lowercase())
+                .collect();
+            (result, text, requests)
+        }
+
+        fn fresh() -> (Result, Vec<String>, Vec<Vec<u8>>) {
+            publish_with(
+                vec![
+                    ("200 OK", vec![]),
+                    ("200 OK", NUPKG.to_vec()),
+                    ("200 OK", vec![]),
+                    ("200 OK", MANIFEST.to_vec()),
+                ],
+                false,
+            )
+        }
+
+        #[test]
+        fn a_fresh_publish_succeeds() {
+            let (result, _, _) = fresh();
+            assert!(result.is_ok());
+        }
+
+        #[test]
+        fn the_versioned_object_is_created_only_if_absent() {
+            let (_, text, _) = fresh();
+            assert_eq!(
+                (
+                    text[0].starts_with("put /velopack/plumivoxapp-1.0.15-full.nupkg "),
+                    text[0].contains("if-none-match: *"),
+                ),
+                (true, true)
+            );
+        }
+
+        #[test]
+        fn the_versioned_object_is_cached_forever() {
+            let (_, text, _) = fresh();
+            assert!(text[0].contains("cache-control: public, max-age=31536000, immutable"));
+        }
+
+        #[test]
+        fn the_versioned_object_is_read_back_right_after_it_is_put() {
+            let (_, text, _) = fresh();
+            assert!(text[1].starts_with("get /velopack/plumivoxapp-1.0.15-full.nupkg "));
+        }
+
+        #[test]
+        fn the_manifest_is_replaced_without_a_condition() {
+            let (_, text, _) = fresh();
+            assert_eq!(
+                (
+                    text[2].starts_with("put /velopack/releases.win.json "),
+                    text[2].contains("if-none-match"),
+                ),
+                (true, false)
+            );
+        }
+
+        #[test]
+        fn the_manifest_is_json_and_must_be_revalidated() {
+            let (_, text, _) = fresh();
+            assert_eq!(
+                (
+                    text[2].contains("content-type: application/json"),
+                    text[2].contains("cache-control: no-cache, must-revalidate"),
+                ),
+                (true, true)
+            );
+        }
+
+        #[test]
+        fn the_manifest_body_is_sent_unchanged() {
+            let (_, _, requests) = fresh();
+            assert!(requests[2].ends_with(MANIFEST));
+        }
+
+        #[test]
+        fn an_existing_object_with_the_same_bytes_is_a_success() {
+            let (result, _, _) = publish_with(
+                vec![
+                    ("412 Precondition Failed", vec![]),
+                    ("200 OK", NUPKG.to_vec()),
+                    ("200 OK", vec![]),
+                    ("200 OK", MANIFEST.to_vec()),
+                ],
+                false,
+            );
+            assert!(result.is_ok());
+        }
+
+        #[test]
+        fn an_existing_object_with_other_bytes_is_refused() {
+            let (result, _, _) = publish_with(
+                vec![
+                    ("412 Precondition Failed", vec![]),
+                    ("200 OK", b"other bytes".to_vec()),
+                ],
+                false,
+            );
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "velopack/PlumivoxApp-1.0.15-full.nupkgは既に別の内容で公開されています（上書きしません）"
+            );
+        }
+
+        #[test]
+        fn the_manifest_is_not_put_after_a_refused_object() {
+            let (_, _, requests) = publish_with(
+                vec![
+                    ("412 Precondition Failed", vec![]),
+                    ("200 OK", b"other bytes".to_vec()),
+                ],
+                false,
+            );
+            assert_eq!(requests.len(), 2);
+        }
+
+        #[test]
+        fn bytes_that_differ_after_a_normal_put_are_refused() {
+            let (result, _, _) = publish_with(
+                vec![("200 OK", vec![]), ("200 OK", b"other bytes".to_vec())],
+                false,
+            );
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "velopack/PlumivoxApp-1.0.15-full.nupkgの保存内容が一致しません"
+            );
+        }
+
+        #[test]
+        fn a_precondition_failure_on_a_replaced_name_is_refused() {
+            let (result, _, _) = publish_with(vec![("412 Precondition Failed", vec![])], true);
+            assert!(result.is_err());
+        }
+    }
+
+    mod publish {
+        use super::*;
+
+        fn dry_run(files: &[(&str, &[u8])]) -> Result {
+            let directory = fixture_directory(files);
+            let result = publish(&PublishOptions {
+                packages: directory.clone(),
+                channel: "win".into(),
+                pack_id: PROD_PACK_ID.into(),
+                dry_run: true,
+            });
+            fs::remove_dir_all(directory).unwrap();
+            result
+        }
+
+        #[test]
+        fn a_dry_run_over_a_complete_folder_succeeds() {
+            let result = dry_run(&[
+                ("PlumivoxApp-1.0.15-full.nupkg", b"x"),
+                ("releases.win.json", b"{}"),
+            ]);
+            assert!(result.is_ok());
+        }
+
+        #[test]
+        fn a_dry_run_without_the_manifest_is_refused() {
+            let result = dry_run(&[("PlumivoxApp-1.0.15-full.nupkg", b"x")]);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "releases.win.jsonがありません"
+            );
+        }
     }
 }

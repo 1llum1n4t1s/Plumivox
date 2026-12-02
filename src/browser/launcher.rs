@@ -699,30 +699,170 @@ mod tests {
         port
     }
 
-    #[test]
-    fn http_get_decodes_content_length_and_chunked_bodies() {
-        let port = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello-extra");
-        let body = http_get_localhost(port, "/json/version", Duration::from_secs(3));
-        assert_eq!(body.as_deref(), Some("hello"));
-
-        let port = serve_once(
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;ext=1\r\nde\r\n0\r\n\r\n",
-        );
-        let body = http_get_localhost(port, "/json/version", Duration::from_secs(3));
-        assert_eq!(body.as_deref(), Some("abcde"));
+    /// 1 回だけ接続を受け、受けた要求（ヘッダーまで）を返す loopback の偽サーバー
+    fn serve_capturing(response: &'static [u8]) -> (u16, std::sync::mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let _ = sent.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            stream.write_all(response).unwrap();
+        });
+        (port, received)
     }
 
-    #[test]
-    fn http_get_rejects_non_200_and_truncated_chunks() {
-        let port = serve_once(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nno");
-        assert_eq!(
-            http_get_localhost(port, "/json/version", Duration::from_secs(3)),
-            None
-        );
-        let port = serve_once(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nabc");
-        assert_eq!(
-            http_get_localhost(port, "/json/version", Duration::from_secs(3)),
-            None
-        );
+    fn get(response: &'static [u8]) -> Option<String> {
+        http_get_localhost(
+            serve_once(response),
+            "/json/version",
+            Duration::from_secs(3),
+        )
+    }
+
+    mod http_get_localhost {
+        use super::*;
+
+        #[test]
+        fn a_body_with_a_content_length() {
+            assert_eq!(
+                get(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"),
+                Some("hello".to_string())
+            );
+        }
+
+        #[test]
+        fn bytes_after_the_content_length_are_dropped() {
+            assert_eq!(
+                get(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello-extra"),
+                Some("hello".to_string())
+            );
+        }
+
+        #[test]
+        fn a_content_length_header_in_any_case() {
+            assert_eq!(
+                get(b"HTTP/1.1 200 OK\r\ncontent-LENGTH: 2\r\n\r\nokay"),
+                Some("ok".to_string())
+            );
+        }
+
+        #[test]
+        fn a_body_without_a_length_ends_when_the_server_closes() {
+            assert_eq!(
+                get(b"HTTP/1.1 200 OK\r\n\r\nuntil-close"),
+                Some("until-close".to_string())
+            );
+        }
+
+        #[test]
+        fn a_chunked_body_with_a_chunk_extension() {
+            assert_eq!(
+                get(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;ext=1\r\nde\r\n0\r\n\r\n"
+                ),
+                Some("abcde".to_string())
+            );
+        }
+
+        #[test]
+        fn a_chunked_header_in_upper_case() {
+            assert_eq!(
+                get(b"HTTP/1.1 200 OK\r\nTRANSFER-ENCODING: Chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n"),
+                Some("hi".to_string())
+            );
+        }
+
+        #[test]
+        fn a_chunk_size_in_upper_case_hex() {
+            assert_eq!(
+                get(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n"
+                ),
+                Some("0123456789".to_string())
+            );
+        }
+
+        #[test]
+        fn a_chunked_body_cut_before_the_chunk_ends() {
+            assert_eq!(
+                get(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nabc"),
+                None
+            );
+        }
+
+        #[test]
+        fn a_chunk_size_that_is_not_hex() {
+            assert_eq!(
+                get(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nab\r\n0\r\n\r\n"),
+                None
+            );
+        }
+
+        #[test]
+        fn a_non_200_status() {
+            assert_eq!(
+                get(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nno"),
+                None
+            );
+        }
+
+        #[test]
+        fn a_status_line_with_no_code() {
+            assert_eq!(get(b"HTTP/1.1\r\nContent-Length: 2\r\n\r\nno"), None);
+        }
+
+        #[test]
+        fn a_reply_that_is_not_http() {
+            assert_eq!(get(b"hello there"), None);
+        }
+
+        #[test]
+        fn a_reply_with_no_end_of_headers() {
+            assert_eq!(get(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"), None);
+        }
+
+        #[test]
+        fn a_body_that_is_not_utf8() {
+            assert_eq!(
+                get(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n\xff\xfe"),
+                None
+            );
+        }
+
+        #[test]
+        fn an_empty_body() {
+            assert_eq!(
+                get(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+                Some(String::new())
+            );
+        }
+
+        #[test]
+        fn a_port_where_nothing_listens() {
+            let port = {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.local_addr().unwrap().port()
+            };
+            assert_eq!(
+                http_get_localhost(port, "/json/version", Duration::from_millis(500)),
+                None
+            );
+        }
+
+        #[test]
+        fn the_request_names_the_path_the_loopback_host_and_closes_the_connection() {
+            let (port, received) =
+                serve_capturing(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx");
+            http_get_localhost(port, "/json/version", Duration::from_secs(3));
+            assert_eq!(
+                received.recv().unwrap(),
+                format!(
+                    "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
+                )
+            );
+        }
     }
 }

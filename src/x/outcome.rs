@@ -292,156 +292,407 @@ mod tests {
         json!({"data":{"create_tweet":{"tweet_results":{"result":{"rest_id":id}}}}})
     }
 
-    #[test]
-    fn a_post_by_another_author_is_account_mismatch_with_the_id() {
-        let by = |core: Value| {
-            obs(
+    fn by(core: Value) -> Observation {
+        obs(
+            Some(200),
+            Some(json!({"data":{"create_tweet":{"tweet_results":{"result":
+                {"rest_id":"55","core":core}}}}})),
+            false,
+        )
+    }
+
+    mod judge {
+        use super::*;
+
+        fn posted(id: &str) -> Verdict {
+            Verdict::Posted {
+                tweet_id: id.into(),
+                confirmed_by: ConfirmedBy::Response,
+            }
+        }
+
+        #[test]
+        fn a_created_post_with_a_numeric_id() {
+            let ok = obs(Some(200), Some(created("123")), false);
+            assert_eq!(judge(true, Some(&ok), None, USER), posted("123"));
+        }
+
+        #[test]
+        fn an_id_wrapped_in_a_tweet_object() {
+            let wrapped = obs(
                 Some(200),
-                Some(json!({"data":{"create_tweet":{"tweet_results":{"result":
-                    {"rest_id":"55","core":core}}}}})),
+                Some(
+                    json!({"data":{"create_tweet":{"tweet_results":{"result":{"tweet":{"rest_id":"9"}}}}}}),
+                ),
                 false,
-            )
-        };
-        let other = [
-            json!({"user_results":{"result":{"legacy":{"screen_name":"Bob"}}}}),
-            json!({"user_results":{"result":{"core":{"screen_name":"Bob"}}}}),
-            json!({"screen_name":"Bob"}),
-        ];
-        for core in other {
-            let verdict = judge(true, Some(&by(core)), None, USER);
+            );
+            assert_eq!(judge(true, Some(&wrapped), None, USER), posted("9"));
+        }
+
+        #[test]
+        fn errors_next_to_a_numeric_id_are_still_a_success() {
+            let both = obs(
+                Some(200),
+                Some(json!({"errors":[{"code":344}],"data":created("5")["data"].clone()})),
+                false,
+            );
+            assert_eq!(judge(true, Some(&both), None, USER), posted("5"));
+        }
+
+        #[test]
+        fn the_last_2xx_status_299() {
+            let ok = obs(Some(299), Some(created("123")), false);
+            assert_eq!(judge(true, Some(&ok), None, USER), posted("123"));
+        }
+
+        #[test]
+        fn an_empty_id() {
+            let bad = obs(Some(200), Some(created("")), false);
             assert_eq!(
-                verdict,
+                judge(true, Some(&bad), None, USER),
+                Verdict::Uncertain(Uncertain::NoPostId)
+            );
+        }
+
+        #[test]
+        fn an_id_with_a_letter() {
+            let bad = obs(Some(200), Some(created("12a")), false);
+            assert_eq!(
+                judge(true, Some(&bad), None, USER),
+                Verdict::Uncertain(Uncertain::NoPostId)
+            );
+        }
+
+        #[test]
+        fn an_id_longer_than_30_digits() {
+            let bad = obs(Some(200), Some(created(&"1".repeat(31))), false);
+            assert_eq!(
+                judge(true, Some(&bad), None, USER),
+                Verdict::Uncertain(Uncertain::NoPostId)
+            );
+        }
+
+        #[test]
+        fn a_body_with_neither_an_id_nor_errors() {
+            let empty = obs(Some(200), Some(json!({"data":{}})), false);
+            assert_eq!(
+                judge(true, Some(&empty), None, USER),
+                Verdict::Uncertain(Uncertain::NoPostId)
+            );
+        }
+
+        #[test]
+        fn a_body_with_an_empty_errors_array() {
+            let empty = obs(Some(200), Some(json!({"errors":[]})), false);
+            assert_eq!(
+                judge(true, Some(&empty), None, USER),
+                Verdict::Uncertain(Uncertain::NoPostId)
+            );
+        }
+
+        #[test]
+        fn a_2xx_body_with_errors_and_no_id_is_rejected_with_the_body() {
+            let body = json!({"errors":[{"code":226}]});
+            let rejected = obs(Some(200), Some(body.clone()), false);
+            assert_eq!(
+                judge(true, Some(&rejected), None, USER),
+                Verdict::Rejected {
+                    http_status: 200,
+                    body: Some(body)
+                }
+            );
+        }
+
+        #[test]
+        fn a_4xx_status_is_rejected_with_its_body() {
+            let body = json!({"errors":[{"code":344}]});
+            let limited = obs(Some(429), Some(body.clone()), false);
+            assert_eq!(
+                judge(true, Some(&limited), None, USER),
+                Verdict::Rejected {
+                    http_status: 429,
+                    body: Some(body)
+                }
+            );
+        }
+
+        #[test]
+        fn the_first_4xx_status_400_without_a_body() {
+            let bad = obs(Some(400), None, false);
+            assert_eq!(
+                judge(true, Some(&bad), None, USER),
+                Verdict::Rejected {
+                    http_status: 400,
+                    body: None
+                }
+            );
+        }
+
+        #[test]
+        fn a_5xx_status() {
+            let down = obs(Some(503), None, false);
+            assert_eq!(
+                judge(true, Some(&down), None, USER),
+                Verdict::Uncertain(Uncertain::ServerError)
+            );
+        }
+
+        #[test]
+        fn a_redirect_status() {
+            let moved = obs(Some(302), None, false);
+            assert_eq!(
+                judge(true, Some(&moved), None, USER),
+                Verdict::Uncertain(Uncertain::UnexpectedStatus)
+            );
+        }
+
+        #[test]
+        fn a_response_without_a_status() {
+            let none = obs(None, None, false);
+            assert_eq!(
+                judge(true, Some(&none), None, USER),
+                Verdict::Uncertain(Uncertain::UnexpectedStatus)
+            );
+        }
+
+        #[test]
+        fn a_failed_load() {
+            let failed = obs(None, None, true);
+            assert_eq!(
+                judge(true, Some(&failed), None, USER),
+                Verdict::Uncertain(Uncertain::LoadFailed)
+            );
+        }
+
+        #[test]
+        fn no_response_after_a_request() {
+            assert_eq!(
+                judge(true, None, None, USER),
+                Verdict::Uncertain(Uncertain::NoResponse)
+            );
+        }
+
+        #[test]
+        fn no_request_seen() {
+            assert_eq!(
+                judge(false, None, None, USER),
+                Verdict::Uncertain(Uncertain::NoRequest)
+            );
+        }
+
+        #[test]
+        fn an_unreadable_body_with_a_numeric_toast_id() {
+            let unreadable = obs(Some(200), None, false);
+            assert_eq!(
+                judge(true, Some(&unreadable), Some("77"), USER),
+                Verdict::Posted {
+                    tweet_id: "77".into(),
+                    confirmed_by: ConfirmedBy::Toast
+                }
+            );
+        }
+
+        #[test]
+        fn an_unreadable_body_with_a_non_numeric_toast_id() {
+            let unreadable = obs(Some(200), None, false);
+            assert_eq!(
+                judge(true, Some(&unreadable), Some("abc"), USER),
+                Verdict::Uncertain(Uncertain::Unreadable)
+            );
+        }
+
+        #[test]
+        fn an_unreadable_body_without_a_toast() {
+            let unreadable = obs(Some(200), None, false);
+            assert_eq!(
+                judge(true, Some(&unreadable), None, USER),
+                Verdict::Uncertain(Uncertain::Unreadable)
+            );
+        }
+
+        #[test]
+        fn a_toast_does_not_confirm_a_readable_body_without_an_id() {
+            let empty = obs(Some(200), Some(json!({"data":{}})), false);
+            assert_eq!(
+                judge(true, Some(&empty), Some("77"), USER),
+                Verdict::Uncertain(Uncertain::NoPostId)
+            );
+        }
+
+        #[test]
+        fn an_author_in_the_legacy_screen_name_that_differs() {
+            let other = by(json!({"user_results":{"result":{"legacy":{"screen_name":"Bob"}}}}));
+            assert_eq!(
+                judge(true, Some(&other), None, USER),
                 Verdict::WrongAuthor {
                     tweet_id: "55".into()
                 }
             );
-            let error = into_result(verdict, 1, 2).unwrap_err();
-            assert_eq!(error.code, "ACCOUNT_MISMATCH");
-            assert_eq!(error.details["postAttempted"], true);
-            assert_eq!(error.details["tweetId"], "55");
-            assert_eq!(error.details["uploadAttempts"], 2);
-            assert!(error.details["nextStep"].is_string());
         }
-        // 同じユーザー名（大文字小文字違い）・投稿者が取れない応答は、今までどおり成功
-        let same = json!({"user_results":{"result":{"legacy":{"screen_name":"ALICE"}}}});
-        assert!(matches!(
-            judge(true, Some(&by(same)), None, USER),
-            Verdict::Posted { .. }
-        ));
-        assert!(matches!(
-            judge(true, Some(&by(json!({}))), None, USER),
-            Verdict::Posted { .. }
-        ));
-    }
 
-    #[test]
-    fn success_needs_a_numeric_id() {
-        let ok = obs(Some(200), Some(created("123")), false);
-        assert_eq!(
-            judge(true, Some(&ok), None, USER),
-            Verdict::Posted {
-                tweet_id: "123".into(),
-                confirmed_by: ConfirmedBy::Response
-            }
-        );
-        let wrapped = obs(
-            Some(200),
-            Some(
-                json!({"data":{"create_tweet":{"tweet_results":{"result":{"tweet":{"rest_id":"9"}}}}}}),
-            ),
-            false,
-        );
-        assert!(matches!(
-            judge(true, Some(&wrapped), None, USER),
-            Verdict::Posted { .. }
-        ));
-        for id in ["", "12a", "abc"] {
-            let bad = obs(Some(200), Some(created(id)), false);
+        #[test]
+        fn an_author_in_the_core_screen_name_that_differs() {
+            let other = by(json!({"user_results":{"result":{"core":{"screen_name":"Bob"}}}}));
             assert_eq!(
-                judge(true, Some(&bad), None, USER),
-                Verdict::Uncertain(Uncertain::NoPostId),
-                "{id}"
+                judge(true, Some(&other), None, USER),
+                Verdict::WrongAuthor {
+                    tweet_id: "55".into()
+                }
             );
         }
-        // ID が数字なら errors[] が併存しても成功
-        let both = obs(
-            Some(200),
-            Some(json!({"errors":[{"code":344}],"data":created("5")["data"].clone()})),
-            false,
-        );
-        assert!(matches!(
-            judge(true, Some(&both), None, USER),
-            Verdict::Posted { .. }
-        ));
-    }
 
-    #[test]
-    fn rejections_are_x_rejected_and_use_numeric_codes_only() {
-        let rejected = obs(
-            Some(200),
-            Some(json!({"errors":[{"code":226,"message":"secret text"}]})),
-            false,
-        );
-        let result = into_result(judge(true, Some(&rejected), None, USER), 5, 0).unwrap_err();
-        assert_eq!(result.code, "API_REJECTED");
-        assert_eq!(
-            result.details["rejectionReasons"],
-            json!(["automation_suspected"])
-        );
-        assert_eq!(result.details["xErrorCode"], 226);
-        assert_eq!(result.details["xHttpStatus"], 200);
-        assert_eq!(result.details["xRejected"], true);
-        assert_eq!(result.details["postAttempted"], true);
-        assert_eq!(result.details["stage"], "post_creation");
-        assert!(result.details["nextStep"].is_string());
-        assert!(!result.value().to_string().contains("secret text"));
+        #[test]
+        fn an_author_in_the_old_core_layout_that_differs() {
+            let other = by(json!({"screen_name":"Bob"}));
+            assert_eq!(
+                judge(true, Some(&other), None, USER),
+                Verdict::WrongAuthor {
+                    tweet_id: "55".into()
+                }
+            );
+        }
 
-        let limited = obs(Some(429), None, false);
-        let result = into_result(judge(true, Some(&limited), None, USER), 5, 0).unwrap_err();
-        assert_eq!(result.code, "API_HTTP_ERROR");
-        assert_eq!(result.details["rejectionReasons"], json!(["rate_limit"]));
-        assert_eq!(result.details["xRejected"], true);
-    }
+        #[test]
+        fn the_same_author_in_another_letter_case() {
+            let same = by(json!({"user_results":{"result":{"legacy":{"screen_name":"ALICE"}}}}));
+            assert_eq!(judge(true, Some(&same), None, USER), posted("55"));
+        }
 
-    #[test]
-    fn unknown_results_are_post_uncertain() {
-        let cases = [
-            (true, Some(obs(Some(503), None, false)), None),
-            (true, Some(obs(None, None, true)), None),
-            (
-                true,
-                Some(obs(Some(200), Some(json!({"data":{}})), false)),
-                None,
-            ),
-            (true, Some(obs(Some(200), None, false)), None),
-            (true, None, None),
-            (false, None, None),
-            (true, Some(obs(Some(200), None, false)), Some("abc")),
-        ];
-        for (requested, observation, toast) in cases {
-            let verdict = judge(requested, observation.as_ref(), toast, USER);
-            assert!(matches!(verdict, Verdict::Uncertain(_)), "{verdict:?}");
-            let error = into_result(verdict, 1, 0).unwrap_err();
-            assert_eq!(error.code, "POST_UNCERTAIN");
-            assert_eq!(error.details["postAttempted"], true);
+        #[test]
+        fn an_author_that_cannot_be_read() {
+            assert_eq!(judge(true, Some(&by(json!({}))), None, USER), posted("55"));
         }
     }
 
-    #[test]
-    fn toast_confirms_only_when_the_body_is_unreadable() {
-        let unreadable = obs(Some(200), None, false);
-        assert_eq!(
-            judge(true, Some(&unreadable), Some("77"), USER),
-            Verdict::Posted {
+    mod into_result {
+        use super::*;
+
+        #[test]
+        fn a_post_confirmed_by_the_response() {
+            let verdict = Verdict::Posted {
+                tweet_id: "123".into(),
+                confirmed_by: ConfirmedBy::Response,
+            };
+            assert_eq!(
+                into_result(verdict, 5, 0).unwrap(),
+                json!({
+                    "tweetId": "123",
+                    "url": "https://x.com/i/status/123",
+                    "weightedLength": 5,
+                    "confirmedBy": "response",
+                })
+            );
+        }
+
+        #[test]
+        fn a_post_confirmed_by_the_toast() {
+            let verdict = Verdict::Posted {
                 tweet_id: "77".into(),
-                confirmed_by: ConfirmedBy::Toast
-            }
-        );
-        // 本文が読めて ID が無いときは、トーストがあっても成功にしない
-        let empty = obs(Some(200), Some(json!({"data":{}})), false);
-        assert!(matches!(
-            judge(true, Some(&empty), Some("77"), USER),
-            Verdict::Uncertain(Uncertain::NoPostId)
-        ));
+                confirmed_by: ConfirmedBy::Toast,
+            };
+            assert_eq!(into_result(verdict, 5, 0).unwrap()["confirmedBy"], "toast");
+        }
+
+        #[test]
+        fn a_post_by_another_author_is_account_mismatch_with_the_id() {
+            let verdict = Verdict::WrongAuthor {
+                tweet_id: "55".into(),
+            };
+            let error = into_result(verdict, 1, 2).unwrap_err();
+            assert_eq!(
+                (
+                    error.code.as_str(),
+                    &error.details["postAttempted"],
+                    &error.details["tweetId"],
+                    &error.details["url"],
+                    &error.details["uploadAttempts"],
+                    error.details["nextStep"].is_string(),
+                ),
+                (
+                    "ACCOUNT_MISMATCH",
+                    &json!(true),
+                    &json!("55"),
+                    &json!("https://x.com/i/status/55"),
+                    &json!(2),
+                    true,
+                )
+            );
+        }
+
+        #[test]
+        fn a_2xx_rejection_is_api_rejected_with_numeric_codes_only() {
+            let rejected = obs(
+                Some(200),
+                Some(json!({"errors":[{"code":226,"message":"secret text"}]})),
+                false,
+            );
+            let error = into_result(judge(true, Some(&rejected), None, USER), 5, 0).unwrap_err();
+            assert_eq!(
+                (
+                    error.code.as_str(),
+                    &error.details["rejectionReasons"],
+                    &error.details["xErrorCode"],
+                    &error.details["xHttpStatus"],
+                    &error.details["xRejected"],
+                    &error.details["postAttempted"],
+                    &error.details["stage"],
+                    error.details["nextStep"].is_string(),
+                ),
+                (
+                    "API_REJECTED",
+                    &json!(["automation_suspected"]),
+                    &json!(226),
+                    &json!(200),
+                    &json!(true),
+                    &json!(true),
+                    &json!("post_creation"),
+                    true,
+                )
+            );
+        }
+
+        #[test]
+        fn a_rejection_never_carries_the_text_of_x() {
+            let rejected = obs(
+                Some(200),
+                Some(json!({"errors":[{"code":226,"message":"secret text"}]})),
+                false,
+            );
+            let error = into_result(judge(true, Some(&rejected), None, USER), 5, 0).unwrap_err();
+            assert!(!error.value().to_string().contains("secret text"));
+        }
+
+        #[test]
+        fn a_4xx_rejection_is_api_http_error() {
+            let limited = obs(Some(429), None, false);
+            let error = into_result(judge(true, Some(&limited), None, USER), 5, 0).unwrap_err();
+            assert_eq!(
+                (
+                    error.code.as_str(),
+                    &error.details["rejectionReasons"],
+                    &error.details["xRejected"],
+                ),
+                ("API_HTTP_ERROR", &json!(["rate_limit"]), &json!(true))
+            );
+        }
+
+        #[test]
+        fn an_uncertain_verdict_is_post_uncertain_with_the_upload_count() {
+            let error = into_result(Verdict::Uncertain(Uncertain::NoPostId), 1, 3).unwrap_err();
+            assert_eq!(
+                (
+                    error.code.as_str(),
+                    &error.details["postAttempted"],
+                    &error.details["uploadAttempts"],
+                    &error.details["stage"],
+                ),
+                (
+                    "POST_UNCERTAIN",
+                    &json!(true),
+                    &json!(3),
+                    &json!("post_creation"),
+                )
+            );
+        }
     }
 }

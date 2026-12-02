@@ -35,16 +35,22 @@ pub fn resolve_secrets_path(explicit: Option<PathBuf>) -> PathBuf {
     } else {
         dirs::home_dir().unwrap_or_default()
     };
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    default_secrets_path(&home, local_app_data, cfg!(target_os = "macos"))
+}
+
+/// 環境変数・引数の指定が無いときの既定の場所。旧 `dev/Secret/secrets.json` があればそれを優先する。
+fn default_secrets_path(home: &Path, local_app_data: Option<PathBuf>, macos: bool) -> PathBuf {
     let legacy = home.join("dev").join("Secret").join("secrets.json");
     if legacy.exists() {
         return legacy;
     }
-    if cfg!(target_os = "macos") {
+    if macos {
         home.join("Library/Application Support/Kagayoi/Plumivox/settings.json")
     } else {
-        std::env::var_os("LOCALAPPDATA")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
+        local_app_data
             .unwrap_or_else(|| home.join("AppData/Local"))
             .join("Kagayoi/Plumivox/settings.json")
     }
@@ -213,215 +219,6 @@ fn parse_document(bytes: &[u8], fields: Fields) -> std::result::Result<Value, se
     let value = Document(fields).deserialize(&mut deserializer)?;
     deserializer.end()?;
     Ok(value)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn invalid_default_is_not_replaced_by_only_account() {
-        // 明示名は不正な既定設定より優先する。
-        let section = json!({"default_account":17,"first":{}});
-        let configs = section.as_object().unwrap();
-        let default = configs.get("default_account");
-        assert_eq!(
-            AccountStore::resolve_name_in(default, configs, Some("first".into())).unwrap(),
-            "first"
-        );
-        assert_eq!(
-            AccountStore::resolve_name_in(default, configs, None)
-                .unwrap_err()
-                .code,
-            "ACCOUNT_DEFAULT_INVALID"
-        );
-    }
-
-    fn picked(document: &Value, requested: Option<&str>) -> Result<XAccount> {
-        select_x_account(document, requested.map(str::to_owned))
-    }
-
-    #[test]
-    fn x_accounts_selection_keeps_the_account_selection_order() {
-        let document = json!({"x_accounts":{
-            "default_account":"blog",
-            "release":{"user_name":"Rel_User"},
-            "blog":{"user_name":"blog_user"}}});
-        // 明示 > 節の default_account。
-        assert_eq!(
-            picked(&document, Some("release")).unwrap().user_name,
-            "Rel_User"
-        );
-        let default = picked(&document, None).unwrap();
-        assert_eq!(
-            (default.account.as_str(), default.user_name.as_str()),
-            ("blog", "blog_user")
-        );
-        // 無い設定名は、既定へ戻らず拒否する。
-        assert_eq!(
-            picked(&document, Some("nope")).unwrap_err().code,
-            "ACCOUNT_UNKNOWN"
-        );
-        assert_eq!(
-            picked(&document, Some("default_account")).unwrap_err().code,
-            "ACCOUNT_UNKNOWN"
-        );
-        // 不正な既定は、明示の名前があるときだけ無視される。
-        let bad_default = json!({"x_accounts":{"default_account":"gone","a":{"user_name":"a1"}}});
-        assert_eq!(
-            picked(&bad_default, None).unwrap_err().code,
-            "ACCOUNT_DEFAULT_INVALID"
-        );
-        assert_eq!(picked(&bad_default, Some("a")).unwrap().account, "a");
-        // 既定が無く、アカウントが1つだけなら、それを選ぶ。2つ以上なら指定が要る。
-        let single = json!({"x_accounts":{"only":{"user_name":"solo"}}});
-        assert_eq!(picked(&single, None).unwrap().account, "only");
-        let pair = json!({"x_accounts":{"a":{"user_name":"aa"},"b":{"user_name":"bb"}}});
-        assert_eq!(picked(&pair, None).unwrap_err().code, "ACCOUNT_REQUIRED");
-    }
-
-    #[test]
-    fn legacy_section_is_read_only_when_x_accounts_is_absent() {
-        // 旧節は user_name と default_account だけを読む（秘密値は XAccount に出ない）。
-        let legacy = json!({"twitterapi_io":{
-            "default_account":"main",
-            "main":{"user_name":"legacy_user","api_key":"secret","proxy":"http://h:1"}}});
-        let account = picked(&legacy, None).unwrap();
-        assert_eq!(
-            account,
-            XAccount {
-                account: "main".into(),
-                user_name: "legacy_user".into()
-            }
-        );
-        // x_accounts があれば旧節は見ない。
-        let both = json!({
-            "twitterapi_io":{"main":{"user_name":"legacy_user"}},
-            "x_accounts":{"main":{"user_name":"new_user"}}});
-        assert_eq!(picked(&both, None).unwrap().user_name, "new_user");
-        // x_accounts が壊れているときに旧節へ戻らない。どちらも無ければ読めない。
-        let broken = json!({"x_accounts":[],"twitterapi_io":{"main":{"user_name":"legacy_user"}}});
-        assert_eq!(
-            picked(&broken, None).unwrap_err().code,
-            "CONFIG_UNAVAILABLE"
-        );
-        assert_eq!(
-            picked(&json!({}), None).unwrap_err().code,
-            "CONFIG_UNAVAILABLE"
-        );
-    }
-
-    #[test]
-    fn x_user_names_follow_the_x_naming_rule() {
-        for bad in [
-            "",
-            "has space",
-            "@alice",
-            "sixteen_chars_xx",
-            "日本語",
-            "a-b",
-        ] {
-            let document = json!({"x_accounts":{"main":{"user_name":bad}}});
-            assert_eq!(
-                picked(&document, None).unwrap_err().code,
-                "ACCOUNT_INVALID",
-                "{bad:?}"
-            );
-        }
-        let missing = json!({"x_accounts":{"main":{}}});
-        assert_eq!(picked(&missing, None).unwrap_err().code, "ACCOUNT_INVALID");
-        let fifteen = json!({"x_accounts":{"main":{"user_name":"fifteen_chars_x"}}});
-        assert_eq!(picked(&fifteen, None).unwrap().user_name, "fifteen_chars_x");
-    }
-
-    #[test]
-    fn x_account_list_marks_the_default_and_hides_invalid_names() {
-        let document = json!({"x_accounts":{
-            "default_account":"b",
-            "a":{"user_name":"alice"},
-            "b":{"user_name":"bad name"},
-            "c":"not an object"}});
-        let list = list_x_accounts_of(&document, None);
-        assert_eq!(
-            list,
-            vec![
-                XAccountInfo {
-                    account: "a".into(),
-                    user_name: Some("alice".into()),
-                    is_default: false
-                },
-                XAccountInfo {
-                    account: "b".into(),
-                    user_name: None,
-                    is_default: true
-                },
-            ]
-        );
-        assert!(list_x_accounts_of(&json!({}), None).is_empty());
-    }
-
-    #[test]
-    fn blank_default_names_count_as_unset() {
-        let store = AccountStore::new(None, Some("  ".into()), None);
-        assert_eq!(
-            store.requested_name(Some("given")).as_deref(),
-            Some("given")
-        );
-        if std::env::var_os("PLUMIVOX_DEFAULT_ACCOUNT").is_none() {
-            assert_eq!(store.requested_name(None), None);
-        }
-        let store = AccountStore::new(None, Some("main".into()), None);
-        if std::env::var_os("PLUMIVOX_DEFAULT_ACCOUNT").is_none() {
-            assert_eq!(store.requested_name(None).as_deref(), Some("main"));
-        }
-    }
-
-    const SECRET_DOCUMENT: &str = r#"{
-        "unrelated":{"api_key":"top-level-secret"},
-        "twitterapi_io":{
-            "default_account":"main",
-            "api_key":"section-secret",
-            "main":{"user_name":"legacy_user","api_key":"key-secret","password":"pw-secret",
-                "email":"mail-secret@example.com","totp_secret":"totp-secret",
-                "login_cookies":["cookie-secret",{"auth_token":"cookie-secret"}],
-                "proxy":"http://u:proxy-secret@h:1","proxy_mode":"managed"},
-            "odd":"scalar-secret"},
-        "x_accounts":{"default_account":"main","main":{"user_name":"new_user","cookies":"cookie-secret"}},
-        "plumivox":{"managed_proxy":{"ssh_host":"h"}}
-    }"#;
-
-    #[test]
-    fn legacy_secrets_are_not_loaded_into_memory() {
-        let fields = Fields {
-            keep: ACCOUNT_FIELDS,
-        };
-        let document = parse_document(SECRET_DOCUMENT.as_bytes(), fields).unwrap();
-        let text = document.to_string();
-        for secret in [
-            "secret", "api_key", "password", "totp", "cookie", "proxy", "email", "plumivox",
-        ] {
-            assert!(!text.contains(secret), "{secret} was loaded: {text}");
-        }
-        assert_eq!(document["twitterapi_io"]["default_account"], "main");
-        assert_eq!(
-            document["twitterapi_io"]["main"],
-            json!({"user_name":"legacy_user"})
-        );
-        assert_eq!(
-            document["x_accounts"]["main"],
-            json!({"user_name":"new_user"})
-        );
-        // 旧節だけの設定でも、user_name と default_account は引き継がれる。
-        let legacy_only = parse_document(
-            br#"{"twitterapi_io":{"default_account":"main","main":{"user_name":"legacy_user","api_key":"k"}}}"#,
-            fields,
-        )
-        .unwrap();
-        assert_eq!(picked(&legacy_only, None).unwrap().user_name, "legacy_user");
-        // オブジェクトでなければ読めない。
-        assert!(parse_document(b"[]", fields).is_err());
-        assert!(parse_document(br#"{"x_accounts":[1,2]}"#, fields).is_ok());
-    }
 }
 
 fn error(code: &str, message: &str) -> AppError {
@@ -747,5 +544,615 @@ impl AccountStore {
             ));
         }
         Ok(selected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEEP: Fields = Fields {
+        keep: ACCOUNT_FIELDS,
+    };
+
+    fn parse(text: &str) -> std::result::Result<Value, serde_json::Error> {
+        parse_document(text.as_bytes(), KEEP)
+    }
+
+    fn picked(document: &Value, requested: Option<&str>) -> Result<XAccount> {
+        select_x_account(document, requested.map(str::to_owned))
+    }
+
+    fn picked_code(document: &Value, requested: Option<&str>) -> String {
+        picked(document, requested).unwrap_err().code.to_string()
+    }
+
+    fn resolved(section: Value, requested: Option<&str>) -> Result<String> {
+        let configs = section.as_object().unwrap();
+        AccountStore::resolve_name_in(
+            configs.get("default_account"),
+            configs,
+            requested.map(str::to_owned),
+        )
+    }
+
+    fn resolved_code(section: Value, requested: Option<&str>) -> String {
+        resolved(section, requested).unwrap_err().code.to_string()
+    }
+
+    mod parse_document {
+        use super::*;
+
+        const SECRET_DOCUMENT: &str = r#"{
+            "unrelated":{"api_key":"top-level-secret"},
+            "twitterapi_io":{
+                "default_account":"main",
+                "api_key":"section-secret",
+                "main":{"user_name":"legacy_user","api_key":"key-secret","password":"pw-secret",
+                    "email":"mail-secret@example.com","totp_secret":"totp-secret",
+                    "login_cookies":["cookie-secret",{"auth_token":"cookie-secret"}],
+                    "proxy":"http://u:proxy-secret@h:1","proxy_mode":"managed"},
+                "odd":"scalar-secret"},
+            "x_accounts":{"default_account":"main","main":{"user_name":"new_user","cookies":"cookie-secret"}},
+            "plumivox":{"managed_proxy":{"ssh_host":"h"}}
+        }"#;
+
+        macro_rules! never_loaded {
+            ($($name:ident: $secret:expr,)*) => {$(
+                #[test]
+                fn $name() {
+                    let text = parse(SECRET_DOCUMENT).unwrap().to_string();
+                    assert!(!text.contains($secret), "{text}");
+                }
+            )*};
+        }
+
+        never_loaded! {
+            a_secret_value_is_not_loaded: "secret",
+            an_api_key_field_is_not_loaded: "api_key",
+            a_password_field_is_not_loaded: "password",
+            a_totp_field_is_not_loaded: "totp",
+            a_cookie_field_is_not_loaded: "cookie",
+            a_proxy_field_is_not_loaded: "proxy",
+            an_email_field_is_not_loaded: "email",
+            the_old_plumivox_section_is_not_loaded: "plumivox",
+        }
+
+        #[test]
+        fn the_default_account_of_the_legacy_section_is_kept() {
+            let document = parse(SECRET_DOCUMENT).unwrap();
+            assert_eq!(document["twitterapi_io"]["default_account"], "main");
+        }
+
+        #[test]
+        fn a_legacy_account_keeps_only_the_user_name() {
+            let document = parse(SECRET_DOCUMENT).unwrap();
+            assert_eq!(
+                document["twitterapi_io"]["main"],
+                json!({"user_name":"legacy_user"})
+            );
+        }
+
+        #[test]
+        fn a_new_account_keeps_only_the_user_name() {
+            let document = parse(SECRET_DOCUMENT).unwrap();
+            assert_eq!(
+                document["x_accounts"]["main"],
+                json!({"user_name":"new_user"})
+            );
+        }
+
+        #[test]
+        fn a_legacy_only_document_still_selects_its_user() {
+            let legacy_only = parse(
+                r#"{"twitterapi_io":{"default_account":"main","main":{"user_name":"legacy_user","api_key":"k"}}}"#,
+            )
+            .unwrap();
+            assert_eq!(picked(&legacy_only, None).unwrap().user_name, "legacy_user");
+        }
+
+        #[test]
+        fn the_top_level_keeps_only_the_two_sections() {
+            let document = parse(SECRET_DOCUMENT).unwrap();
+            let mut keys: Vec<_> = document.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            assert_eq!(keys, ["twitterapi_io", "x_accounts"]);
+        }
+
+        #[test]
+        fn a_non_object_entry_is_dropped_from_the_section() {
+            let document =
+                parse(r#"{"x_accounts":{"a":{"user_name":"u"},"odd":"s","n":1,"l":[1],"z":null}}"#)
+                    .unwrap();
+            assert_eq!(document["x_accounts"], json!({"a":{"user_name":"u"}}));
+        }
+
+        #[test]
+        fn the_default_account_is_kept_whatever_its_type() {
+            let document = parse(r#"{"x_accounts":{"default_account":17}}"#).unwrap();
+            assert_eq!(document["x_accounts"]["default_account"], 17);
+        }
+
+        #[test]
+        fn nested_values_of_an_ignored_account_field_are_skipped() {
+            let document = parse(
+                r#"{"x_accounts":{"a":{"cookies":[{"deep":[1,2,{"x":null}]}],"user_name":"u"}}}"#,
+            )
+            .unwrap();
+            assert_eq!(document["x_accounts"]["a"], json!({"user_name":"u"}));
+        }
+
+        #[test]
+        fn a_section_that_is_an_array_becomes_an_empty_array() {
+            let document = parse(r#"{"x_accounts":[1,{"a":2}]}"#).unwrap();
+            assert_eq!(document["x_accounts"], json!([]));
+        }
+
+        #[test]
+        fn a_section_that_is_a_boolean_keeps_its_value() {
+            assert_eq!(parse(r#"{"x_accounts":true}"#).unwrap()["x_accounts"], true);
+        }
+
+        #[test]
+        fn a_section_that_is_a_signed_integer_keeps_its_value() {
+            assert_eq!(parse(r#"{"x_accounts":-3}"#).unwrap()["x_accounts"], -3);
+        }
+
+        #[test]
+        fn a_section_that_is_an_unsigned_integer_keeps_its_value() {
+            assert_eq!(parse(r#"{"x_accounts":3}"#).unwrap()["x_accounts"], 3);
+        }
+
+        #[test]
+        fn a_section_that_is_a_float_keeps_its_value() {
+            assert_eq!(parse(r#"{"x_accounts":1.5}"#).unwrap()["x_accounts"], 1.5);
+        }
+
+        #[test]
+        fn a_section_that_is_a_string_becomes_an_empty_string() {
+            assert_eq!(
+                parse(r#"{"x_accounts":"secret"}"#).unwrap()["x_accounts"],
+                ""
+            );
+        }
+
+        #[test]
+        fn a_section_that_is_null_stays_null() {
+            assert_eq!(
+                parse(r#"{"x_accounts":null}"#).unwrap()["x_accounts"],
+                Value::Null
+            );
+        }
+
+        #[test]
+        fn an_empty_object_has_no_sections() {
+            assert_eq!(parse("{}").unwrap(), json!({}));
+        }
+
+        #[test]
+        fn a_top_level_array_is_refused() {
+            assert!(parse("[]").is_err());
+        }
+
+        #[test]
+        fn a_top_level_string_is_refused() {
+            assert!(parse(r#""x""#).is_err());
+        }
+
+        #[test]
+        fn text_after_the_document_is_refused() {
+            assert!(parse("{} {}").is_err());
+        }
+
+        #[test]
+        fn invalid_json_is_refused() {
+            assert!(parse(r#"{"x_accounts":"#).is_err());
+        }
+
+        #[test]
+        fn an_empty_input_is_refused() {
+            assert!(parse("").is_err());
+        }
+    }
+
+    mod resolve_name_in {
+        use super::*;
+
+        #[test]
+        fn an_explicit_name_beats_the_default() {
+            let section = json!({"default_account":"a","a":{},"b":{}});
+            assert_eq!(resolved(section, Some("b")).unwrap(), "b");
+        }
+
+        #[test]
+        fn an_explicit_name_beats_an_invalid_default() {
+            let section = json!({"default_account":17,"first":{}});
+            assert_eq!(resolved(section, Some("first")).unwrap(), "first");
+        }
+
+        #[test]
+        fn the_default_is_used_without_an_explicit_name() {
+            let section = json!({"default_account":"b","a":{},"b":{}});
+            assert_eq!(resolved(section, None).unwrap(), "b");
+        }
+
+        #[test]
+        fn a_numeric_default_is_invalid_even_with_one_account() {
+            let section = json!({"default_account":17,"first":{}});
+            assert_eq!(resolved_code(section, None), "ACCOUNT_DEFAULT_INVALID");
+        }
+
+        #[test]
+        fn an_empty_default_is_invalid() {
+            let section = json!({"default_account":"","a":{}});
+            assert_eq!(resolved_code(section, None), "ACCOUNT_DEFAULT_INVALID");
+        }
+
+        #[test]
+        fn a_blank_default_is_invalid() {
+            let section = json!({"default_account":"  ","a":{}});
+            assert_eq!(resolved_code(section, None), "ACCOUNT_DEFAULT_INVALID");
+        }
+
+        #[test]
+        fn a_default_naming_a_missing_account_is_invalid() {
+            let section = json!({"default_account":"gone","a":{}});
+            assert_eq!(resolved_code(section, None), "ACCOUNT_DEFAULT_INVALID");
+        }
+
+        #[test]
+        fn a_default_naming_a_non_object_is_invalid() {
+            let section = json!({"default_account":"s","s":"text","a":{}});
+            assert_eq!(resolved_code(section, None), "ACCOUNT_DEFAULT_INVALID");
+        }
+
+        #[test]
+        fn a_default_naming_itself_is_invalid() {
+            let section = json!({"default_account":"default_account","a":{}});
+            assert_eq!(resolved_code(section, None), "ACCOUNT_DEFAULT_INVALID");
+        }
+
+        #[test]
+        fn a_default_differing_only_in_case_is_invalid() {
+            let section = json!({"default_account":"Main","main":{}});
+            assert_eq!(resolved_code(section, None), "ACCOUNT_DEFAULT_INVALID");
+        }
+
+        #[test]
+        fn the_only_account_is_chosen_without_a_default() {
+            assert_eq!(resolved(json!({"only":{}}), None).unwrap(), "only");
+        }
+
+        #[test]
+        fn non_object_entries_do_not_count_as_accounts() {
+            let section = json!({"note":"text","n":1,"only":{},"l":[1]});
+            assert_eq!(resolved(section, None).unwrap(), "only");
+        }
+
+        #[test]
+        fn two_accounts_without_a_default_need_a_name() {
+            assert_eq!(
+                resolved_code(json!({"a":{},"b":{}}), None),
+                "ACCOUNT_REQUIRED"
+            );
+        }
+
+        #[test]
+        fn no_accounts_need_a_name() {
+            assert_eq!(resolved_code(json!({}), None), "ACCOUNT_REQUIRED");
+        }
+
+        #[test]
+        fn a_default_without_any_account_is_invalid() {
+            assert_eq!(
+                resolved_code(json!({"default_account":"a"}), None),
+                "ACCOUNT_DEFAULT_INVALID"
+            );
+        }
+
+        #[test]
+        fn an_empty_explicit_name_is_required_again() {
+            assert_eq!(resolved_code(json!({"a":{}}), Some("")), "ACCOUNT_REQUIRED");
+        }
+
+        #[test]
+        fn an_unknown_explicit_name_is_refused() {
+            assert_eq!(
+                resolved_code(json!({"a":{}}), Some("nope")),
+                "ACCOUNT_UNKNOWN"
+            );
+        }
+
+        #[test]
+        fn an_explicit_default_account_key_is_refused() {
+            let section = json!({"default_account":"a","a":{}});
+            assert_eq!(
+                resolved_code(section, Some("default_account")),
+                "ACCOUNT_UNKNOWN"
+            );
+        }
+
+        #[test]
+        fn an_explicit_non_object_entry_is_refused() {
+            let section = json!({"s":"text","a":{}});
+            assert_eq!(resolved_code(section, Some("s")), "ACCOUNT_UNKNOWN");
+        }
+
+        #[test]
+        fn an_explicit_name_differing_only_in_case_is_refused() {
+            assert_eq!(
+                resolved_code(json!({"main":{}}), Some("Main")),
+                "ACCOUNT_UNKNOWN"
+            );
+        }
+    }
+
+    mod select_x_account {
+        use super::*;
+
+        fn two_accounts() -> Value {
+            json!({"x_accounts":{
+                "default_account":"blog",
+                "release":{"user_name":"Rel_User"},
+                "blog":{"user_name":"blog_user"}}})
+        }
+
+        #[test]
+        fn an_explicit_name_selects_its_account() {
+            let account = picked(&two_accounts(), Some("release")).unwrap();
+            assert_eq!(
+                account,
+                XAccount {
+                    account: "release".into(),
+                    user_name: "Rel_User".into()
+                }
+            );
+        }
+
+        #[test]
+        fn the_section_default_is_used_without_a_name() {
+            let account = picked(&two_accounts(), None).unwrap();
+            assert_eq!(
+                account,
+                XAccount {
+                    account: "blog".into(),
+                    user_name: "blog_user".into()
+                }
+            );
+        }
+
+        #[test]
+        fn an_unknown_name_does_not_fall_back_to_the_default() {
+            assert_eq!(
+                picked_code(&two_accounts(), Some("nope")),
+                "ACCOUNT_UNKNOWN"
+            );
+        }
+
+        #[test]
+        fn a_setting_name_cannot_be_the_default_key() {
+            assert_eq!(
+                picked_code(&two_accounts(), Some("default_account")),
+                "ACCOUNT_UNKNOWN"
+            );
+        }
+
+        #[test]
+        fn an_invalid_default_is_refused_without_a_name() {
+            let document = json!({"x_accounts":{"default_account":"gone","a":{"user_name":"a1"}}});
+            assert_eq!(picked_code(&document, None), "ACCOUNT_DEFAULT_INVALID");
+        }
+
+        #[test]
+        fn an_invalid_default_is_ignored_when_a_name_is_given() {
+            let document = json!({"x_accounts":{"default_account":"gone","a":{"user_name":"a1"}}});
+            assert_eq!(picked(&document, Some("a")).unwrap().account, "a");
+        }
+
+        #[test]
+        fn a_single_account_is_chosen_without_a_default() {
+            let document = json!({"x_accounts":{"only":{"user_name":"solo"}}});
+            assert_eq!(picked(&document, None).unwrap().account, "only");
+        }
+
+        #[test]
+        fn two_accounts_without_a_default_need_a_name() {
+            let document = json!({"x_accounts":{"a":{"user_name":"aa"},"b":{"user_name":"bb"}}});
+            assert_eq!(picked_code(&document, None), "ACCOUNT_REQUIRED");
+        }
+
+        #[test]
+        fn the_legacy_section_gives_only_the_user_name_and_default() {
+            let legacy = json!({"twitterapi_io":{
+                "default_account":"main",
+                "main":{"user_name":"legacy_user","api_key":"secret","proxy":"http://h:1"}}});
+            assert_eq!(
+                picked(&legacy, None).unwrap(),
+                XAccount {
+                    account: "main".into(),
+                    user_name: "legacy_user".into()
+                }
+            );
+        }
+
+        #[test]
+        fn x_accounts_hides_the_legacy_section() {
+            let both = json!({
+                "twitterapi_io":{"main":{"user_name":"legacy_user"}},
+                "x_accounts":{"main":{"user_name":"new_user"}}});
+            assert_eq!(picked(&both, None).unwrap().user_name, "new_user");
+        }
+
+        #[test]
+        fn a_broken_x_accounts_does_not_fall_back_to_the_legacy_section() {
+            let broken =
+                json!({"x_accounts":[],"twitterapi_io":{"main":{"user_name":"legacy_user"}}});
+            assert_eq!(picked_code(&broken, None), "CONFIG_UNAVAILABLE");
+        }
+
+        #[test]
+        fn a_document_without_a_section_is_unavailable() {
+            assert_eq!(picked_code(&json!({}), None), "CONFIG_UNAVAILABLE");
+        }
+
+        #[test]
+        fn two_accounts_with_the_same_user_name_are_refused() {
+            let document =
+                json!({"x_accounts":{"a":{"user_name":"Same"},"b":{"user_name":"same"}}});
+            assert_eq!(picked_code(&document, Some("a")), "ACCOUNT_DUPLICATE");
+        }
+
+        #[test]
+        fn a_leading_at_does_not_hide_a_duplicate_user_name() {
+            let document =
+                json!({"x_accounts":{"a":{"user_name":"@same"},"b":{"user_name":"same"}}});
+            assert_eq!(picked_code(&document, Some("a")), "ACCOUNT_DUPLICATE");
+        }
+
+        #[test]
+        fn names_that_differ_only_in_case_are_refused() {
+            let document =
+                json!({"x_accounts":{"Main":{"user_name":"aa"},"main":{"user_name":"bb"}}});
+            assert_eq!(picked_code(&document, Some("main")), "ACCOUNT_DUPLICATE");
+        }
+
+        #[test]
+        fn a_missing_user_name_is_invalid() {
+            let document = json!({"x_accounts":{"main":{}}});
+            assert_eq!(picked_code(&document, None), "ACCOUNT_INVALID");
+        }
+
+        #[test]
+        fn a_user_name_that_is_not_a_string_is_invalid() {
+            let document = json!({"x_accounts":{"main":{"user_name":12}}});
+            assert_eq!(picked_code(&document, None), "ACCOUNT_INVALID");
+        }
+
+        macro_rules! invalid_user_name {
+            ($($name:ident: $bad:expr,)*) => {$(
+                #[test]
+                fn $name() {
+                    let document = json!({"x_accounts":{"main":{"user_name":$bad}}});
+                    assert_eq!(picked_code(&document, None), "ACCOUNT_INVALID");
+                }
+            )*};
+        }
+
+        invalid_user_name! {
+            an_empty_user_name_is_invalid: "",
+            a_user_name_with_a_space_is_invalid: "has space",
+            a_user_name_with_an_at_is_invalid: "@alice",
+            a_user_name_of_sixteen_chars_is_invalid: "sixteen_chars_xx",
+            a_non_ascii_user_name_is_invalid: "日本語",
+            a_user_name_with_a_hyphen_is_invalid: "a-b",
+            a_user_name_with_a_trailing_newline_is_invalid: "alice\n",
+        }
+
+        #[test]
+        fn a_user_name_of_fifteen_chars_is_valid() {
+            let document = json!({"x_accounts":{"main":{"user_name":"fifteen_chars_x"}}});
+            assert_eq!(
+                picked(&document, None).unwrap().user_name,
+                "fifteen_chars_x"
+            );
+        }
+
+        #[test]
+        fn a_user_name_of_one_char_is_valid() {
+            let document = json!({"x_accounts":{"main":{"user_name":"a"}}});
+            assert_eq!(picked(&document, None).unwrap().user_name, "a");
+        }
+    }
+
+    mod list_x_accounts_of {
+        use super::*;
+
+        fn document() -> Value {
+            json!({"x_accounts":{
+                "default_account":"b",
+                "a":{"user_name":"alice"},
+                "b":{"user_name":"bad name"},
+                "c":"not an object"}})
+        }
+
+        #[test]
+        fn lists_the_object_entries_and_marks_the_default() {
+            assert_eq!(
+                list_x_accounts_of(&document(), None),
+                vec![
+                    XAccountInfo {
+                        account: "a".into(),
+                        user_name: Some("alice".into()),
+                        is_default: false
+                    },
+                    XAccountInfo {
+                        account: "b".into(),
+                        user_name: None,
+                        is_default: true
+                    },
+                ]
+            );
+        }
+
+        #[test]
+        fn an_explicit_request_moves_the_default_mark() {
+            let list = list_x_accounts_of(&document(), Some("a".into()));
+            assert_eq!(
+                list.iter().map(|i| i.is_default).collect::<Vec<_>>(),
+                [true, false]
+            );
+        }
+
+        #[test]
+        fn nothing_is_marked_when_the_default_cannot_be_decided() {
+            let document = json!({"x_accounts":{"a":{"user_name":"aa"},"b":{"user_name":"bb"}}});
+            assert_eq!(
+                list_x_accounts_of(&document, None)
+                    .iter()
+                    .filter(|i| i.is_default)
+                    .count(),
+                0
+            );
+        }
+
+        #[test]
+        fn a_document_without_a_section_lists_nothing() {
+            assert_eq!(list_x_accounts_of(&json!({}), None), vec![]);
+        }
+    }
+
+    mod requested_name {
+        use super::*;
+
+        fn env_is_unset() -> bool {
+            std::env::var_os("PLUMIVOX_DEFAULT_ACCOUNT").is_none()
+        }
+
+        #[test]
+        fn an_explicit_name_wins() {
+            let store = AccountStore::new(None, Some("main".into()), None);
+            assert_eq!(
+                store.requested_name(Some("given")).as_deref(),
+                Some("given")
+            );
+        }
+
+        #[test]
+        fn a_blank_startup_default_counts_as_unset() {
+            if !env_is_unset() {
+                return;
+            }
+            let store = AccountStore::new(None, Some("  ".into()), None);
+            assert_eq!(store.requested_name(None), None);
+        }
+
+        #[test]
+        fn the_startup_default_is_used_when_nothing_else_is_given() {
+            if !env_is_unset() {
+                return;
+            }
+            let store = AccountStore::new(None, Some("main".into()), None);
+            assert_eq!(store.requested_name(None).as_deref(), Some("main"));
+        }
     }
 }

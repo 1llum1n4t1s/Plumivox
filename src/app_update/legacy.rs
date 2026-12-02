@@ -342,6 +342,91 @@ mod tests {
     }
 
     #[test]
+    fn a_header_with_a_trailing_comment_or_single_quotes_is_read() {
+        let text = format!("[plugins.\"{PLUGIN}\"] # memo\nenabled = false\n");
+        assert!(codex_active_plugins(&text).is_empty());
+        let text = format!("[plugins.'{PLUGIN}']\n");
+        assert_eq!(codex_active_plugins(&text), [PLUGIN]);
+    }
+
+    #[test]
+    fn a_closing_bracket_inside_quotes_does_not_end_the_header() {
+        let name = "plumivox@a]b";
+        let text = format!("[plugins.\"{name}\"]\n");
+        assert_eq!(codex_active_plugins(&text), [name]);
+    }
+
+    #[test]
+    fn keys_after_an_unclosed_header_belong_to_no_plugin() {
+        let text = format!(
+            "[plugins.\"{PLUGIN}\"]\n[plugins.\"{PLUGIN}\".mcp_servers.plumivox\nenabled = false\n"
+        );
+        assert_eq!(codex_active_plugins(&text), [PLUGIN]);
+    }
+
+    #[test]
+    fn only_a_literal_false_disables() {
+        let text = format!("[plugins.\"{PLUGIN}\"]\nenabled = \"false\"\n");
+        assert_eq!(codex_active_plugins(&text), [PLUGIN]);
+    }
+
+    mod parse_key_path {
+        use super::*;
+
+        fn path(parts: &[&str]) -> Option<Vec<String>> {
+            Some(parts.iter().map(|part| part.to_string()).collect())
+        }
+
+        #[test]
+        fn dotted_bare_keys() {
+            assert_eq!(parse_key_path("a.b-c.d_1"), path(&["a", "b-c", "d_1"]));
+        }
+
+        #[test]
+        fn quoted_parts_keep_dots_and_spaces() {
+            assert_eq!(
+                parse_key_path("a.\"b.c\".'d e'"),
+                path(&["a", "b.c", "d e"])
+            );
+        }
+
+        #[test]
+        fn whitespace_around_dots_is_ignored() {
+            assert_eq!(parse_key_path(" a . b "), path(&["a", "b"]));
+        }
+
+        #[test]
+        fn an_empty_text() {
+            assert_eq!(parse_key_path(""), None);
+        }
+
+        #[test]
+        fn a_trailing_dot() {
+            assert_eq!(parse_key_path("a."), None);
+        }
+
+        #[test]
+        fn a_leading_dot() {
+            assert_eq!(parse_key_path(".a"), None);
+        }
+
+        #[test]
+        fn an_unterminated_quote() {
+            assert_eq!(parse_key_path("\"abc"), None);
+        }
+
+        #[test]
+        fn two_keys_without_a_dot() {
+            assert_eq!(parse_key_path("a b"), None);
+        }
+
+        #[test]
+        fn a_character_outside_bare_keys() {
+            assert_eq!(parse_key_path("a=b"), None);
+        }
+    }
+
+    #[test]
     fn detect_in_reads_both_config_files_and_ignores_missing_ones() {
         let dir = super::super::tests::scratch("legacy");
         let (codex, claude) = (dir.join("codex"), dir.join("claude"));

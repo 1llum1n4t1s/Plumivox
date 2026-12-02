@@ -318,10 +318,193 @@ mod tests {
         assert_eq!(v["isReply"], false);
     }
 
-    #[test]
-    fn post_ids_compare_numerically_and_reject_non_digits() {
-        // 数としての順序（文字列順では "99" > "100" になる）と、桁数・文字種の検査。
-        assert_eq!(compare_ids("99", "100"), Ordering::Less);
-        assert!(!is_post_id("12a") && !is_post_id(&"1".repeat(31)));
+    mod compare_ids {
+        use super::*;
+
+        #[test]
+        fn a_shorter_id_is_older_even_if_it_sorts_later_as_text() {
+            assert_eq!(compare_ids("99", "100"), Ordering::Less);
+        }
+
+        #[test]
+        fn equal_length_ids_compare_as_text() {
+            assert_eq!(compare_ids("101", "100"), Ordering::Greater);
+        }
+
+        #[test]
+        fn the_same_id() {
+            assert_eq!(compare_ids("100", "100"), Ordering::Equal);
+        }
+    }
+
+    mod is_post_id {
+        use super::*;
+
+        #[test]
+        fn digits_only() {
+            assert!(is_post_id("1539202764000000000"));
+        }
+
+        #[test]
+        fn a_letter_inside() {
+            assert!(!is_post_id("12a"));
+        }
+
+        #[test]
+        fn an_empty_string() {
+            assert!(!is_post_id(""));
+        }
+
+        #[test]
+        fn exactly_30_digits() {
+            assert!(is_post_id(&"1".repeat(30)));
+        }
+
+        #[test]
+        fn more_than_30_digits() {
+            assert!(!is_post_id(&"1".repeat(31)));
+        }
+    }
+
+    mod extract {
+        use super::*;
+
+        fn tweet(id: &str) -> Value {
+            json!({"__typename": "Tweet", "rest_id": id, "legacy": {"full_text": "t"}})
+        }
+
+        fn ids(root: &Value) -> Vec<String> {
+            extract(root).posts.into_iter().map(|p| p.id).collect()
+        }
+
+        #[test]
+        fn a_post_with_a_numeric_id() {
+            assert_eq!(ids(&json!([tweet("7")])), ["7"]);
+        }
+
+        #[test]
+        fn a_post_with_a_non_numeric_id_is_ignored() {
+            assert!(ids(&json!([tweet("x7")])).is_empty());
+        }
+
+        #[test]
+        fn a_tweet_without_a_legacy_object_is_ignored() {
+            let root = json!([{"__typename": "Tweet", "rest_id": "7"}]);
+            assert!(ids(&root).is_empty());
+        }
+
+        #[test]
+        fn a_promoted_metadata_item_is_counted_and_not_read() {
+            let root = json!([{"promotedMetadata": {"x": 1}, "content": tweet("8")}]);
+            let e = extract(&root);
+            assert_eq!((e.posts.len(), e.skipped_promoted), (0, 1));
+        }
+
+        #[test]
+        fn a_null_promoted_metadata_is_not_an_ad() {
+            let root = json!([{"promotedMetadata": null, "content": tweet("8")}]);
+            assert_eq!(ids(&root), ["8"]);
+        }
+
+        #[test]
+        fn a_promoted_entry_id_is_counted_and_not_read() {
+            let root = json!([{"entryId": "promoted-tweet-1", "content": tweet("8")}]);
+            let e = extract(&root);
+            assert_eq!((e.posts.len(), e.skipped_promoted), (0, 1));
+        }
+
+        #[test]
+        fn a_promoted_item_without_a_tweet_is_not_counted() {
+            let root = json!([{"entryId": "promoted-1", "content": {"x": 1}}]);
+            assert_eq!(extract(&root).skipped_promoted, 0);
+        }
+
+        #[test]
+        fn a_promoted_item_with_a_tweet_nested_deeply_is_counted() {
+            let root = json!([{"entryId": "promoted-1", "a": {"b": [{"c": tweet("8")}]}}]);
+            assert_eq!(extract(&root).skipped_promoted, 1);
+        }
+
+        #[test]
+        fn a_quoted_tweet_inside_a_post_is_not_a_separate_post() {
+            let mut outer = tweet("10");
+            outer["quoted_status_result"] = json!({"result": tweet("9")});
+            assert_eq!(ids(&json!([outer])), ["10"]);
+        }
+
+        #[test]
+        fn the_first_bottom_cursor_wins() {
+            let root = json!([
+                {"cursorType": "Bottom", "value": "first"},
+                {"cursorType": "Bottom", "value": "second"},
+            ]);
+            assert_eq!(extract(&root).bottom_cursor.as_deref(), Some("first"));
+        }
+
+        #[test]
+        fn a_top_cursor_is_not_the_bottom_cursor() {
+            let root = json!([{"cursorType": "Top", "value": "t"}]);
+            assert_eq!(extract(&root).bottom_cursor, None);
+        }
+
+        #[test]
+        fn an_empty_bottom_cursor_value_is_ignored() {
+            let root = json!([{"cursorType": "Bottom", "value": ""}]);
+            assert_eq!(extract(&root).bottom_cursor, None);
+        }
+
+        fn nested(depth: usize, leaf: Value) -> Value {
+            (0..depth).fold(leaf, |inner, _| json!([inner]))
+        }
+
+        #[test]
+        fn a_post_at_the_deepest_allowed_level() {
+            // 根の配列から数えて深さ MAX_DEPTH の要素まで走査する
+            assert_eq!(ids(&nested(MAX_DEPTH, tweet("7"))), ["7"]);
+        }
+
+        #[test]
+        fn a_post_one_level_too_deep() {
+            assert!(ids(&nested(MAX_DEPTH + 1, tweet("7"))).is_empty());
+        }
+
+        #[test]
+        fn instructions_make_an_empty_timeline() {
+            let e = extract(&json!({"data": {"timeline": {"instructions": []}}}));
+            assert_eq!(e.shape, Shape::Timeline);
+        }
+
+        #[test]
+        fn a_post_alone_makes_a_timeline() {
+            assert_eq!(extract(&tweet("7")).shape, Shape::Timeline);
+        }
+
+        #[test]
+        fn an_ad_alone_makes_a_timeline() {
+            let root = json!([{"entryId": "promoted-1", "content": tweet("8")}]);
+            assert_eq!(extract(&root).shape, Shape::Timeline);
+        }
+
+        #[test]
+        fn errors_without_a_timeline() {
+            let e = extract(&json!({"errors": [{"code": 1}]}));
+            assert_eq!(e.shape, Shape::ErrorsOnly);
+        }
+
+        #[test]
+        fn an_empty_errors_array_is_unrecognized() {
+            assert_eq!(extract(&json!({"errors": []})).shape, Shape::Unrecognized);
+        }
+
+        #[test]
+        fn an_unrelated_object_is_unrecognized() {
+            assert_eq!(extract(&json!({"data": {}})).shape, Shape::Unrecognized);
+        }
+
+        #[test]
+        fn a_timeline_wins_over_errors() {
+            let root = json!({"errors": [{"code": 1}], "data": {"instructions": []}});
+            assert_eq!(extract(&root).shape, Shape::Timeline);
+        }
     }
 }

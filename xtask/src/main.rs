@@ -477,126 +477,239 @@ mod artifact_tests {
     const PACKAGE: &str = "path+file:///repo#plumivox@1.0.7";
     const NAMES: &[&str] = &["plumivox", "plumivox-fixture"];
 
-    #[test]
-    fn windows_distribution_explicitly_selects_x64_for_each_supported_abi() {
-        for (abi, target) in [
-            ("msvc", "x86_64-pc-windows-msvc"),
-            ("gnu", "x86_64-pc-windows-gnu"),
-            ("gnullvm", "x86_64-pc-windows-gnullvm"),
-        ] {
-            let args = release_build_args(Some(abi)).unwrap();
+    mod release_build_args {
+        use super::*;
+
+        fn windows_args(target: &str) -> Vec<String> {
+            [
+                "build",
+                "--locked",
+                "--release",
+                "--bin",
+                "plumivox",
+                "--target",
+                target,
+            ]
+            .map(String::from)
+            .to_vec()
+        }
+
+        #[test]
+        fn msvc_selects_the_x64_msvc_target() {
+            let args = release_build_args(Some("msvc")).unwrap();
+            assert_eq!(args, windows_args("x86_64-pc-windows-msvc"));
+        }
+
+        #[test]
+        fn gnu_selects_the_x64_gnu_target() {
+            let args = release_build_args(Some("gnu")).unwrap();
+            assert_eq!(args, windows_args("x86_64-pc-windows-gnu"));
+        }
+
+        #[test]
+        fn gnullvm_selects_the_x64_gnullvm_target() {
+            let args = release_build_args(Some("gnullvm")).unwrap();
+            assert_eq!(args, windows_args("x86_64-pc-windows-gnullvm"));
+        }
+
+        #[test]
+        fn an_unsupported_abi_is_refused() {
+            assert!(release_build_args(Some("unsupported")).is_err());
+        }
+
+        #[test]
+        fn without_an_abi_no_target_is_selected() {
             assert_eq!(
-                args,
-                [
-                    "build",
-                    "--locked",
-                    "--release",
-                    "--bin",
-                    "plumivox",
-                    "--target",
-                    target
-                ]
+                release_build_args(None).unwrap(),
+                ["build", "--locked", "--release", "--bin", "plumivox"]
             );
         }
-        assert!(release_build_args(Some("unsupported")).is_err());
-        assert_eq!(
-            release_build_args(None).unwrap(),
-            ["build", "--locked", "--release", "--bin", "plumivox"]
-        );
     }
 
-    #[test]
-    fn preserves_stdout_after_arbitrary_tool_output_without_rendering_diagnostics() {
-        let ordinary = b"plain output\r\n{not json}\n{\xff}\n\xff\n{\"tool\":true}\n{\"reason\":\"unknown-cargo-message\"}\n";
-        let mut stream = ordinary.to_vec();
-        // json-render-diagnosticsでは実際の診断はCargoがstderrへ描画する。
-        // 同名reasonを持つ通常JSON出力を手動の診断と誤認しない。
-        let ordinary_json =
-            json!({"reason":"compiler-message", "message":{"rendered":"ordinary JSON data"}});
-        for message in [
-            artifact("plumivox", "actual/x64/release/plumivox.exe"),
-            artifact("plumivox-fixture", "actual/x64/debug/plumivox-fixture.exe"),
-            ordinary_json.clone(),
-            json!({"reason":"build-script-executed", "package_id":PACKAGE}),
-            json!({"reason":"build-finished", "success":true}),
-        ] {
-            stream.extend(serde_json::to_vec(&message).unwrap());
-            stream.push(b'\n');
+    mod read_build_messages {
+        use super::*;
+
+        const ORDINARY: &[u8] = b"plain output\r\n{not json}\n{\xff}\n\xff\n{\"tool\":true}\n{\"reason\":\"unknown-cargo-message\"}\n";
+
+        fn ordinary_json() -> Value {
+            // json-render-diagnosticsでは実際の診断はCargoがstderrへ描画する。
+            // 同名reasonを持つ通常JSON出力を手動の診断と誤認しない。
+            json!({"reason":"compiler-message", "message":{"rendered":"ordinary JSON data"}})
         }
-        // 最後の改行がなくても通常出力を失わない。
-        stream.extend(b"{trailing output");
-        let mut output = Vec::new();
-        let artifacts = read_build_messages(&stream[..], &mut output, PACKAGE, NAMES).unwrap();
-        let mut expected = String::from_utf8_lossy(ordinary).as_bytes().to_vec();
-        expected.extend(serde_json::to_vec(&ordinary_json).unwrap());
-        expected.extend(b"\n{trailing output");
-        assert_eq!(output, expected);
-        assert_eq!(
-            artifacts.executable("plumivox").unwrap(),
-            Path::new("actual/x64/release/plumivox.exe")
-        );
-        assert_eq!(
-            artifacts.executable("plumivox-fixture").unwrap(),
-            Path::new("actual/x64/debug/plumivox-fixture.exe")
-        );
-    }
 
-    #[test]
-    fn drains_stdout_after_ambiguous_artifacts() {
-        let mut stream = Vec::new();
-        for message in [
-            artifact("plumivox", "first/plumivox"),
-            artifact("plumivox", "second/plumivox"),
-            json!({"late":"ordinary output"}),
-        ] {
-            stream.extend(serde_json::to_vec(&message).unwrap());
-            stream.push(b'\n');
+        /// 通常出力・成果物・通常のJSON・終了通知・改行の無い末尾を混ぜた入力を読む。
+        fn read_mixed() -> (BuildArtifacts, Vec<u8>) {
+            let mut stream = ORDINARY.to_vec();
+            for message in [
+                artifact("plumivox", "actual/x64/release/plumivox.exe"),
+                artifact("plumivox-fixture", "actual/x64/debug/plumivox-fixture.exe"),
+                ordinary_json(),
+                json!({"reason":"build-script-executed", "package_id":PACKAGE}),
+                json!({"reason":"build-finished", "success":true}),
+            ] {
+                stream.extend(serde_json::to_vec(&message).unwrap());
+                stream.push(b'\n');
+            }
+            // 最後の改行がなくても通常出力を失わない。
+            stream.extend(b"{trailing output");
+            let mut output = Vec::new();
+            let artifacts = read_build_messages(&stream[..], &mut output, PACKAGE, NAMES).unwrap();
+            (artifacts, output)
         }
-        stream.extend(b"late non-JSON stdout\n");
-        let mut output = Vec::new();
-        let mut cursor = std::io::Cursor::new(&stream);
-        assert!(read_build_messages(&mut cursor, &mut output, PACKAGE, NAMES).is_err());
-        assert_eq!(cursor.position(), stream.len() as u64);
-        assert_eq!(
-            output,
-            b"{\"late\":\"ordinary output\"}\nlate non-JSON stdout\n"
-        );
-    }
 
-    #[test]
-    fn ignores_other_packages_test_harnesses_and_non_executables() {
-        let message = artifact("plumivox", "old-target/release/plumivox");
-        let mut artifacts = BuildArtifacts::default();
-        let mut other_package = message.clone();
-        other_package["package_id"] = json!("registry+https://example.invalid#plumivox@1.0.7");
-        let mut harness = message.clone();
-        harness["profile"]["test"] = json!(true);
-        let mut library = message.clone();
-        library["target"]["kind"] = json!(["lib"]);
-        let mut no_executable = message.clone();
-        no_executable["executable"] = Value::Null;
-        let mut other_binary = message;
-        other_binary["target"]["name"] = json!("unrelated");
-        for ignored in [other_package, harness, library, no_executable, other_binary] {
-            artifacts.record(&ignored, PACKAGE, NAMES).unwrap();
+        fn read_ambiguous() -> (bool, u64, u64, Vec<u8>) {
+            let mut stream = Vec::new();
+            for message in [
+                artifact("plumivox", "first/plumivox"),
+                artifact("plumivox", "second/plumivox"),
+                json!({"late":"ordinary output"}),
+            ] {
+                stream.extend(serde_json::to_vec(&message).unwrap());
+                stream.push(b'\n');
+            }
+            stream.extend(b"late non-JSON stdout\n");
+            let mut output = Vec::new();
+            let mut cursor = std::io::Cursor::new(&stream);
+            let failed = read_build_messages(&mut cursor, &mut output, PACKAGE, NAMES).is_err();
+            (failed, cursor.position(), stream.len() as u64, output)
         }
-        assert!(artifacts.executable("plumivox").is_err());
-        assert!(artifacts.executable("plumivox-fixture").is_err());
+
+        #[test]
+        fn ordinary_output_is_written_through_as_utf8_without_artifacts_or_notices() {
+            let (_, output) = read_mixed();
+            let mut expected = String::from_utf8_lossy(ORDINARY).as_bytes().to_vec();
+            expected.extend(serde_json::to_vec(&ordinary_json()).unwrap());
+            expected.extend(b"\n{trailing output");
+            assert_eq!(output, expected);
+        }
+
+        #[test]
+        fn the_main_executable_is_taken_from_the_artifact_message() {
+            let (artifacts, _) = read_mixed();
+            assert_eq!(
+                artifacts.executable("plumivox").unwrap(),
+                Path::new("actual/x64/release/plumivox.exe")
+            );
+        }
+
+        #[test]
+        fn the_fixture_executable_is_taken_from_the_artifact_message() {
+            let (artifacts, _) = read_mixed();
+            assert_eq!(
+                artifacts.executable("plumivox-fixture").unwrap(),
+                Path::new("actual/x64/debug/plumivox-fixture.exe")
+            );
+        }
+
+        #[test]
+        fn ambiguous_artifacts_are_an_error() {
+            let (failed, _, _, _) = read_ambiguous();
+            assert!(failed);
+        }
+
+        #[test]
+        fn all_input_is_read_after_ambiguous_artifacts() {
+            let (_, position, length, _) = read_ambiguous();
+            assert_eq!(position, length);
+        }
+
+        #[test]
+        fn output_after_ambiguous_artifacts_is_still_written() {
+            let (_, _, _, output) = read_ambiguous();
+            assert_eq!(
+                output,
+                b"{\"late\":\"ordinary output\"}\nlate non-JSON stdout\n"
+            );
+        }
     }
 
-    #[test]
-    fn refuses_ambiguous_target_outputs_and_keeps_builds_separate() {
-        let arm = artifact("plumivox", "custom/aarch64-apple-darwin/release/plumivox");
-        let other = artifact("plumivox", "other/aarch64-apple-darwin/release/plumivox");
-        let mut first = BuildArtifacts::default();
-        first.record(&arm, PACKAGE, NAMES).unwrap();
-        first.record(&arm, PACKAGE, NAMES).unwrap();
-        assert!(first.record(&other, PACKAGE, NAMES).is_err());
-        let mut second = BuildArtifacts::default();
-        second.record(&other, PACKAGE, NAMES).unwrap();
-        assert_ne!(
-            first.executable("plumivox").unwrap(),
-            second.executable("plumivox").unwrap()
-        );
+    mod record {
+        use super::*;
+
+        fn recorded(message: &Value) -> BuildArtifacts {
+            let mut artifacts = BuildArtifacts::default();
+            artifacts.record(message, PACKAGE, NAMES).unwrap();
+            artifacts
+        }
+
+        fn base() -> Value {
+            artifact("plumivox", "old-target/release/plumivox")
+        }
+
+        #[test]
+        fn a_binary_of_the_package_is_recorded() {
+            let artifacts = recorded(&base());
+            assert_eq!(
+                artifacts.executable("plumivox").unwrap(),
+                Path::new("old-target/release/plumivox")
+            );
+        }
+
+        #[test]
+        fn another_package_is_ignored() {
+            let mut message = base();
+            message["package_id"] = json!("registry+https://example.invalid#plumivox@1.0.7");
+            assert!(recorded(&message).executable("plumivox").is_err());
+        }
+
+        #[test]
+        fn a_test_harness_is_ignored() {
+            let mut message = base();
+            message["profile"]["test"] = json!(true);
+            assert!(recorded(&message).executable("plumivox").is_err());
+        }
+
+        #[test]
+        fn a_library_target_is_ignored() {
+            let mut message = base();
+            message["target"]["kind"] = json!(["lib"]);
+            assert!(recorded(&message).executable("plumivox").is_err());
+        }
+
+        #[test]
+        fn an_artifact_without_an_executable_is_ignored() {
+            let mut message = base();
+            message["executable"] = Value::Null;
+            assert!(recorded(&message).executable("plumivox").is_err());
+        }
+
+        #[test]
+        fn an_unrequested_binary_is_ignored() {
+            let mut message = base();
+            message["target"]["name"] = json!("unrelated");
+            assert!(recorded(&message).executable("unrelated").is_err());
+        }
+
+        #[test]
+        fn the_same_executable_twice_is_accepted() {
+            let arm = artifact("plumivox", "custom/aarch64-apple-darwin/release/plumivox");
+            let mut artifacts = recorded(&arm);
+            assert!(artifacts.record(&arm, PACKAGE, NAMES).is_ok());
+        }
+
+        #[test]
+        fn a_different_executable_for_the_same_name_is_refused() {
+            let arm = artifact("plumivox", "custom/aarch64-apple-darwin/release/plumivox");
+            let other = artifact("plumivox", "other/aarch64-apple-darwin/release/plumivox");
+            let mut artifacts = recorded(&arm);
+            assert_eq!(
+                artifacts
+                    .record(&other, PACKAGE, NAMES)
+                    .unwrap_err()
+                    .to_string(),
+                "Cargo returned multiple executables for plumivox"
+            );
+        }
+
+        #[test]
+        fn separate_builds_keep_separate_executables() {
+            let arm = artifact("plumivox", "custom/aarch64-apple-darwin/release/plumivox");
+            let other = artifact("plumivox", "other/aarch64-apple-darwin/release/plumivox");
+            let (first, second) = (recorded(&arm), recorded(&other));
+            assert_ne!(
+                first.executable("plumivox").unwrap(),
+                second.executable("plumivox").unwrap()
+            );
+        }
     }
 }

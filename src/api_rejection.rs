@@ -493,120 +493,20 @@ impl RejectionCapture {
 mod tests {
     use super::*;
 
-    #[test]
-    fn next_step_priority_and_scope() {
-        let d = |r: &[&str]| json!({"rejectionReasons": r});
-        let step = |code, r: &[&str]| post_creation_next_step(code, &d(r)).unwrap();
-        assert_eq!(step("POST_UNCERTAIN", &["rate_limit"]), NEXT_STEP_UNCERTAIN);
-        assert_eq!(
-            step("API_REJECTED", &["automation_suspected", "post_id_missing"]),
-            NEXT_STEP_UNCERTAIN
-        );
-        for reason in [
-            "automation_suspected",
-            "rate_limit",
-            "daily_limit",
-            "account_locked",
-            "account_suspended",
-        ] {
-            assert_eq!(step("API_HTTP_ERROR", &[reason]), NEXT_STEP_THROTTLED);
-        }
-        assert!(NEXT_STEP_THROTTLED.contains("retryAfter"));
-        assert_eq!(step("API_REJECTED", &["media"]), NEXT_STEP_OTHER);
-        assert_eq!(
-            post_creation_next_step("API_REJECTED", &json!({})),
-            Some(NEXT_STEP_OTHER)
-        );
-        assert!(post_creation_next_step("INVALID_TEXT", &d(&["rate_limit"])).is_none());
+    fn counts(pairs: &[(&'static str, u32)]) -> Counts {
+        pairs.iter().copied().collect()
     }
 
-    #[test]
-    fn x_response_details_use_numeric_codes_and_http_status_only() {
-        let coded = x_details(
-            200,
-            Some(&json!({"errors":[{"code":344,"message":"Rate limit text"},{"code":9999}]})),
-        );
-        assert_eq!(
-            coded,
-            json!({"httpStatus":200,"xHttpStatus":200,"xRejected":true,
-                "rejectionReasons":["daily_limit"],"rejectionReasonSource":"x_code","xErrorCode":344})
-        );
-        // 表にないコードは分類にも応答にも出さない
-        let unknown = x_details(200, Some(&json!({"errors":[{"code":9999}]})));
-        assert_eq!(unknown["rejectionReasons"], json!(["unknown"]));
-        assert!(unknown.get("xErrorCode").is_none());
-        assert_eq!(unknown["xRejected"], true);
-        // 本文が無い・読めない 4xx は HTTP 状態だけで分類する
-        for (status, reason) in [
-            (429, "rate_limit"),
-            (401, "authentication"),
-            (403, "unknown"),
-        ] {
-            let v = x_details(status, None);
-            assert_eq!(v["rejectionReasons"], json!([reason]));
-            assert_eq!(v["rejectionReasonSource"], "x_http_status");
-            assert_eq!(v["xRejected"], true);
-            assert_eq!(v["xHttpStatus"], status);
-        }
+    fn needles(known: &[&str], post: Option<&str>) -> Needles {
+        Needles::new(known.iter().copied(), post)
     }
 
-    #[test]
-    fn numeric_codes_classify_without_exposing_unknown_codes() {
-        let d = |body: Value| x_details(200, Some(&body));
-        // 表のコード（整数でも6桁以下の数字文字列でも）。文面なしでも分類できる。
-        for (code, reason) in [
-            (json!(226), "automation_suspected"),
-            (json!("344"), "daily_limit"),
-            (json!(185), "daily_limit"),
-            (json!(187), "duplicate"),
-            (json!(186), "text_too_long"),
-            (json!(326), "account_locked"),
-            (json!(64), "account_suspended"),
-            (json!(88), "rate_limit"),
-            (json!(32), "authentication"),
-            (json!(215), "authentication"),
-            (json!(89), "session_mismatch"),
-            (json!(353), "session_mismatch"),
-            (json!(324), "media"),
-        ] {
-            let v = d(json!({"code":code}));
-            assert_eq!(v["rejectionReasons"], json!([reason]));
-            assert_eq!(v["rejectionReasonSource"], "x_code");
-            let n = code
-                .as_u64()
-                .or_else(|| code.as_str().and_then(|s| s.parse().ok()))
-                .unwrap();
-            assert_eq!(v["xErrorCode"], json!(n));
-            assert_eq!(v["xRejected"], true);
-        }
-        // errors[].code も読む。重複なしの和集合。
-        let v = d(json!({"errors":[{"code":226},{"code":"88"},{"code":226}]}));
-        assert_eq!(
-            v["rejectionReasons"],
-            json!(["automation_suspected", "rate_limit"])
-        );
-        assert_eq!(v["xErrorCode"], 226);
-        // 表にないコードは分類・応答に出さない。
-        let v = d(json!({"code":999001}));
-        assert_eq!(v["rejectionReasons"], json!(["unknown"]));
-        assert!(!v.to_string().contains("999001"));
-        // 数でないもの・範囲外・7桁以上の文字列は読まない。
-        for code in [
-            json!("ProxyError"),
-            json!(1_000_000),
-            json!("1234567"),
-            json!(""),
-            json!(-1),
-        ] {
-            let v = d(json!({"code":code}));
-            assert_eq!(v["rejectionReasons"], json!(["unknown"]), "{code}");
-            assert!(v.get("xErrorCode").is_none(), "{code}");
-        }
+    fn texts_of(body: &Value, known: &[&str], post: Option<&str>) -> Value {
+        capture(body, known, post).to_value()["texts"].clone()
     }
 
     fn first_text(body: &Value, known: &[&str], post: Option<&str>) -> String {
-        let v = capture(body, known, post).to_value();
-        v["texts"][0]["text"]
+        texts_of(body, known, post)[0]["text"]
             .as_str()
             .unwrap_or("<none>")
             .to_owned()
@@ -616,230 +516,1120 @@ mod tests {
         first_text(&json!({"message": text}), &[], None)
     }
 
-    #[test]
-    fn capture_reads_only_allowed_fields_and_shapes() {
-        let body = json!({
-            "code": 429,
-            "message": "m1", "msg": "m2", "error": "e1",
-            "Bad-Key": 1, "data": {"message": "hidden"},
-            "errors": [{"message": "x1", "code": 226}, {"message": "x2", "code": "ProxyError-private-code"}],
-        });
-        let v = capture(&body, &[], None).to_value();
-        assert_eq!(v["xCodes"], json!([429, 226]));
-        assert_eq!(
-            v["bodyKeys"],
-            json!(["code", "message", "msg", "error", "data", "errors"])
-        );
-        let fields: Vec<_> = v["texts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["field"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            fields,
-            [
-                "message",
-                "msg",
-                "error",
-                "errors[0].message",
-                "errors[1].message"
-            ]
-        );
-        assert!(v.get("textDropped").is_none());
-        let big = json!({"message": "x".repeat(4097), "errors": [{"message": "late"}]});
-        assert_eq!(
-            capture(&big, &[], None).to_value()["texts"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        let many: Vec<_> = (0..20).map(|i| (format!("k{i}"), json!(1))).collect();
-        let many = Value::Object(many.into_iter().collect());
-        assert_eq!(
-            capture(&many, &[], None).to_value()["bodyKeys"]
-                .as_array()
-                .unwrap()
-                .len(),
-            16
-        );
-        assert!(capture(&json!({}), &[], None).is_empty());
-        assert!(!capture(&json!({"code": 1}), &[], None).is_empty());
-    }
+    mod code_reason {
+        use super::*;
 
-    #[test]
-    fn rule1_controls_and_whitespace_collapse() {
-        assert_eq!(msg("  a\u{0}b \n\t c\u{7f}d  "), "a b c d");
-    }
-
-    #[test]
-    fn rule2_known_values_longest_first_case_insensitive() {
-        let body = json!({"message": "user ALICE-bob and alice and abc ok"});
-        let v = capture(&body, &["alice", "alice-bob", "abc"], None).to_value();
-        assert_eq!(
-            v["texts"][0]["text"],
-            "user <secret> and <secret> and abc ok"
-        );
-        assert_eq!(v["redactions"]["known_value"], 2);
-        let post = "Hello  world\nfoo";
-        let t = first_text(
-            &json!({"message": "rejected: hello world foo!"}),
-            &[],
-            Some(post),
-        );
-        assert_eq!(t, "rejected: <post_text>!");
-    }
-
-    #[test]
-    fn rule3_shared_fragments_of_post_text() {
-        let post = Some("The quick brown fox jumps over the lazy dog");
-        let t = first_text(&json!({"message": "bad: quick brown fox here"}), &[], post);
-        // 窓は空白も含むため、前後の空白も一緒に伏せられる。
-        assert_eq!(t, "bad:<post_text>here");
-        // 9文字だけ共通（前後は本文と一致しない）なら残る。
-        let t = first_text(&json!({"message": "bad:quick bro, here"}), &[], post);
-        assert_eq!(t, "bad:quick bro, here");
-    }
-
-    #[test]
-    fn rule4_patterns() {
-        assert_eq!(
-            msg("go https://ex.com/a?b=1 or WWW.ex.com/x now"),
-            "go <url> or <url> now"
-        );
-        assert_eq!(msg("mail me.x@ex.co.jp now"), "mail <email> now");
-        assert_eq!(
-            msg("call +81 90-1234-5678 or 03 1234 5678 now"),
-            "call <phone> or <phone> now"
-        );
-        assert_eq!(
-            msg("Cookie: abc; auth_token=zzz9 ct0 = q"),
-            "Cookie=<secret>; auth_token=<secret> ct0=<secret>"
-        );
-        assert_eq!(
-            msg("Authorization: Bearer abcdef rest"),
-            "Authorization=<secret> rest"
-        );
-        assert_eq!(
-            msg("at 10.0.0.1:8080 and 10.0.0.2 and proxy.ex.net:3128"),
-            "at <host> and <host> and <host>"
-        );
-        // IPv4 の前半を電話番号と誤認しない。
-        assert_eq!(
-            msg("from 192.168.10.200 and 172.16.254.1:8080"),
-            "from <host> and <host>"
-        );
-        // 全角の電話番号・メール・ハイフン類も伏せる。
-        assert_eq!(
-            msg("call ０９０－１２３４－５６７８ or 090\u{2212}1234\u{2010}5678"),
-            "call <phone> or <phone>"
-        );
-        assert_eq!(msg("mail ａｂｃ＠ｅｘ．ｃｏ．ｊｐ now"), "mail <email> now");
-        assert_eq!(msg("by @some_user, ok"), "by <user>, ok");
-        assert_eq!(
-            msg("tok Abc12345Z and 12345678 and 123456 end"),
-            "tok <token> and <n> and <n> end"
-        );
-        assert_eq!(
-            msg(&format!("long {} end", "a".repeat(32))),
-            "long <token> end"
-        );
-    }
-
-    #[test]
-    fn short_numbers_non_english_and_plain_words_are_kept() {
-        let text = "Error 4040 code 1234 ProxyError-private-code 日本語のエラー Ünïcode word";
-        assert_eq!(msg(text), text);
-    }
-
-    #[test]
-    fn rule5_truncates_at_500_chars() {
-        let v = capture(&json!({"message": "あ ".repeat(400)}), &[], None).to_value();
-        assert_eq!(v["texts"][0]["truncated"], true);
-        assert_eq!(v["texts"][0]["text"].as_str().unwrap().chars().count(), 500);
-        let v = capture(&json!({"message": "short"}), &[], None).to_value();
-        assert_eq!(v["texts"][0]["truncated"], false);
-    }
-
-    #[test]
-    fn rule6_drops_text_when_value_or_fragment_remains() {
-        // 4文字未満の値は対象外、4文字以上は置換される。
-        let v = capture(
-            &json!({"message": "hello zed-9 world"}),
-            &["ZED-9", "xy"],
-            None,
-        );
-        assert_eq!(v.to_value()["texts"][0]["text"], "hello <secret> world");
-        // 置換記号の内側は壊さず、置換記号と同じ綴りの値があっても捨てない。
-        let v = capture(
-            &json!({"message": "ct0=abc"}),
-            &["secret", "post_text"],
-            None,
-        );
-        assert_eq!(v.to_value()["texts"][0]["text"], "ct0=<secret>");
-        // 最後の検査は、置換後に残った断片を見つけたら text を null にする。
-        let needles = Needles::new(["leakvalue"].into_iter(), Some("0123456789abcdef"));
-        assert!(needles.leaks("x leakvalue y"));
-        assert!(needles.leaks("x 456789abcd y"));
-        assert!(!needles.leaks("x <secret> <post_text> 45678 y"));
-        let mut entry = CapturedText {
-            field: "message".into(),
-            text: Some("a LEAKVALUE b".into()),
-            truncated: false,
-        };
-        assert!(verify(&mut entry, &needles));
-        assert!(entry.text.is_none());
-        let v = RejectionCapture {
-            text_dropped: Some("verification_failed"),
-            texts: vec![entry],
-            ..capture(&json!({}), &[], None)
+        macro_rules! reason_of {
+            ($($name:ident: $code:expr => $reason:expr,)*) => {$(
+                #[test]
+                fn $name() {
+                    assert_eq!(code_reason($code), Some($reason));
+                }
+            )*};
         }
-        .to_value();
-        assert_eq!(v["textDropped"], "verification_failed");
-        assert!(v["texts"][0]["text"].is_null());
-    }
 
-    #[test]
-    fn known_secrets_never_remain_in_output() {
-        let known = ["hunter2pass", "abcd-user", "10.1.2.3", "zzcookie"];
-        let body = json!({
-            "message": "Login failed for ABCD-USER with HUNTER2PASS via 10.1.2.3 (ct0=zzcookie)",
-            "errors": [{"message": "x hunter2pass y"}, {"message": "pro\u{0}xy ABCD-\nUSER"}],
-            "error": {"message": "cookie zzCOOKIE"},
-        });
-        let out = capture(&body, &known, Some("my post body text"))
-            .to_value()
-            .to_string()
-            .to_lowercase();
-        for k in known {
-            assert!(!out.contains(k), "{k} leaked: {out}");
+        reason_of! {
+            c226: 226 => "automation_suspected",
+            c344: 344 => "daily_limit",
+            c185: 185 => "daily_limit",
+            c187: 187 => "duplicate",
+            c186: 186 => "text_too_long",
+            c326: 326 => "account_locked",
+            c64: 64 => "account_suspended",
+            c88: 88 => "rate_limit",
+            c32: 32 => "authentication",
+            c215: 215 => "authentication",
+            c89: 89 => "session_mismatch",
+            c353: 353 => "session_mismatch",
+            c324: 324 => "media",
+        }
+
+        #[test]
+        fn a_code_outside_the_table() {
+            assert_eq!(code_reason(9999), None);
         }
     }
 
-    #[test]
-    fn known_values_win_over_patterns_and_survive_clipping() {
-        // パターンに部分的に当たる値（英数字の連続・空白を含む）も、1つの既知の値として先に伏せる。
-        let v = capture(
-            &json!({"message": "bad login: P4ssword with spaces ok"}),
-            &["P4ssword with spaces"],
-            None,
-        )
-        .to_value();
-        assert_eq!(v["texts"][0]["text"], "bad login: <secret> ok");
-        assert!(v.get("textDropped").is_none());
-        // 500文字の境目をまたぐ値は、切る前に伏せるので一部も残らない。
-        let message = format!("{}zqvalue99x tail", "ab ".repeat(165));
-        let v = capture(&json!({"message": message}), &["zqvalue99x"], None).to_value();
-        let text = v["texts"][0]["text"].as_str().unwrap();
-        assert!(!text.to_lowercase().contains("zqval"));
-        assert!(text.chars().count() <= 500);
-        assert_eq!(v["texts"][0]["truncated"], true);
+    mod parse_number {
+        use super::*;
+
+        #[test]
+        fn an_integer() {
+            assert_eq!(parse_number(&json!(226)), Some(226));
+        }
+
+        #[test]
+        fn a_digit_string() {
+            assert_eq!(parse_number(&json!("344")), Some(344));
+        }
+
+        #[test]
+        fn the_largest_six_digit_string() {
+            assert_eq!(parse_number(&json!("999999")), Some(999_999));
+        }
+
+        #[test]
+        fn an_integer_just_above_the_limit() {
+            assert_eq!(parse_number(&json!(1_000_000)), None);
+        }
+
+        #[test]
+        fn an_integer_that_does_not_fit_in_u32() {
+            assert_eq!(parse_number(&json!(u64::MAX)), None);
+        }
+
+        #[test]
+        fn a_seven_digit_string() {
+            assert_eq!(parse_number(&json!("1234567")), None);
+        }
+
+        #[test]
+        fn an_empty_string() {
+            assert_eq!(parse_number(&json!("")), None);
+        }
+
+        #[test]
+        fn a_string_with_a_sign() {
+            assert_eq!(parse_number(&json!("+12")), None);
+        }
+
+        #[test]
+        fn a_non_ascii_digit_string() {
+            assert_eq!(parse_number(&json!("١٢٣")), None);
+        }
+
+        #[test]
+        fn a_negative_integer() {
+            assert_eq!(parse_number(&json!(-1)), None);
+        }
+
+        #[test]
+        fn a_fraction() {
+            assert_eq!(parse_number(&json!(1.5)), None);
+        }
+
+        #[test]
+        fn a_word() {
+            assert_eq!(parse_number(&json!("ProxyError")), None);
+        }
+
+        #[test]
+        fn null_and_booleans() {
+            assert_eq!(parse_number(&json!(null)), None);
+        }
     }
 
-    #[test]
-    fn debug_hides_contents() {
-        let cap = capture(&json!({"message": "very-private-text"}), &[], None);
-        assert!(!format!("{cap:?}").contains("private"));
+    mod read_codes {
+        use super::*;
+
+        #[test]
+        fn the_top_level_code_comes_before_the_error_codes() {
+            let body = json!({"code": 429, "errors": [{"code": 226}]});
+            assert_eq!(read_codes(&body), vec![429, 226]);
+        }
+
+        #[test]
+        fn entries_that_are_not_numbers_are_skipped() {
+            let body = json!({"errors": [{"code": "x"}, {"message": "m"}, {"code": "88"}]});
+            assert_eq!(read_codes(&body), vec![88]);
+        }
+
+        #[test]
+        fn only_the_first_eight_errors_are_read() {
+            let errors: Vec<_> = (1..=10).map(|n| json!({"code": n})).collect();
+            let body = json!({"errors": errors});
+            assert_eq!(read_codes(&body), (1..=8).collect::<Vec<_>>());
+        }
+
+        #[test]
+        fn a_body_without_codes() {
+            assert_eq!(read_codes(&json!({})), Vec::<u32>::new());
+        }
+
+        #[test]
+        fn errors_that_is_not_an_array() {
+            assert_eq!(
+                read_codes(&json!({"errors": {"code": 1}})),
+                Vec::<u32>::new()
+            );
+        }
+    }
+
+    mod x_details {
+        use super::*;
+
+        fn with_body(status: u16, body: Value) -> Value {
+            x_details(status, Some(&body))
+        }
+
+        #[test]
+        fn a_known_code_gives_the_whole_detail() {
+            let v = with_body(
+                200,
+                json!({"errors":[{"code":344,"message":"Rate limit text"},{"code":9999}]}),
+            );
+            assert_eq!(
+                v,
+                json!({"httpStatus":200,"xHttpStatus":200,"xRejected":true,
+                    "rejectionReasons":["daily_limit"],
+                    "rejectionReasonSource":"x_code","xErrorCode":344})
+            );
+        }
+
+        #[test]
+        fn a_code_in_a_string_is_read() {
+            let v = with_body(200, json!({"code": "344"}));
+            assert_eq!(v["xErrorCode"], 344);
+        }
+
+        #[test]
+        fn the_top_level_code_is_read() {
+            let v = with_body(200, json!({"code": 187}));
+            assert_eq!(v["rejectionReasons"], json!(["duplicate"]));
+        }
+
+        #[test]
+        fn reasons_are_a_union_without_repeats_in_first_seen_order() {
+            let v = with_body(
+                200,
+                json!({"errors":[{"code":226},{"code":"88"},{"code":226}]}),
+            );
+            assert_eq!(
+                v["rejectionReasons"],
+                json!(["automation_suspected", "rate_limit"])
+            );
+        }
+
+        #[test]
+        fn two_codes_with_the_same_reason_give_it_once() {
+            let v = with_body(200, json!({"errors":[{"code":344},{"code":185}]}));
+            assert_eq!(v["rejectionReasons"], json!(["daily_limit"]));
+        }
+
+        #[test]
+        fn the_reported_code_is_the_first_known_one() {
+            let v = with_body(
+                200,
+                json!({"errors":[{"code":9999},{"code":88},{"code":226}]}),
+            );
+            assert_eq!(v["xErrorCode"], 88);
+        }
+
+        #[test]
+        fn a_code_beats_the_http_status() {
+            let v = with_body(429, json!({"code": 187}));
+            assert_eq!(v["rejectionReasons"], json!(["duplicate"]));
+        }
+
+        #[test]
+        fn an_unknown_code_is_not_classified() {
+            let v = with_body(200, json!({"errors":[{"code":9999}]}));
+            assert_eq!(v["rejectionReasons"], json!(["unknown"]));
+        }
+
+        #[test]
+        fn an_unknown_code_is_not_reported() {
+            let v = with_body(200, json!({"code": 999001}));
+            assert_eq!(v.get("xErrorCode"), None);
+        }
+
+        #[test]
+        fn an_unknown_code_is_not_echoed_anywhere() {
+            let v = with_body(200, json!({"code": 999001}));
+            assert!(!v.to_string().contains("999001"));
+        }
+
+        #[test]
+        fn an_unknown_code_falls_back_to_the_http_status_source() {
+            let v = with_body(429, json!({"code": 999001}));
+            assert_eq!(
+                (
+                    v["rejectionReasons"].clone(),
+                    v["rejectionReasonSource"].clone()
+                ),
+                (json!(["rate_limit"]), json!("x_http_status"))
+            );
+        }
+
+        #[test]
+        fn status_429_without_a_body_is_rate_limit() {
+            assert_eq!(
+                x_details(429, None)["rejectionReasons"],
+                json!(["rate_limit"])
+            );
+        }
+
+        #[test]
+        fn status_401_without_a_body_is_authentication() {
+            assert_eq!(
+                x_details(401, None)["rejectionReasons"],
+                json!(["authentication"])
+            );
+        }
+
+        #[test]
+        fn another_status_without_a_body_is_unknown() {
+            assert_eq!(x_details(403, None)["rejectionReasons"], json!(["unknown"]));
+        }
+
+        #[test]
+        fn a_body_without_codes_uses_the_http_status() {
+            let v = with_body(
+                401,
+                json!({"errors":[{"message":"Could not authenticate"}]}),
+            );
+            assert_eq!(v["rejectionReasons"], json!(["authentication"]));
+        }
+
+        #[test]
+        fn the_status_source_is_named() {
+            assert_eq!(
+                x_details(429, None)["rejectionReasonSource"],
+                "x_http_status"
+            );
+        }
+
+        #[test]
+        fn a_status_only_detail_has_no_code() {
+            assert_eq!(x_details(429, None).get("xErrorCode"), None);
+        }
+
+        #[test]
+        fn the_status_is_reported_twice() {
+            let v = x_details(503, None);
+            assert_eq!(
+                (v["httpStatus"].clone(), v["xHttpStatus"].clone()),
+                (json!(503), json!(503))
+            );
+        }
+
+        #[test]
+        fn the_response_is_always_marked_as_rejected_by_x() {
+            assert_eq!(x_details(200, None)["xRejected"], true);
+        }
+    }
+
+    mod post_creation_next_step {
+        use super::*;
+
+        fn step(code: &str, reasons: &[&str]) -> Option<&'static str> {
+            post_creation_next_step(code, &json!({"rejectionReasons": reasons}))
+        }
+
+        #[test]
+        fn an_uncertain_post_beats_a_throttle_reason() {
+            assert_eq!(
+                step("POST_UNCERTAIN", &["rate_limit"]),
+                Some(NEXT_STEP_UNCERTAIN)
+            );
+        }
+
+        #[test]
+        fn a_missing_post_id_beats_a_throttle_reason() {
+            assert_eq!(
+                step("API_REJECTED", &["automation_suspected", "post_id_missing"]),
+                Some(NEXT_STEP_UNCERTAIN)
+            );
+        }
+
+        macro_rules! throttled {
+            ($($name:ident: $reason:expr,)*) => {$(
+                #[test]
+                fn $name() {
+                    assert_eq!(step("API_HTTP_ERROR", &[$reason]), Some(NEXT_STEP_THROTTLED));
+                }
+            )*};
+        }
+
+        throttled! {
+            automation_suspected: "automation_suspected",
+            rate_limit: "rate_limit",
+            daily_limit: "daily_limit",
+            account_locked: "account_locked",
+            account_suspended: "account_suspended",
+        }
+
+        #[test]
+        fn the_throttle_step_mentions_retry_after() {
+            assert!(NEXT_STEP_THROTTLED.contains("retryAfter"));
+        }
+
+        #[test]
+        fn another_reason_gets_the_general_step() {
+            assert_eq!(step("API_REJECTED", &["media"]), Some(NEXT_STEP_OTHER));
+        }
+
+        #[test]
+        fn no_reasons_get_the_general_step() {
+            assert_eq!(
+                post_creation_next_step("API_REJECTED", &json!({})),
+                Some(NEXT_STEP_OTHER)
+            );
+        }
+
+        #[test]
+        fn a_code_outside_the_post_creation_stage_gets_none() {
+            assert_eq!(step("INVALID_TEXT", &["rate_limit"]), None);
+        }
+    }
+
+    mod normalize {
+        use super::*;
+
+        #[test]
+        fn an_empty_text() {
+            assert_eq!(normalize(""), "");
+        }
+
+        #[test]
+        fn only_whitespace() {
+            assert_eq!(normalize(" \n\t "), "");
+        }
+
+        #[test]
+        fn controls_and_whitespace_collapse_into_one_space() {
+            assert_eq!(normalize("  a\u{0}b \n\t c\u{7f}d  "), "a b c d");
+        }
+
+        #[test]
+        fn full_width_ascii_becomes_half_width() {
+            assert_eq!(normalize("ＡＢＣ１２３！"), "ABC123!");
+        }
+
+        #[test]
+        fn dash_variants_become_a_hyphen() {
+            assert_eq!(normalize("a\u{2010}b\u{2015}c\u{2212}d"), "a-b-c-d");
+        }
+
+        #[test]
+        fn other_non_ascii_text_is_kept() {
+            assert_eq!(normalize("日本語 Ünï"), "日本語 Ünï");
+        }
+    }
+
+    mod fold {
+        use super::*;
+
+        #[test]
+        fn lowercases_without_changing_the_length() {
+            assert_eq!(fold("ÀBç"), vec!['à', 'b', 'ç']);
+        }
+
+        #[test]
+        fn a_character_that_lowercases_to_several_keeps_the_first() {
+            assert_eq!(fold("İ").len(), 1);
+        }
+    }
+
+    mod needles_new {
+        use super::*;
+
+        fn replacements(n: &Needles) -> Vec<(String, &'static str, &'static str)> {
+            n.replace
+                .iter()
+                .map(|(chars, to, kind)| (chars.iter().collect(), *to, *kind))
+                .collect()
+        }
+
+        #[test]
+        fn the_post_text_comes_first_then_known_values_longest_first() {
+            let n = needles(&["abcd", "abcdef"], Some("post text"));
+            assert_eq!(
+                replacements(&n),
+                vec![
+                    ("post text".to_owned(), POST_TEXT, "post_text"),
+                    ("abcdef".to_owned(), SECRET, "known_value"),
+                    ("abcd".to_owned(), SECRET, "known_value"),
+                ]
+            );
+        }
+
+        #[test]
+        fn values_are_normalized_and_lowered() {
+            let n = needles(&["  ＡＢＣＤ\n"], None);
+            assert_eq!(
+                replacements(&n),
+                vec![("abcd".to_owned(), SECRET, "known_value")]
+            );
+        }
+
+        #[test]
+        fn a_known_value_below_four_chars_is_dropped() {
+            assert_eq!(replacements(&needles(&["abc"], None)), vec![]);
+        }
+
+        #[test]
+        fn a_known_value_of_exactly_four_chars_is_kept() {
+            assert_eq!(replacements(&needles(&["abcd"], None)).len(), 1);
+        }
+
+        #[test]
+        fn repeated_values_are_kept_once_even_in_another_case() {
+            assert_eq!(replacements(&needles(&["ABCD", "abcd"], None)).len(), 1);
+        }
+
+        #[test]
+        fn a_post_below_four_chars_is_dropped() {
+            assert_eq!(replacements(&needles(&[], Some("abc"))), vec![]);
+        }
+
+        #[test]
+        fn a_post_below_ten_chars_has_no_fragment_windows() {
+            assert_eq!(needles(&[], Some("123456789")).windows.len(), 0);
+        }
+
+        #[test]
+        fn a_post_of_exactly_ten_chars_has_one_window() {
+            assert_eq!(needles(&[], Some("1234567890")).windows.len(), 1);
+        }
+
+        #[test]
+        fn a_post_of_eleven_chars_has_two_windows() {
+            assert_eq!(needles(&[], Some("12345678901")).windows.len(), 2);
+        }
+
+        #[test]
+        fn no_post_and_no_values_make_empty_needles() {
+            let n = needles(&[], None);
+            assert_eq!((n.replace.len(), n.windows.len()), (0, 0));
+        }
+    }
+
+    mod leaks {
+        use super::*;
+
+        fn probe() -> Needles {
+            needles(&["leakvalue"], Some("0123456789abcdef"))
+        }
+
+        #[test]
+        fn a_known_value_in_any_case() {
+            assert!(probe().leaks("x LEAKVALUE y"));
+        }
+
+        #[test]
+        fn a_ten_char_fragment_of_the_post() {
+            assert!(probe().leaks("x 456789abcd y"));
+        }
+
+        #[test]
+        fn a_nine_char_fragment_of_the_post() {
+            assert!(!probe().leaks("x 456789abc y"));
+        }
+
+        #[test]
+        fn placeholders_do_not_count() {
+            assert!(!probe().leaks("x <secret> <post_text> y"));
+        }
+
+        #[test]
+        fn a_fragment_cannot_be_formed_across_a_placeholder() {
+            assert!(!probe().leaks("45678<n>9abcdef"));
+        }
+
+        #[test]
+        fn empty_needles_never_leak() {
+            assert!(!needles(&[], None).leaks("anything"));
+        }
+    }
+
+    mod scrub_known {
+        use super::*;
+
+        fn scrub(text: &str, n: &Needles) -> (String, Counts) {
+            let mut c = Counts::new();
+            (scrub_known(text, n, &mut c), c)
+        }
+
+        #[test]
+        fn without_needles_the_text_is_unchanged() {
+            assert_eq!(scrub("a b", &needles(&[], None)).0, "a b");
+        }
+
+        #[test]
+        fn a_value_matches_in_any_case() {
+            assert_eq!(
+                scrub("ALICE here", &needles(&["alice"], None)).0,
+                "<secret> here"
+            );
+        }
+
+        #[test]
+        fn the_longer_value_wins_over_its_prefix() {
+            let n = needles(&["alice", "alice-bob"], None);
+            assert_eq!(scrub("ALICE-bob and alice", &n).0, "<secret> and <secret>");
+        }
+
+        #[test]
+        fn a_value_counts_once_per_occurrence() {
+            let n = needles(&["alice"], None);
+            assert_eq!(scrub("alice alice", &n).1, counts(&[("known_value", 2)]));
+        }
+
+        #[test]
+        fn the_post_text_is_counted_as_post_text() {
+            let n = needles(&[], Some("hello world"));
+            assert_eq!(scrub("say hello world!", &n).1, counts(&[("post_text", 1)]));
+        }
+
+        #[test]
+        fn placeholders_already_in_the_text_are_untouched() {
+            let n = needles(&["secret", "post_text"], None);
+            assert_eq!(
+                scrub("<secret> <post_text> ok", &n).0,
+                "<secret> <post_text> ok"
+            );
+        }
+
+        #[test]
+        fn text_outside_placeholders_is_still_scrubbed() {
+            let n = needles(&["alice"], None);
+            assert_eq!(
+                scrub("alice <secret> alice", &n).0,
+                "<secret> <secret> <secret>"
+            );
+        }
+
+        #[test]
+        fn a_non_matching_text_is_not_counted() {
+            assert_eq!(
+                scrub("nothing", &needles(&["alice"], None)).1,
+                Counts::new()
+            );
+        }
+
+        #[test]
+        fn a_value_with_non_ascii_text() {
+            let n = needles(&["ひみつの値"], None);
+            assert_eq!(
+                scrub("これは ひみつの値 です", &n).0,
+                "これは <secret> です"
+            );
+        }
+    }
+
+    mod scrub_fragments {
+        use super::*;
+
+        const POST: &str = "The quick brown fox jumps over the lazy dog";
+
+        fn scrub(text: &str, n: &Needles) -> (String, Counts) {
+            let mut c = Counts::new();
+            (scrub_fragments(text, n, &mut c), c)
+        }
+
+        #[test]
+        fn without_a_post_the_text_is_unchanged() {
+            assert_eq!(
+                scrub("quick brown fox", &needles(&[], None)).0,
+                "quick brown fox"
+            );
+        }
+
+        #[test]
+        fn a_shared_run_is_replaced_with_its_surrounding_spaces() {
+            let n = needles(&[], Some(POST));
+            assert_eq!(
+                scrub("bad: quick brown fox here", &n).0,
+                "bad:<post_text>here"
+            );
+        }
+
+        #[test]
+        fn a_run_longer_than_the_window_counts_once() {
+            let n = needles(&[], Some(POST));
+            assert_eq!(
+                scrub("a quick brown fox jumps b", &n).1,
+                counts(&[("post_text", 1)])
+            );
+        }
+
+        #[test]
+        fn two_separate_runs_count_twice() {
+            let n = needles(&[], Some(POST));
+            let text = "quick brown fox ### the lazy dog";
+            assert_eq!(scrub(text, &n).1, counts(&[("post_text", 2)]));
+        }
+
+        #[test]
+        fn nine_shared_chars_are_kept() {
+            let n = needles(&[], Some(POST));
+            assert_eq!(scrub("bad:quick bro, here", &n).0, "bad:quick bro, here");
+        }
+
+        #[test]
+        fn exactly_ten_shared_chars_are_replaced() {
+            let n = needles(&[], Some(POST));
+            assert_eq!(scrub("[quick brow]", &n).0, "[<post_text>]");
+        }
+
+        #[test]
+        fn a_run_is_found_in_any_case() {
+            let n = needles(&[], Some(POST));
+            assert_eq!(scrub("[QUICK BROWN]", &n).0, "[<post_text>]");
+        }
+
+        #[test]
+        fn placeholders_are_not_part_of_a_run() {
+            let n = needles(&[], Some(POST));
+            assert_eq!(scrub("quick <n> brown", &n).0, "quick <n> brown");
+        }
+    }
+
+    mod scrub_patterns {
+        use super::*;
+
+        fn scrub(text: &str) -> String {
+            msg(text)
+        }
+
+        #[test]
+        fn urls_with_either_scheme_or_www() {
+            assert_eq!(
+                scrub("go https://ex.com/a?b=1 or WWW.ex.com/x now"),
+                "go <url> or <url> now"
+            );
+        }
+
+        #[test]
+        fn an_email_address() {
+            assert_eq!(scrub("mail me.x@ex.co.jp now"), "mail <email> now");
+        }
+
+        #[test]
+        fn a_full_width_email_address() {
+            assert_eq!(
+                scrub("mail ａｂｃ＠ｅｘ．ｃｏ．ｊｐ now"),
+                "mail <email> now"
+            );
+        }
+
+        #[test]
+        fn phone_numbers_with_country_code_or_separators() {
+            assert_eq!(
+                scrub("call +81 90-1234-5678 or 03 1234 5678 now"),
+                "call <phone> or <phone> now"
+            );
+        }
+
+        #[test]
+        fn full_width_and_dash_variant_phone_numbers() {
+            assert_eq!(
+                scrub("call ０９０－１２３４－５６７８ or 090\u{2212}1234\u{2010}5678"),
+                "call <phone> or <phone>"
+            );
+        }
+
+        #[test]
+        fn key_value_pairs_of_secret_names() {
+            assert_eq!(
+                scrub("Cookie: abc; auth_token=zzz9 ct0 = q"),
+                "Cookie=<secret>; auth_token=<secret> ct0=<secret>"
+            );
+        }
+
+        #[test]
+        fn a_bearer_authorization_value() {
+            assert_eq!(
+                scrub("Authorization: Bearer abcdef rest"),
+                "Authorization=<secret> rest"
+            );
+        }
+
+        #[test]
+        fn ipv4_with_and_without_a_port_and_host_port() {
+            assert_eq!(
+                scrub("at 10.0.0.1:8080 and 10.0.0.2 and proxy.ex.net:3128"),
+                "at <host> and <host> and <host>"
+            );
+        }
+
+        #[test]
+        fn the_front_of_an_ipv4_is_not_a_phone_number() {
+            assert_eq!(
+                scrub("from 192.168.10.200 and 172.16.254.1:8080"),
+                "from <host> and <host>"
+            );
+        }
+
+        #[test]
+        fn an_at_user() {
+            assert_eq!(scrub("by @some_user, ok"), "by <user>, ok");
+        }
+
+        #[test]
+        fn a_token_that_mixes_letters_and_digits() {
+            assert_eq!(scrub("tok Abc12345Z end"), "tok <token> end");
+        }
+
+        #[test]
+        fn a_token_of_32_chars_without_digits() {
+            assert_eq!(
+                scrub(&format!("long {} end", "a".repeat(32))),
+                "long <token> end"
+            );
+        }
+
+        #[test]
+        fn a_token_of_31_letters_is_kept() {
+            let text = format!("long {} end", "a".repeat(31));
+            assert_eq!(scrub(&text), text);
+        }
+
+        #[test]
+        fn digits_of_five_or_more_become_a_number_mark() {
+            assert_eq!(scrub("id 12345 and 123456"), "id <n> and <n>");
+        }
+
+        #[test]
+        fn digits_of_four_are_kept() {
+            assert_eq!(scrub("code 1234 end"), "code 1234 end");
+        }
+
+        #[test]
+        fn eight_digits_become_a_number_mark_not_a_token() {
+            assert_eq!(scrub("x 12345678 y"), "x <n> y");
+        }
+
+        #[test]
+        fn short_words_and_non_english_text_are_kept() {
+            let text = "Error 4040 ProxyError-private-code 日本語のエラー Ünïcode word";
+            assert_eq!(scrub(text), text);
+        }
+
+        #[test]
+        fn each_kind_is_counted() {
+            let mut c = Counts::new();
+            scrub_patterns("https://a.example/x me@ex.com 10.0.0.1 @u 12345", &mut c);
+            assert_eq!(
+                c,
+                counts(&[
+                    ("url", 1),
+                    ("email", 1),
+                    ("host", 1),
+                    ("user", 1),
+                    ("number", 1)
+                ])
+            );
+        }
+    }
+
+    mod clip {
+        use super::*;
+
+        #[test]
+        fn exactly_500_chars_are_kept() {
+            let mut truncated = false;
+            let text = clip("あ".repeat(500), &mut truncated);
+            assert_eq!((text.chars().count(), truncated), (500, false));
+        }
+
+        #[test]
+        fn one_char_over_is_cut_to_500() {
+            let mut truncated = false;
+            let text = clip("あ".repeat(501), &mut truncated);
+            assert_eq!((text.chars().count(), truncated), (500, true));
+        }
+    }
+
+    mod verify {
+        use super::*;
+
+        fn entry(text: Option<&str>) -> CapturedText {
+            CapturedText {
+                field: "message".into(),
+                text: text.map(str::to_owned),
+                truncated: false,
+            }
+        }
+
+        #[test]
+        fn a_text_that_still_holds_a_value_is_dropped() {
+            let mut e = entry(Some("a LEAKVALUE b"));
+            assert_eq!(
+                (verify(&mut e, &needles(&["leakvalue"], None)), e.text),
+                (true, None)
+            );
+        }
+
+        #[test]
+        fn a_clean_text_is_kept() {
+            let mut e = entry(Some("clean"));
+            assert_eq!(
+                (verify(&mut e, &needles(&["leakvalue"], None)), e.text),
+                (false, Some("clean".to_owned()))
+            );
+        }
+
+        #[test]
+        fn an_entry_without_text_is_not_a_failure() {
+            let mut e = entry(None);
+            assert!(!verify(&mut e, &needles(&["leakvalue"], None)));
+        }
+    }
+
+    mod read_fields {
+        use super::*;
+
+        fn names(body: &Value) -> Vec<String> {
+            read_fields(body)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        }
+
+        #[test]
+        fn the_allowed_fields_in_order() {
+            let body = json!({
+                "detail": "d", "error": {"message": "em"}, "msg": "m2", "message": "m1",
+                "errors": [{"message": "x1"}, {"message": "x2"}]
+            });
+            assert_eq!(
+                names(&body),
+                [
+                    "message",
+                    "msg",
+                    "error.message",
+                    "detail",
+                    "errors[0].message",
+                    "errors[1].message"
+                ]
+            );
+        }
+
+        #[test]
+        fn a_string_error_is_the_error_field() {
+            assert_eq!(names(&json!({"error": "e1"})), ["error"]);
+        }
+
+        #[test]
+        fn fields_outside_the_list_are_ignored() {
+            assert_eq!(
+                names(&json!({"data": {"message": "hidden"}})),
+                Vec::<String>::new()
+            );
+        }
+
+        #[test]
+        fn a_field_that_is_not_a_string_is_ignored() {
+            assert_eq!(
+                names(&json!({"message": 1, "msg": null})),
+                Vec::<String>::new()
+            );
+        }
+
+        #[test]
+        fn a_field_of_4096_bytes_is_kept() {
+            assert_eq!(names(&json!({"message": "x".repeat(4096)})), ["message"]);
+        }
+
+        #[test]
+        fn a_field_of_4097_bytes_is_ignored() {
+            assert_eq!(
+                names(&json!({"message": "x".repeat(4097)})),
+                Vec::<String>::new()
+            );
+        }
+
+        #[test]
+        fn only_the_first_eight_errors_are_read() {
+            let errors: Vec<_> = (0..10).map(|_| json!({"message": "m"})).collect();
+            assert_eq!(names(&json!({"errors": errors})).len(), 8);
+        }
+    }
+
+    mod capture {
+        use super::*;
+
+        fn value(body: &Value) -> Value {
+            capture(body, &[], None).to_value()
+        }
+
+        #[test]
+        fn x_codes_are_read_from_the_top_and_the_errors() {
+            let body = json!({"code": 429, "errors": [{"code": 226}, {"code": "ProxyError-private-code"}]});
+            assert_eq!(value(&body)["xCodes"], json!([429, 226]));
+        }
+
+        #[test]
+        fn body_keys_keep_only_lowercase_snake_names_in_order() {
+            let body = json!({"code": 1, "Bad-Key": 1, "data": {}, "a1_b": 1});
+            assert_eq!(value(&body)["bodyKeys"], json!(["code", "data", "a1_b"]));
+        }
+
+        #[test]
+        fn a_body_key_of_32_chars_is_kept() {
+            let key = format!("a{}", "b".repeat(31));
+            assert_eq!(
+                value(&json!({ (key.clone()): 1 }))["bodyKeys"],
+                json!([key])
+            );
+        }
+
+        #[test]
+        fn a_body_key_of_33_chars_is_dropped() {
+            let key = format!("a{}", "b".repeat(32));
+            assert_eq!(value(&json!({ (key): 1 }))["bodyKeys"], json!([]));
+        }
+
+        #[test]
+        fn at_most_16_body_keys() {
+            let many: serde_json::Map<String, Value> =
+                (0..20).map(|i| (format!("k{i}"), json!(1))).collect();
+            assert_eq!(
+                value(&Value::Object(many))["bodyKeys"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                16
+            );
+        }
+
+        #[test]
+        fn a_body_that_is_not_an_object_has_no_keys() {
+            assert_eq!(value(&json!(["a"]))["bodyKeys"], json!([]));
+        }
+
+        #[test]
+        fn text_fields_are_named_after_their_source() {
+            let body = json!({"message": "m1", "errors": [{"message": "x1"}]});
+            let fields: Vec<_> = texts_of(&body, &[], None)
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["field"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(fields, ["message", "errors[0].message"]);
+        }
+
+        #[test]
+        fn a_field_that_is_blank_after_normalizing_is_skipped() {
+            let body = json!({"message": " \n\t", "msg": "kept"});
+            assert_eq!(texts_of(&body, &[], None).as_array().unwrap().len(), 1);
+        }
+
+        #[test]
+        fn nothing_is_dropped_normally() {
+            assert_eq!(value(&json!({"message": "m"})).get("textDropped"), None);
+        }
+
+        #[test]
+        fn a_field_over_500_chars_is_marked_truncated() {
+            let v = texts_of(&json!({"message": "あ ".repeat(400)}), &[], None);
+            assert_eq!(v[0]["truncated"], true);
+        }
+
+        #[test]
+        fn a_short_field_is_not_marked_truncated() {
+            assert_eq!(
+                texts_of(&json!({"message": "short"}), &[], None)[0]["truncated"],
+                false
+            );
+        }
+
+        #[test]
+        fn a_truncated_field_is_exactly_500_chars() {
+            let v = texts_of(&json!({"message": "あ ".repeat(400)}), &[], None);
+            assert_eq!(v[0]["text"].as_str().unwrap().chars().count(), 500);
+        }
+
+        #[test]
+        fn the_redaction_counts_are_reported() {
+            let v = capture(&json!({"message": "alice at 10.0.0.1"}), &["alice"], None).to_value();
+            assert_eq!(v["redactions"], json!({"known_value": 1, "host": 1}));
+        }
+
+        #[test]
+        fn values_win_over_patterns_that_partly_match_them() {
+            let body = json!({"message": "bad login: P4ssword with spaces ok"});
+            assert_eq!(
+                first_text(&body, &["P4ssword with spaces"], None),
+                "bad login: <secret> ok"
+            );
+        }
+
+        #[test]
+        fn a_value_across_the_500_char_cut_leaves_no_part() {
+            let message = format!("{}zqvalue99x tail", "ab ".repeat(165));
+            let text = first_text(&json!({"message": message}), &["zqvalue99x"], None);
+            assert!(!text.to_lowercase().contains("zqval"));
+        }
+
+        #[test]
+        fn a_value_equal_to_a_placeholder_name_does_not_drop_the_text() {
+            let body = json!({"message": "ct0=abc"});
+            assert_eq!(
+                first_text(&body, &["secret", "post_text"], None),
+                "ct0=<secret>"
+            );
+        }
+
+        #[test]
+        fn the_post_text_is_replaced_ignoring_case_and_spacing() {
+            let body = json!({"message": "rejected: hello world foo!"});
+            assert_eq!(
+                first_text(&body, &[], Some("Hello  world\nfoo")),
+                "rejected: <post_text>!"
+            );
+        }
+
+        #[test]
+        fn known_values_never_remain_in_any_field() {
+            let known = ["hunter2pass", "abcd-user", "10.1.2.3", "zzcookie"];
+            let body = json!({
+                "message": "Login failed for ABCD-USER with HUNTER2PASS via 10.1.2.3 (ct0=zzcookie)",
+                "errors": [{"message": "x hunter2pass y"}, {"message": "pro\u{0}xy ABCD-\nUSER"}],
+                "error": {"message": "cookie zzCOOKIE"},
+            });
+            let out = capture(&body, &known, Some("my post body text"))
+                .to_value()
+                .to_string()
+                .to_lowercase();
+            let leaked: Vec<_> = known.iter().filter(|k| out.contains(*k)).collect();
+            assert_eq!(leaked, Vec::<&&str>::new());
+        }
+    }
+
+    mod rejection_capture {
+        use super::*;
+
+        #[test]
+        fn a_body_with_nothing_to_record_is_empty() {
+            assert!(capture(&json!({}), &[], None).is_empty());
+        }
+
+        #[test]
+        fn a_code_alone_is_worth_recording() {
+            assert!(!capture(&json!({"code": 1}), &[], None).is_empty());
+        }
+
+        #[test]
+        fn a_text_alone_is_worth_recording() {
+            assert!(!capture(&json!({"message": "m"}), &[], None).is_empty());
+        }
+
+        #[test]
+        fn a_dropped_text_is_reported_with_a_null_text() {
+            let v = RejectionCapture {
+                text_dropped: Some("verification_failed"),
+                texts: vec![CapturedText {
+                    field: "message".into(),
+                    text: None,
+                    truncated: false,
+                }],
+                ..capture(&json!({}), &[], None)
+            }
+            .to_value();
+            assert_eq!(
+                (v["textDropped"].clone(), v["texts"][0]["text"].clone()),
+                (json!("verification_failed"), Value::Null)
+            );
+        }
+
+        #[test]
+        fn debug_hides_the_contents() {
+            let cap = capture(&json!({"message": "very-private-text"}), &[], None);
+            assert_eq!(format!("{cap:?}"), "RejectionCapture(<redacted>)");
+        }
     }
 }

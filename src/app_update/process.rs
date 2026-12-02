@@ -230,17 +230,33 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn success_failure_timeout_and_output_bounds() {
-        assert_eq!(
-            String::from_utf8(run(cmd("echo ok"), Duration::from_secs(10), 1024).unwrap())
-                .unwrap()
-                .trim(),
-            "ok"
-        );
+    fn a_successful_command_returns_its_stdout() {
+        let output = run(cmd("echo ok"), Duration::from_secs(10), 1024).unwrap();
+        assert_eq!(String::from_utf8(output).unwrap().trim(), "ok");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_nonzero_exit_fails() {
         assert_eq!(
             run(cmd("exit 3"), Duration::from_secs(10), 1024),
             Err(RunError::Failed)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_missing_program_fails_to_spawn() {
+        let command = Command::new("plumivox-no-such-program-for-test.exe");
+        assert_eq!(
+            run(command, Duration::from_secs(10), 1024),
+            Err(RunError::Spawn)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_slow_command_times_out_and_its_tree_is_stopped() {
         // ping で約5秒待つ子を、1秒で子孫ごと止める。
         let started = Instant::now();
         assert_eq!(
@@ -252,6 +268,11 @@ mod tests {
             Err(RunError::Timeout)
         );
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn output_over_the_limit_fails() {
         assert_eq!(
             run(
                 cmd("for /l %i in (1,1,400) do @echo 0123456789"),

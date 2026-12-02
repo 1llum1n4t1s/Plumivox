@@ -807,3 +807,98 @@ fn the_fake_chrome_trace_drops_cookie_and_storage_params() {
         "about:blank"
     );
 }
+
+/// 起動してすぐ終わる実行ファイル（DevTools のポートを書かないまま終わる Chrome のふり）。偽 Chrome の場面を足さずに、
+/// 起動の失敗経路を確かめる。引数は無視され、標準入力は null なので、待たずに終わる
+fn instantly_exiting_program() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        std::path::Path::new(&root).join("System32").join("cmd.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::PathBuf::from("/usr/bin/true")
+    }
+}
+
+fn options_with(chrome_path: std::path::PathBuf, dir: &std::path::Path) -> ChromeLaunchOptions {
+    ChromeLaunchOptions {
+        chrome_path,
+        user_data_dir: dir.to_path_buf(),
+        headless: true,
+    }
+}
+
+mod launch_failures {
+    use super::*;
+
+    fn profile_dir() -> (TempState, std::path::PathBuf) {
+        let state = TempState::new();
+        let dir = BrowserHost::new(Some(state.path()))
+            .profile_dir("alice")
+            .unwrap();
+        (state, dir)
+    }
+
+    #[test]
+    fn a_chrome_path_that_does_not_exist_is_unavailable() {
+        let (_state, dir) = profile_dir();
+        let missing = dir.join("no-such-chrome.exe");
+        let error = launch_or_attach(&options_with(missing, &dir), &never())
+            .err()
+            .expect("must not start");
+        assert_eq!(
+            error,
+            BrowserError::Unavailable("Chrome could not be started".to_string())
+        );
+    }
+
+    #[test]
+    fn a_chrome_that_exits_before_opening_a_debug_port_is_unavailable() {
+        let (_state, dir) = profile_dir();
+        let error = launch_or_attach(&options_with(instantly_exiting_program(), &dir), &never())
+            .err()
+            .expect("must not start");
+        assert_eq!(
+            error,
+            BrowserError::Unavailable("Chrome exited right after starting".to_string())
+        );
+    }
+
+    #[test]
+    fn a_cancel_during_the_wait_for_the_debug_port_stops_the_launch() {
+        let (_state, dir) = profile_dir();
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        let error = launch_or_attach(
+            &options_with(instantly_exiting_program(), &dir),
+            &CancelSignal::new(token),
+        )
+        .err()
+        .expect("must not start");
+        assert_eq!(error, BrowserError::Cancelled);
+    }
+
+    #[test]
+    fn a_failed_launch_leaves_no_port_file_and_keeps_the_profile() {
+        let (_state, dir) = profile_dir();
+        let _ = launch_or_attach(&options_with(instantly_exiting_program(), &dir), &never());
+        assert_eq!(
+            (dir.is_dir(), dir.join("DevToolsActivePort").exists()),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn a_login_chrome_path_that_does_not_exist_is_unavailable() {
+        let (_state, dir) = profile_dir();
+        let error = launch_login_chrome(&dir.join("no-such-chrome.exe"), &dir, LOGIN_URL)
+            .err()
+            .expect("must not start");
+        assert_eq!(
+            error,
+            BrowserError::Unavailable("Chrome could not be started".to_string())
+        );
+    }
+}

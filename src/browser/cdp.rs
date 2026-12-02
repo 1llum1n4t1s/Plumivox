@@ -287,6 +287,7 @@ impl Drop for Subscription {
     }
 }
 
+#[derive(Debug, PartialEq)]
 enum WaitError {
     Timeout,
     Cancelled,
@@ -471,6 +472,332 @@ fn handle_message(text: &str, shared: &Shared) {
         if let Ok(mut subs) = shared.subscribers.lock() {
             // 受け手が居なくなった購読は片付ける
             subs.retain(|s| !(s.filter)(&event) || s.tx.send(event.clone()).is_ok());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_util::sync::CancellationToken;
+
+    mod wait_channel {
+        use super::*;
+
+        const LONG: Duration = Duration::from_secs(5);
+
+        #[test]
+        fn a_value_that_is_already_waiting() {
+            let (tx, rx) = mpsc::channel();
+            tx.send(7).unwrap();
+            assert_eq!(wait_channel(&rx, LONG, None), Ok(7));
+        }
+
+        #[test]
+        fn a_value_sent_while_waiting() {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                tx.send("late").unwrap();
+            });
+            assert_eq!(wait_channel(&rx, LONG, None), Ok("late"));
+        }
+
+        #[test]
+        fn nothing_arriving_within_the_timeout() {
+            let (_tx, rx) = mpsc::channel::<u8>();
+            let began = Instant::now();
+            let result = wait_channel(&rx, Duration::from_millis(60), None);
+            assert_eq!(
+                (result, began.elapsed() >= Duration::from_millis(60)),
+                (Err(WaitError::Timeout), true)
+            );
+        }
+
+        #[test]
+        fn a_zero_timeout_does_not_even_look_at_a_waiting_value() {
+            let (tx, rx) = mpsc::channel();
+            tx.send(1).unwrap();
+            assert_eq!(
+                wait_channel(&rx, Duration::ZERO, None),
+                Err(WaitError::Timeout)
+            );
+        }
+
+        #[test]
+        fn a_cancel_that_was_already_requested_wins_over_a_waiting_value() {
+            let (tx, rx) = mpsc::channel();
+            tx.send(1).unwrap();
+            let token = CancellationToken::new();
+            token.cancel();
+            let cancel = CancelSignal::new(token);
+            assert_eq!(
+                wait_channel(&rx, LONG, Some(&cancel)),
+                Err(WaitError::Cancelled)
+            );
+        }
+
+        #[test]
+        fn a_cancel_requested_while_waiting() {
+            let (_tx, rx) = mpsc::channel::<u8>();
+            let token = CancellationToken::new();
+            let canceller = token.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                canceller.cancel();
+            });
+            let began = Instant::now();
+            let result = wait_channel(&rx, LONG, Some(&CancelSignal::new(token)));
+            assert_eq!(
+                (result, began.elapsed() < Duration::from_secs(2)),
+                (Err(WaitError::Cancelled), true)
+            );
+        }
+
+        #[test]
+        fn a_cancel_signal_that_never_cancels() {
+            let (tx, rx) = mpsc::channel();
+            tx.send(3).unwrap();
+            let cancel = CancelSignal::never();
+            assert_eq!(wait_channel(&rx, LONG, Some(&cancel)), Ok(3));
+        }
+
+        #[test]
+        fn a_sender_that_is_gone() {
+            let (tx, rx) = mpsc::channel::<u8>();
+            drop(tx);
+            assert_eq!(wait_channel(&rx, LONG, None), Err(WaitError::Closed));
+        }
+
+        #[test]
+        fn a_value_sent_before_the_sender_was_dropped_is_still_received() {
+            let (tx, rx) = mpsc::channel();
+            tx.send(9).unwrap();
+            drop(tx);
+            assert_eq!(wait_channel(&rx, LONG, None), Ok(9));
+        }
+    }
+
+    mod handle_message {
+        use super::*;
+
+        fn shared() -> Shared {
+            Shared {
+                pending: Mutex::new(HashMap::new()),
+                subscribers: Mutex::new(Vec::new()),
+                alive: AtomicBool::new(true),
+            }
+        }
+
+        fn await_response(shared: &Shared, id: u64) -> Receiver<Result<Value>> {
+            let (tx, rx) = mpsc::channel();
+            shared.pending.lock().unwrap().insert(id, tx);
+            rx
+        }
+
+        fn subscribe(
+            shared: &Shared,
+            filter: impl Fn(&CdpEvent) -> bool + Send + 'static,
+        ) -> Receiver<CdpEvent> {
+            let (tx, rx) = mpsc::channel();
+            let mut subscribers = shared.subscribers.lock().unwrap();
+            let id = subscribers.len() as u64;
+            subscribers.push(Subscriber {
+                id,
+                filter: Box::new(filter),
+                tx,
+            });
+            rx
+        }
+
+        fn everything(_: &CdpEvent) -> bool {
+            true
+        }
+
+        fn pending_ids(shared: &Shared) -> Vec<u64> {
+            let mut ids: Vec<u64> = shared.pending.lock().unwrap().keys().copied().collect();
+            ids.sort_unstable();
+            ids
+        }
+
+        fn subscriber_count(shared: &Shared) -> usize {
+            shared.subscribers.lock().unwrap().len()
+        }
+
+        #[test]
+        fn a_response_hands_its_result_to_the_waiting_command() {
+            let shared = shared();
+            let rx = await_response(&shared, 1);
+            handle_message(r#"{"id":1,"result":{"a":1}}"#, &shared);
+            assert_eq!(rx.try_recv().unwrap(), Ok(json!({"a": 1})));
+        }
+
+        #[test]
+        fn a_response_without_a_result_is_null() {
+            let shared = shared();
+            let rx = await_response(&shared, 1);
+            handle_message(r#"{"id":1}"#, &shared);
+            assert_eq!(rx.try_recv().unwrap(), Ok(Value::Null));
+        }
+
+        #[test]
+        fn an_error_response_carries_the_chrome_message() {
+            let shared = shared();
+            let rx = await_response(&shared, 1);
+            handle_message(
+                r#"{"id":1,"error":{"code":-32000,"message":"boom"}}"#,
+                &shared,
+            );
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                Err(BrowserError::Cdp("boom".to_string()))
+            );
+        }
+
+        #[test]
+        fn an_error_response_without_a_message_carries_the_error_object() {
+            let shared = shared();
+            let rx = await_response(&shared, 1);
+            handle_message(r#"{"id":1,"error":{"code":-32000}}"#, &shared);
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                Err(BrowserError::Cdp(r#"{"code":-32000}"#.to_string()))
+            );
+        }
+
+        #[test]
+        fn a_response_is_delivered_only_once() {
+            let shared = shared();
+            let rx = await_response(&shared, 1);
+            handle_message(r#"{"id":1,"result":1}"#, &shared);
+            handle_message(r#"{"id":1,"result":2}"#, &shared);
+            let received: Vec<_> = rx.try_iter().collect();
+            assert_eq!(received, vec![Ok(json!(1))]);
+        }
+
+        #[test]
+        fn a_response_removes_only_its_own_waiter() {
+            let shared = shared();
+            let _first = await_response(&shared, 1);
+            let _second = await_response(&shared, 2);
+            handle_message(r#"{"id":1,"result":{}}"#, &shared);
+            assert_eq!(pending_ids(&shared), vec![2]);
+        }
+
+        #[test]
+        fn a_response_nobody_waits_for_is_dropped() {
+            let shared = shared();
+            let rx = await_response(&shared, 2);
+            handle_message(r#"{"id":9,"result":{}}"#, &shared);
+            assert_eq!(
+                (pending_ids(&shared), rx.try_recv().is_err()),
+                (vec![2], true)
+            );
+        }
+
+        #[test]
+        fn text_that_is_not_json_changes_nothing() {
+            let shared = shared();
+            let responses = await_response(&shared, 1);
+            let events = subscribe(&shared, everything);
+            handle_message("not json", &shared);
+            assert_eq!(
+                (
+                    pending_ids(&shared),
+                    responses.try_recv().is_err(),
+                    events.try_recv().is_err()
+                ),
+                (vec![1], true, true)
+            );
+        }
+
+        #[test]
+        fn a_message_with_neither_an_id_nor_a_method_changes_nothing() {
+            let shared = shared();
+            let events = subscribe(&shared, everything);
+            handle_message(r#"{"result":{}}"#, &shared);
+            assert!(events.try_recv().is_err());
+        }
+
+        #[test]
+        fn an_event_reaches_a_subscriber_with_its_method_params_and_session() {
+            let shared = shared();
+            let events = subscribe(&shared, everything);
+            handle_message(
+                r#"{"method":"Page.loadEventFired","params":{"timestamp":1},"sessionId":"S1"}"#,
+                &shared,
+            );
+            assert_eq!(
+                events.try_recv().unwrap(),
+                CdpEvent {
+                    method: "Page.loadEventFired".to_string(),
+                    params: json!({"timestamp": 1}),
+                    session_id: Some("S1".to_string()),
+                }
+            );
+        }
+
+        #[test]
+        fn an_event_without_params_or_session_has_null_params_and_no_session() {
+            let shared = shared();
+            let events = subscribe(&shared, everything);
+            handle_message(r#"{"method":"Target.targetDestroyed"}"#, &shared);
+            assert_eq!(
+                events.try_recv().unwrap(),
+                CdpEvent {
+                    method: "Target.targetDestroyed".to_string(),
+                    params: Value::Null,
+                    session_id: None,
+                }
+            );
+        }
+
+        #[test]
+        fn an_id_that_is_not_a_number_is_treated_as_an_event() {
+            let shared = shared();
+            let events = subscribe(&shared, everything);
+            handle_message(r#"{"id":"x","method":"A.b"}"#, &shared);
+            assert_eq!(events.try_recv().map(|e| e.method), Ok("A.b".to_string()));
+        }
+
+        #[test]
+        fn an_event_goes_only_to_subscribers_whose_filter_accepts_it() {
+            let shared = shared();
+            let wanted = subscribe(&shared, |e| e.method == "A.wanted");
+            let other = subscribe(&shared, |e| e.method == "A.other");
+            handle_message(r#"{"method":"A.wanted"}"#, &shared);
+            assert_eq!(
+                (wanted.try_recv().is_ok(), other.try_recv().is_err()),
+                (true, true)
+            );
+        }
+
+        #[test]
+        fn an_event_goes_to_every_matching_subscriber() {
+            let shared = shared();
+            let first = subscribe(&shared, everything);
+            let second = subscribe(&shared, everything);
+            handle_message(r#"{"method":"A.b"}"#, &shared);
+            assert_eq!(
+                (first.try_recv().is_ok(), second.try_recv().is_ok()),
+                (true, true)
+            );
+        }
+
+        #[test]
+        fn a_subscriber_that_went_away_is_removed_when_an_event_matches_it() {
+            let shared = shared();
+            drop(subscribe(&shared, everything));
+            handle_message(r#"{"method":"A.b"}"#, &shared);
+            assert_eq!(subscriber_count(&shared), 0);
+        }
+
+        #[test]
+        fn a_subscriber_that_went_away_stays_when_the_event_does_not_match_it() {
+            let shared = shared();
+            drop(subscribe(&shared, |e| e.method == "A.other"));
+            handle_message(r#"{"method":"A.b"}"#, &shared);
+            assert_eq!(subscriber_count(&shared), 1);
         }
     }
 }

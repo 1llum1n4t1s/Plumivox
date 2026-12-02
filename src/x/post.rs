@@ -630,21 +630,24 @@ fn finish_after_click(
 fn find_toast_id(page: &CdpPage, user_name: &str, cancel: &CancelSignal) -> Option<String> {
     let deadline = Instant::now() + TOAST_WAIT;
     loop {
-        if let Ok(view) = collect(page, cancel) {
-            let id = view
-                .candidates
-                .iter()
-                .filter(|c| c.in_alert && !c.in_article)
-                .filter_map(|c| c.href_path.as_deref())
-                .find_map(|path| outcome::status_id_from_path(path, user_name));
-            if id.is_some() {
-                return id;
-            }
+        if let Ok(view) = collect(page, cancel)
+            && let Some(id) = toast_status_id(&view, user_name)
+        {
+            return Some(id);
         }
         if Instant::now() >= deadline || cancel.sleep(POLL).is_err() {
             return None;
         }
     }
+}
+
+/// 画面のトースト（アラート。投稿一覧の外）にある、自分の `/status/<数字>` へのリンクの ID
+fn toast_status_id(view: &PageView, user_name: &str) -> Option<String> {
+    view.candidates
+        .iter()
+        .filter(|c| c.in_alert && !c.in_article)
+        .filter_map(|c| c.href_path.as_deref())
+        .find_map(|path| outcome::status_id_from_path(path, user_name))
 }
 
 // ---- 準備の部品 ----
@@ -1032,18 +1035,12 @@ fn wait_for_uploads(
             }
             match upload_state(&obs) {
                 UploadState::Failed => {
-                    let mut error =
-                        image_failed("The image upload did not complete. The post was not sent.");
-                    // 応答が来た拒否は X の拒否として分類する（冷却の判定が使う）。通信の失敗は分類しない
                     if !obs.failed
-                        && let Some(status) = obs.status
+                        && let (Some(sink), Some(status)) = (rejection, obs.status)
                     {
-                        error.details = crate::api_rejection::x_details(status, obs.body.as_ref());
-                        if let Some(sink) = rejection {
-                            sink.record(STAGE_IMAGE, status, obs.body.as_ref());
-                        }
+                        sink.record(STAGE_IMAGE, status, obs.body.as_ref());
                     }
-                    return Err(error);
+                    return Err(upload_failure(&obs));
                 }
                 UploadState::Ok if obs.operation == UPLOAD_FINALIZE => finalized += 1,
                 UploadState::Ok => {}
@@ -1070,32 +1067,50 @@ fn wait_for_uploads(
             return Ok(());
         }
         if Instant::now() >= deadline {
-            let mut error =
-                image_failed("The image upload did not complete in time. The post was not sent.");
-            // どの条件が満たされなかったかを切り分ける数だけ（URL・本文・応答の中身は入れない）
-            error.details = json!({
-                "uploadWait": {
-                    "expected": expected,
-                    "attached": attached,
-                    "finalizedUploads": finalized,
-                    "pendingRequests": observer.in_flight().len(),
-                    "postButtonReady": select_post_button(&view).is_ok(),
-                    "postButton": post_button_state(&view),
-                    "typeaheadOpen": typeahead_open(&view),
-                    "windowHeight": view.page.height,
-                }
-            });
-            // ボタンが 1 つだけ見つかったときは、窓に対する位置（スクロール後の上端・下端）の数も足す
-            if let Some(by) = post_button_covered_by(&view) {
-                error.details["uploadWait"]["postButtonCoveredBy"] = json!(by);
-            }
-            if let [span] = view.post_buttons.as_slice() {
-                error.details["uploadWait"]["postButtonTop"] = json!(span.top);
-                error.details["uploadWait"]["postButtonBottom"] = json!(span.bottom);
-            }
-            return Err(error);
+            let pending = observer.in_flight().len();
+            return Err(upload_timeout(&view, expected, finalized, pending));
         }
     }
+}
+
+/// upload.x.com の失敗した観測 1 件を、画像の失敗のエラーにする。
+/// 応答が来た拒否は X の拒否として分類し（冷却の判定が使う）、通信の失敗は分類しない
+fn upload_failure(obs: &Observation) -> AppError {
+    let mut error = image_failed("The image upload did not complete. The post was not sent.");
+    if !obs.failed
+        && let Some(status) = obs.status
+    {
+        error.details = crate::api_rejection::x_details(status, obs.body.as_ref());
+    }
+    error
+}
+
+/// 時間内に添付が完了しなかったときのエラー。どの条件が満たされなかったかを切り分ける数だけを details に入れる
+/// （URL・本文・応答の中身は入れない）
+fn upload_timeout(view: &PageView, expected: usize, finalized: usize, pending: usize) -> AppError {
+    let mut error =
+        image_failed("The image upload did not complete in time. The post was not sent.");
+    error.details = json!({
+        "uploadWait": {
+            "expected": expected,
+            "attached": attachment_count(view),
+            "finalizedUploads": finalized,
+            "pendingRequests": pending,
+            "postButtonReady": select_post_button(view).is_ok(),
+            "postButton": post_button_state(view),
+            "typeaheadOpen": typeahead_open(view),
+            "windowHeight": view.page.height,
+        }
+    });
+    // ボタンが 1 つだけ見つかったときは、窓に対する位置（スクロール後の上端・下端）の数も足す
+    if let Some(by) = post_button_covered_by(view) {
+        error.details["uploadWait"]["postButtonCoveredBy"] = json!(by);
+    }
+    if let [span] = view.post_buttons.as_slice() {
+        error.details["uploadWait"]["postButtonTop"] = json!(span.top);
+        error.details["uploadWait"]["postButtonBottom"] = json!(span.bottom);
+    }
+    error
 }
 
 enum UploadState {

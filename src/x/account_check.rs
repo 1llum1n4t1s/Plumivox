@@ -206,70 +206,183 @@ mod tests {
         }
     }
 
-    #[test]
-    fn matches_the_profile_link_without_regard_to_case() {
-        let ok = view("x.com", "/home", vec![profile(Some("/Alice_1"))]);
-        assert_eq!(classify(&ok, "alice_1"), SessionState::Ready);
-        assert_eq!(classify(&ok, "bob"), SessionState::Mismatch);
-        let odd = view("x.com", "/home", vec![profile(Some("/a/b"))]);
-        assert_eq!(classify(&odd, "a"), SessionState::Pending);
-        let none = view("x.com", "/home", vec![profile(None)]);
-        assert_eq!(classify(&none, "a"), SessionState::Pending);
+    fn linked(host: &str) -> PageView {
+        let mut link = profile(Some("/alice_1"));
+        link.href_host = Some(host.into());
+        view("x.com", "/home", vec![link])
     }
 
-    #[test]
-    fn a_profile_link_to_another_host_is_not_judged() {
-        let linked = |host: &str| {
-            let mut link = profile(Some("/alice_1"));
-            link.href_host = Some(host.into());
-            view("x.com", "/home", vec![link])
-        };
-        for host in ["evil.test", "x.com.evil.test", "mobile.x.com"] {
-            assert_eq!(
-                classify(&linked(host), "alice_1"),
-                SessionState::Pending,
-                "{host}"
-            );
-        }
-        for host in ["x.com", "www.x.com", "twitter.com", "WWW.Twitter.com"] {
-            assert_eq!(
-                classify(&linked(host), "alice_1"),
-                SessionState::Ready,
-                "{host}"
-            );
-        }
+    fn at(path: &str) -> PageView {
+        view("x.com", path, vec![])
     }
 
-    #[test]
-    fn login_screens_and_entry_pages_are_signed_out() {
-        for path in ["/", "/login", "/i/flow/login", "/i/flow/login/x"] {
-            assert_eq!(
-                classify(&view("x.com", path, vec![]), "a"),
-                SessionState::SignedOut,
-                "{path}"
-            );
-        }
-        let entry = Candidate {
-            testid: "loginButton".into(),
+    fn with_testid(path: &str, testid: &str) -> PageView {
+        let candidate = Candidate {
+            testid: testid.into(),
             ..Candidate::default()
         };
-        assert_eq!(
-            classify(&view("x.com", "/explore", vec![entry]), "a"),
-            SessionState::SignedOut
-        );
-        // `/login` で始まるだけのプロフィールのパスは未ログイン扱いにしない
-        assert_eq!(
-            classify(&view("x.com", "/loginxyz", vec![]), "a"),
-            SessionState::Pending
-        );
-        // 描画前・別ホストは判定しない
-        assert_eq!(
-            classify(&view("x.com", "/home", vec![]), "a"),
-            SessionState::Pending
-        );
-        assert_eq!(
-            classify(&view("evil.test", "/login", vec![]), "a"),
-            SessionState::Pending
-        );
+        view("x.com", path, vec![candidate])
+    }
+
+    mod classify {
+        use super::*;
+
+        #[test]
+        fn the_profile_link_of_the_configured_user() {
+            let v = view("x.com", "/home", vec![profile(Some("/alice_1"))]);
+            assert_eq!(classify(&v, "alice_1"), SessionState::Ready);
+        }
+
+        #[test]
+        fn the_profile_link_in_another_letter_case() {
+            let v = view("x.com", "/home", vec![profile(Some("/Alice_1"))]);
+            assert_eq!(classify(&v, "alice_1"), SessionState::Ready);
+        }
+
+        #[test]
+        fn the_profile_link_of_another_user() {
+            let v = view("x.com", "/home", vec![profile(Some("/Alice_1"))]);
+            assert_eq!(classify(&v, "bob"), SessionState::Mismatch);
+        }
+
+        #[test]
+        fn a_profile_link_with_surrounding_slashes() {
+            let v = view("x.com", "/home", vec![profile(Some("/alice_1/"))]);
+            assert_eq!(classify(&v, "alice_1"), SessionState::Ready);
+        }
+
+        #[test]
+        fn a_profile_link_with_a_nested_path() {
+            let v = view("x.com", "/home", vec![profile(Some("/a/b"))]);
+            assert_eq!(classify(&v, "a"), SessionState::Pending);
+        }
+
+        #[test]
+        fn a_profile_link_with_only_a_slash() {
+            let v = view("x.com", "/home", vec![profile(Some("/"))]);
+            assert_eq!(classify(&v, "a"), SessionState::Pending);
+        }
+
+        #[test]
+        fn a_profile_link_without_a_path() {
+            let v = view("x.com", "/home", vec![profile(None)]);
+            assert_eq!(classify(&v, "a"), SessionState::Pending);
+        }
+
+        #[test]
+        fn a_profile_link_wins_over_a_login_button() {
+            let login = Candidate {
+                testid: "loginButton".into(),
+                ..Candidate::default()
+            };
+            let v = view("x.com", "/home", vec![login, profile(Some("/alice_1"))]);
+            assert_eq!(classify(&v, "alice_1"), SessionState::Ready);
+        }
+
+        #[test]
+        fn a_profile_link_to_a_lookalike_host() {
+            assert_eq!(
+                classify(&linked("x.com.evil.test"), "alice_1"),
+                SessionState::Pending
+            );
+        }
+
+        #[test]
+        fn a_profile_link_to_an_unrelated_host() {
+            assert_eq!(
+                classify(&linked("evil.test"), "alice_1"),
+                SessionState::Pending
+            );
+        }
+
+        #[test]
+        fn a_profile_link_to_a_subdomain_that_is_not_www() {
+            assert_eq!(
+                classify(&linked("mobile.x.com"), "alice_1"),
+                SessionState::Pending
+            );
+        }
+
+        #[test]
+        fn a_profile_link_to_www_x_com() {
+            assert_eq!(
+                classify(&linked("www.x.com"), "alice_1"),
+                SessionState::Ready
+            );
+        }
+
+        #[test]
+        fn a_profile_link_to_twitter_com() {
+            assert_eq!(
+                classify(&linked("twitter.com"), "alice_1"),
+                SessionState::Ready
+            );
+        }
+
+        #[test]
+        fn a_profile_link_to_a_host_in_another_letter_case() {
+            assert_eq!(
+                classify(&linked("WWW.Twitter.com"), "alice_1"),
+                SessionState::Ready
+            );
+        }
+
+        #[test]
+        fn the_root_path_is_signed_out() {
+            assert_eq!(classify(&at("/"), "a"), SessionState::SignedOut);
+        }
+
+        #[test]
+        fn the_login_path() {
+            assert_eq!(classify(&at("/login"), "a"), SessionState::SignedOut);
+        }
+
+        #[test]
+        fn the_login_path_in_another_letter_case() {
+            assert_eq!(classify(&at("/LOGIN"), "a"), SessionState::SignedOut);
+        }
+
+        #[test]
+        fn the_login_flow_path() {
+            assert_eq!(classify(&at("/i/flow/login"), "a"), SessionState::SignedOut);
+        }
+
+        #[test]
+        fn a_page_inside_the_login_flow() {
+            assert_eq!(
+                classify(&at("/i/flow/login/x"), "a"),
+                SessionState::SignedOut
+            );
+        }
+
+        #[test]
+        fn the_signup_flow_path() {
+            assert_eq!(
+                classify(&at("/i/flow/signup"), "a"),
+                SessionState::SignedOut
+            );
+        }
+
+        #[test]
+        fn a_profile_path_that_only_starts_with_login() {
+            assert_eq!(classify(&at("/loginxyz"), "a"), SessionState::Pending);
+        }
+
+        #[test]
+        fn a_login_button_on_an_entry_page() {
+            let v = with_testid("/explore", "loginButton");
+            assert_eq!(classify(&v, "a"), SessionState::SignedOut);
+        }
+
+        #[test]
+        fn a_page_that_has_not_rendered_yet() {
+            assert_eq!(classify(&at("/home"), "a"), SessionState::Pending);
+        }
+
+        #[test]
+        fn another_host_is_never_judged() {
+            let v = view("evil.test", "/login", vec![]);
+            assert_eq!(classify(&v, "a"), SessionState::Pending);
+        }
     }
 }

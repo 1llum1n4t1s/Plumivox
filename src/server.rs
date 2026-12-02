@@ -1115,33 +1115,274 @@ async fn serve_stdio(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn schemas_reject_invalid_boundaries_and_strip_secret_properties() {
-        for tool in tool_definitions().as_array().unwrap() {
-            assert!(tool["name"].is_string());
-            if tool["name"] == "post_tweet" {
-                assert!(validate(&json!({"text":"", "images":[]}), &tool["inputSchema"]).is_err());
-                let input = validate(
-                    &json!({"text":"hello", "password":"do-not-forward"}),
-                    &tool["inputSchema"],
-                )
-                .unwrap();
-                assert!(input.get("password").is_none());
-                assert_eq!(input["images"], json!([]));
+
+    fn tool_schema(name: &str) -> &'static Value {
+        let tool = tool_definitions()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap();
+        &tool["inputSchema"]
+    }
+
+    mod tool_definitions {
+        use super::*;
+
+        #[test]
+        fn every_tool_has_a_name() {
+            let unnamed = super::super::tool_definitions()
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|tool| !tool["name"].is_string())
+                .count();
+            assert_eq!(unnamed, 0);
+        }
+
+        #[test]
+        fn post_tweet_refuses_an_empty_text() {
+            let schema = tool_schema("post_tweet");
+            assert_eq!(validate(&json!({"text":"", "images":[]}), schema), Err(()));
+        }
+
+        #[test]
+        fn post_tweet_drops_a_password_and_defaults_the_images() {
+            let schema = tool_schema("post_tweet");
+            let input = validate(
+                &json!({"text":"hello", "password":"do-not-forward"}),
+                schema,
+            );
+            assert_eq!(input, Ok(json!({"text":"hello", "images":[]})));
+        }
+
+        #[test]
+        fn get_tweets_refuses_non_ascii_digits_in_an_id() {
+            let schema = tool_schema("get_tweets");
+            assert_eq!(validate(&json!({"tweetIds":["١٢٣"]}), schema), Err(()));
+        }
+    }
+
+    mod validate {
+        use super::*;
+
+        fn check(input: Value, schema: Value) -> std::result::Result<Value, ()> {
+            super::super::validate(&input, &schema)
+        }
+
+        #[test]
+        fn a_value_outside_the_enum_is_refused() {
+            let schema = json!({"type":"string","enum":["a","b"]});
+            assert_eq!(check(json!("c"), schema), Err(()));
+        }
+
+        #[test]
+        fn a_value_in_the_enum_is_kept() {
+            let schema = json!({"type":"string","enum":["a","b"]});
+            assert_eq!(check(json!("b"), schema), Ok(json!("b")));
+        }
+
+        #[test]
+        fn a_type_that_is_missing_or_unknown_is_refused() {
+            assert_eq!(check(json!(1), json!({})), Err(()));
+            assert_eq!(check(json!(1), json!({"type":"null"})), Err(()));
+        }
+
+        mod object {
+            use super::*;
+
+            fn schema() -> Value {
+                json!({
+                    "type":"object",
+                    "properties":{
+                        "name":{"type":"string"},
+                        "flag":{"type":"boolean","default":false},
+                        "note":{"type":"string"}
+                    },
+                    "required":["name"]
+                })
             }
-            if tool["name"] == "get_tweets" {
-                assert!(validate(&json!({"tweetIds":["١٢٣"]}), &tool["inputSchema"]).is_err());
+
+            #[test]
+            fn a_non_object_is_refused() {
+                assert_eq!(check(json!(["name"]), schema()), Err(()));
+            }
+
+            #[test]
+            fn unknown_properties_are_discarded() {
+                let input = json!({"name":"x","unknown":"discard"});
+                assert_eq!(check(input, schema()), Ok(json!({"name":"x","flag":false})));
+            }
+
+            #[test]
+            fn a_missing_property_takes_its_default() {
+                assert_eq!(
+                    check(json!({"name":"x"}), schema()),
+                    Ok(json!({"name":"x","flag":false}))
+                );
+            }
+
+            #[test]
+            fn a_given_property_wins_over_its_default() {
+                assert_eq!(
+                    check(json!({"name":"x","flag":true}), schema()),
+                    Ok(json!({"name":"x","flag":true}))
+                );
+            }
+
+            #[test]
+            fn a_missing_required_property_is_refused() {
+                assert_eq!(check(json!({}), schema()), Err(()));
+            }
+
+            #[test]
+            fn a_missing_optional_property_is_left_out() {
+                assert_eq!(
+                    check(json!({"name":"x"}), schema()).unwrap().get("note"),
+                    None
+                );
+            }
+
+            #[test]
+            fn a_property_that_fails_its_schema_refuses_the_object() {
+                assert_eq!(check(json!({"name":1}), schema()), Err(()));
+            }
+
+            #[test]
+            fn an_object_schema_without_properties_gives_an_empty_object() {
+                assert_eq!(
+                    check(json!({"a":1}), json!({"type":"object"})),
+                    Ok(json!({}))
+                );
             }
         }
-        let optional_pattern =
-            json!({"type":"object","properties":{"optional":{"type":"string","pattern":"["}}});
-        assert_eq!(
-            validate(&json!({"unknown":"discard"}), &optional_pattern),
-            Ok(json!({}))
-        );
-        assert!(validate(&json!({"optional":"1"}), &optional_pattern).is_err());
-        let array_pattern = json!({"type":"array","items":{"type":"string","pattern":"["}});
-        assert_eq!(validate(&json!([]), &array_pattern), Ok(json!([])));
-        assert!(validate(&json!(["1"]), &array_pattern).is_err());
+
+        mod string {
+            use super::*;
+
+            #[test]
+            fn a_non_string_is_refused() {
+                assert_eq!(check(json!(1), json!({"type":"string"})), Err(()));
+            }
+
+            #[test]
+            fn a_text_that_matches_the_pattern_is_kept() {
+                let schema = json!({"type":"string","pattern":"\\A\\d+\\z"});
+                assert_eq!(check(json!("123"), schema), Ok(json!("123")));
+            }
+
+            #[test]
+            fn a_text_that_misses_the_pattern_is_refused() {
+                let schema = json!({"type":"string","pattern":"\\A\\d+\\z"});
+                assert_eq!(check(json!("12a"), schema), Err(()));
+            }
+
+            #[test]
+            fn a_pattern_is_matched_as_ascii_only() {
+                let schema = json!({"type":"string","pattern":"\\A\\d+\\z"});
+                assert_eq!(check(json!("١٢٣"), schema), Err(()));
+            }
+
+            #[test]
+            fn a_pattern_that_does_not_compile_refuses_the_text() {
+                let schema = json!({"type":"string","pattern":"["});
+                assert_eq!(check(json!("1"), schema), Err(()));
+            }
+
+            #[test]
+            fn the_length_is_counted_in_utf16_units() {
+                let schema = json!({"type":"string","maxLength":2});
+                assert_eq!(check(json!("😀"), schema.clone()), Ok(json!("😀")));
+                assert_eq!(check(json!("😀a"), schema), Err(()));
+            }
+
+            #[test]
+            fn a_text_shorter_than_the_minimum_is_refused() {
+                let schema = json!({"type":"string","minLength":2});
+                assert_eq!(check(json!("a"), schema.clone()), Err(()));
+                assert_eq!(check(json!("ab"), schema), Ok(json!("ab")));
+            }
+
+            #[test]
+            fn a_pattern_is_compiled_once_and_reused_for_each_item() {
+                let schema = json!({"type":"array","items":{"type":"string","pattern":"\\Aa\\z"}});
+                let mut patterns = HashMap::new();
+                let result = validate_with_patterns(&json!(["a", "a"]), &schema, &mut patterns);
+                assert_eq!((result, patterns.len()), (Ok(json!(["a", "a"])), 1));
+            }
+        }
+
+        mod boolean {
+            use super::*;
+
+            #[test]
+            fn a_boolean_is_kept() {
+                assert_eq!(
+                    check(json!(false), json!({"type":"boolean"})),
+                    Ok(json!(false))
+                );
+            }
+
+            #[test]
+            fn a_non_boolean_is_refused() {
+                assert_eq!(check(json!("true"), json!({"type":"boolean"})), Err(()));
+            }
+        }
+
+        mod number {
+            use super::*;
+
+            #[test]
+            fn a_non_number_is_refused() {
+                assert_eq!(check(json!("1"), json!({"type":"integer"})), Err(()));
+            }
+
+            #[test]
+            fn an_integer_schema_refuses_a_fraction() {
+                assert_eq!(check(json!(1.5), json!({"type":"integer"})), Err(()));
+            }
+
+            #[test]
+            fn a_number_schema_accepts_a_fraction() {
+                assert_eq!(check(json!(1.5), json!({"type":"number"})), Ok(json!(1.5)));
+            }
+
+            #[test]
+            fn the_minimum_and_maximum_are_inclusive() {
+                let schema = json!({"type":"integer","minimum":1,"maximum":3});
+                let results = [0, 1, 3, 4].map(|n| check(json!(n), schema.clone()).is_ok());
+                assert_eq!(results, [false, true, true, false]);
+            }
+        }
+
+        mod array {
+            use super::*;
+
+            #[test]
+            fn a_non_array_is_refused() {
+                assert_eq!(check(json!("a"), json!({"type":"array"})), Err(()));
+            }
+
+            #[test]
+            fn the_item_count_is_bounded_inclusively() {
+                let schema =
+                    json!({"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":2});
+                let results = [json!([]), json!([1]), json!([1, 2]), json!([1, 2, 3])]
+                    .map(|input| check(input, schema.clone()).is_ok());
+                assert_eq!(results, [false, true, true, false]);
+            }
+
+            #[test]
+            fn each_item_is_validated_and_kept_in_order() {
+                let schema = json!({"type":"array","items":{"type":"integer"}});
+                assert_eq!(check(json!([2, 1]), schema), Ok(json!([2, 1])));
+            }
+
+            #[test]
+            fn an_item_that_fails_refuses_the_array() {
+                let schema = json!({"type":"array","items":{"type":"integer"}});
+                assert_eq!(check(json!([1, "2"]), schema), Err(()));
+            }
+        }
     }
 }

@@ -192,10 +192,8 @@ fn main() {
     }
 
     // `slow-mark[=ms]`（普通の Chrome の起動のとき）: 起動が遅く、使用中の印をしばらく付けない
-    if plain {
-        if let Some(delay) = scenario_millis(&scenarios, "slow-mark") {
-            std::thread::sleep(Duration::from_millis(delay));
-        }
+    if plain && let Some(delay) = scenario_millis(&scenarios, "slow-mark") {
+        std::thread::sleep(Duration::from_millis(delay));
     }
 
     // 同じプロファイルで既に動いている Chrome があれば、本物と同じく何もせず終わる
@@ -395,6 +393,7 @@ fn take_profile_mark(dir: &Path) -> Option<fs::File> {
     fs::OpenOptions::new()
         .write(true)
         .create(true)
+        .truncate(false)
         .share_mode(1)
         .custom_flags(0x0400_0000)
         .open(dir.join("lockfile"))
@@ -673,10 +672,10 @@ fn handle_command(
                 .as_str()
                 .and_then(|s| s.strip_prefix("SESSION-"))
                 .map(str::to_string);
-            if let Some(id) = session_target {
-                if let Some(target) = state.targets.iter_mut().find(|t| t.id == id) {
-                    target.url = url.clone();
-                }
+            if let Some(id) = session_target
+                && let Some(target) = state.targets.iter_mut().find(|t| t.id == id)
+            {
+                target.url = url.clone();
             }
             state.page = PageModel {
                 path: path_of(&url),

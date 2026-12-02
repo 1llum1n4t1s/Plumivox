@@ -175,69 +175,182 @@ fn velopack_tag_check(ref_type: &str, ref_name: &str, version: &str) -> Result<(
 mod tests {
     use super::*;
 
-    #[test]
-    fn velopack_requires_the_tag_matching_the_cargo_version() {
-        assert!(velopack_tag_check("tag", "v1.0.14", "1.0.14").is_ok());
-        for (ref_type, ref_name) in [
-            ("branch", "v1.0.14"),
-            ("branch", "release/1.0.14"),
-            ("branch", "main"),
-            ("tag", "release/1.0.14"),
-            ("tag", "1.0.14"),
-            ("tag", "v1.0.13"),
-            ("tag", "v1.0.15"),
-            ("tag", "v1"),
-            ("tag", "v1.0.14-rc"),
-            ("tag", "V1.0.14"),
-            ("", "v1.0.14"),
-        ] {
-            assert!(
-                velopack_tag_check(ref_type, ref_name, "1.0.14").is_err(),
-                "{ref_type} {ref_name}"
+    mod velopack_tag_check {
+        use super::*;
+
+        fn refused(ref_type: &str, ref_name: &str) -> String {
+            velopack_tag_check(ref_type, ref_name, "1.0.14")
+                .unwrap_err()
+                .to_string()
+        }
+
+        #[test]
+        fn the_tag_matching_the_cargo_version_is_accepted() {
+            assert!(velopack_tag_check("tag", "v1.0.14", "1.0.14").is_ok());
+        }
+
+        #[test]
+        fn a_branch_with_the_version_name_is_refused() {
+            assert_eq!(
+                refused("branch", "v1.0.14"),
+                "Setupの配信はタグv1.0.14で実行してください（現在: branch v1.0.14）"
+            );
+        }
+
+        #[test]
+        fn an_empty_ref_type_is_refused() {
+            assert_eq!(
+                refused("", "v1.0.14"),
+                "Setupの配信はタグv1.0.14で実行してください（現在:  v1.0.14）"
+            );
+        }
+
+        #[test]
+        fn a_tag_without_the_v_prefix_is_refused() {
+            assert_eq!(
+                refused("tag", "1.0.14"),
+                "Setupの配信はタグv1.0.14で実行してください（現在のタグ: 1.0.14）"
+            );
+        }
+
+        #[test]
+        fn an_older_tag_is_refused() {
+            assert_eq!(
+                refused("tag", "v1.0.13"),
+                "Setupの配信はタグv1.0.14で実行してください（現在のタグ: v1.0.13）"
+            );
+        }
+
+        #[test]
+        fn a_prerelease_tag_is_refused() {
+            assert_eq!(
+                refused("tag", "v1.0.14-rc"),
+                "Setupの配信はタグv1.0.14で実行してください（現在のタグ: v1.0.14-rc）"
+            );
+        }
+
+        #[test]
+        fn an_uppercase_v_tag_is_refused() {
+            assert_eq!(
+                refused("tag", "V1.0.14"),
+                "Setupの配信はタグv1.0.14で実行してください（現在のタグ: V1.0.14）"
             );
         }
     }
 
-    #[test]
-    fn macos_requires_arm64_only() {
-        assert!(architecture_set(b"arm64\n"));
-        for value in [
-            b"x86_64".as_slice(),
-            b"arm64 x86_64",
-            b"arm64 arm64",
-            b"arm64 x86_64 i386",
-            b"",
-        ] {
-            assert!(!architecture_set(value));
+    mod architecture_set {
+        use super::*;
+
+        #[test]
+        fn arm64_alone_is_accepted() {
+            assert!(architecture_set(b"arm64\n"));
+        }
+
+        #[test]
+        fn x86_64_alone_is_refused() {
+            assert!(!architecture_set(b"x86_64"));
+        }
+
+        #[test]
+        fn a_universal_binary_is_refused() {
+            assert!(!architecture_set(b"arm64 x86_64"));
+        }
+
+        #[test]
+        fn a_repeated_arm64_is_refused() {
+            assert!(!architecture_set(b"arm64 arm64"));
+        }
+
+        #[test]
+        fn no_architecture_is_refused() {
+            assert!(!architecture_set(b""));
         }
     }
 
-    #[test]
-    fn summary_identity_cannot_inject_commands_or_markdown() {
-        let valid = [
-            "a".repeat(40),
-            "12".into(),
-            "1".into(),
-            "windows-x64".into(),
-        ];
-        assert!(validate_identity(&valid).is_ok());
-        let mut macos = valid.clone();
-        macos[3] = "macos-arm64".into();
-        assert!(validate_identity(&macos).is_ok());
-        for (field, value) in [
-            (0, "A".repeat(40)),
-            (0, "a".repeat(39)),
-            (1, "".into()),
-            (1, "0".into()),
-            (1, "01".into()),
-            (2, "1\n```".into()),
-            (3, "linux-x64".into()),
-            (3, "macos-universal".into()),
-            (3, "vps-linux-x86_64".into()),
-        ] {
-            let mut invalid = valid.clone();
-            invalid[field] = value;
-            assert!(validate_identity(&invalid).is_err());
+    mod validate_identity {
+        use super::*;
+
+        fn valid() -> Vec<String> {
+            vec![
+                "a".repeat(40),
+                "12".into(),
+                "1".into(),
+                "windows-x64".into(),
+            ]
+        }
+
+        fn with(field: usize, value: String) -> Vec<String> {
+            let mut values = valid();
+            values[field] = value;
+            values
+        }
+
+        #[test]
+        fn a_windows_identity_is_accepted() {
+            assert!(validate_identity(&valid()).is_ok());
+        }
+
+        #[test]
+        fn a_macos_arm64_identity_is_accepted() {
+            assert!(validate_identity(&with(3, "macos-arm64".into())).is_ok());
+        }
+
+        #[test]
+        fn the_legacy_universal_target_is_refused_before_the_store_is_read() {
+            let error = validate_identity(&with(3, "macos-universal".into()))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, "CI成果物identityが不正です");
+        }
+
+        #[test]
+        fn an_uppercase_commit_is_refused() {
+            assert!(validate_identity(&with(0, "A".repeat(40))).is_err());
+        }
+
+        #[test]
+        fn a_short_commit_is_refused() {
+            assert!(validate_identity(&with(0, "a".repeat(39))).is_err());
+        }
+
+        #[test]
+        fn an_empty_run_is_refused() {
+            assert!(validate_identity(&with(1, String::new())).is_err());
+        }
+
+        #[test]
+        fn a_zero_run_is_refused() {
+            assert!(validate_identity(&with(1, "0".into())).is_err());
+        }
+
+        #[test]
+        fn a_run_with_a_leading_zero_is_refused() {
+            assert!(validate_identity(&with(1, "01".into())).is_err());
+        }
+
+        #[test]
+        fn an_attempt_that_injects_markdown_is_refused() {
+            assert!(validate_identity(&with(2, "1\n```".into())).is_err());
+        }
+
+        #[test]
+        fn an_unsupported_target_is_refused() {
+            assert!(validate_identity(&with(3, "linux-x64".into())).is_err());
+        }
+
+        #[test]
+        fn a_vps_target_is_refused() {
+            assert!(validate_identity(&with(3, "vps-linux-x86_64".into())).is_err());
+        }
+    }
+
+    mod execute {
+        use super::*;
+
+        #[test]
+        fn an_unknown_command_is_refused() {
+            let error = execute("ci-unknown").unwrap_err().to_string();
+            assert_eq!(error, "未知または対象OS外のCIコマンドです");
         }
     }
 }

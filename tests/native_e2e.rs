@@ -49,6 +49,70 @@ async fn call(client: &McpClient, name: &str, args: Value, failure: bool) -> Res
     Ok(data)
 }
 
+/// 証拠出力先の判定（`support::contains`）。ファイルシステムには触れない。
+mod evidence_containment {
+    use super::native_suite_cases::protected_roots;
+    use super::support::contains;
+    use std::path::Path;
+    #[cfg(windows)]
+    use std::path::PathBuf;
+
+    fn each(check: impl Fn(&Path) -> bool) -> Vec<bool> {
+        protected_roots().iter().map(|root| check(root)).collect()
+    }
+
+    #[test]
+    fn a_dot_prefixed_child_is_inside_each_protected_root() {
+        assert_eq!(
+            each(|root| contains(&root.join(".hidden"), root)),
+            vec![true; 3]
+        );
+    }
+
+    #[test]
+    fn a_root_is_inside_itself() {
+        assert_eq!(each(|root| contains(root, root)), vec![true; 3]);
+    }
+
+    #[test]
+    fn a_sibling_that_only_shares_the_name_prefix_is_outside() {
+        let outside = |root: &Path| {
+            let name = root.file_name().unwrap().to_string_lossy();
+            contains(&root.with_file_name(format!("{name}-other")), root)
+        };
+        assert_eq!(each(outside), vec![false; 3]);
+    }
+
+    #[test]
+    fn a_path_next_to_each_root_is_outside() {
+        assert_eq!(
+            each(|root| contains(&root.parent().unwrap().join("elsewhere"), root)),
+            vec![false; 3]
+        );
+    }
+
+    // Windows は大文字小文字を区別しない。非ASCII文字の大小変換は往復で一致しないことがあるため、ASCII だけを変える。
+    #[cfg(windows)]
+    #[test]
+    fn a_differently_cased_spelling_is_inside_on_windows() {
+        let upper = |root: &Path| {
+            let text = root.to_string_lossy().to_ascii_uppercase();
+            contains(&PathBuf::from(text).join(".hidden"), root)
+        };
+        assert_eq!(each(upper), vec![true; 3]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn forward_slashes_are_inside_on_windows() {
+        let slashed = |root: &Path| {
+            let text = root.to_string_lossy().replace('\\', "/");
+            contains(&PathBuf::from(text).join(".hidden"), root)
+        };
+        assert_eq!(each(slashed), vec![true; 3]);
+    }
+}
+
 #[tokio::test]
 async fn native_stdio_contract() -> Result<()> {
     let mut suite = Suite::new("PLUMIVOX_NATIVE_E2E_OUTPUT_DIR", "native")?;
@@ -73,7 +137,7 @@ async fn native_stdio_contract() -> Result<()> {
         };
     }
     case!(
-        "Evidence path containment distinguishes dot-prefixed children",
+        "Evidence output directory guards reject the filesystem root and shared directories",
         { native_suite_cases::containment(suite.output()) }
     );
     case!("MCP discovery", {

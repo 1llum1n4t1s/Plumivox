@@ -380,208 +380,577 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const GRAPHQL: &str = "https://x.com/i/api/graphql";
+    const UPLOAD: &str = "https://upload.x.com/i/media/upload.json";
+
     fn will_be_sent(id: &str, url: &str, method: &str) -> Value {
         json!({"requestId": id, "wallTime": 1700000000.5, "request": {"url": url, "method": method,
             "headers": {"Cookie": "must-not-be-read"}, "postData": "must-not-be-read"}})
     }
 
-    #[test]
-    fn classify_accepts_only_graphql_and_upload() {
-        assert_eq!(
-            classify_url("https://x.com/i/api/graphql/AbC123/CreateTweet"),
-            Some((RequestKind::Graphql, "CreateTweet".to_string()))
+    fn id_only(id: &str) -> Value {
+        json!({ "requestId": id })
+    }
+
+    /// 要求 `id` を `url` へ POST で出した直後の追跡器
+    fn tracker_after_request(allowed: &[&str], id: &str, url: &str, now: Instant) -> Tracker {
+        let mut tracker = Tracker::new(allowed);
+        tracker.on_event(
+            "Network.requestWillBeSent",
+            &will_be_sent(id, url, "POST"),
+            now,
         );
-        assert_eq!(
-            classify_url("https://x.com/i/api/graphql/AbC123/SearchTimeline?variables=%7B%7D"),
-            Some((RequestKind::Graphql, "SearchTimeline".to_string()))
-        );
-        assert_eq!(
-            classify_url("https://upload.x.com/i/media/upload.json?command=INIT"),
-            Some((RequestKind::Upload, "INIT".to_string()))
-        );
-        assert_eq!(
-            classify_url("https://upload.x.com/i/media/upload.json?command=finalize&media_id=1"),
-            Some((RequestKind::Upload, "FINALIZE".to_string()))
-        );
-        assert_eq!(
-            classify_url("https://upload.x.com/i/media/upload.json?command=evil"),
-            Some((RequestKind::Upload, "upload.json".to_string()))
-        );
-        for no in [
-            "https://x.com/home",
-            "https://x.com/i/api/graphql/OnlyOne",
-            "https://x.com/i/api/graphql/q/Op/extra",
-            "https://x.com/i/api/2/search/adaptive.json",
-            "http://x.com/i/api/graphql/q/CreateTweet",
-            "https://x.com:8443/i/api/graphql/q/CreateTweet",
-            "https://evil.x.com/i/api/graphql/q/CreateTweet",
-            "https://x.com.evil.test/i/api/graphql/q/CreateTweet",
-            "https://api.x.com/i/api/graphql/q/CreateTweet",
-            "https://twitter.com/i/api/graphql/q/CreateTweet",
-            "not a url",
-        ] {
-            assert_eq!(classify_url(no), None, "{no}");
+        tracker
+    }
+
+    fn graphql_create_tweet() -> String {
+        format!("{GRAPHQL}/Q1/CreateTweet")
+    }
+
+    fn finished(step: Step) -> Observation {
+        match step {
+            Step::Finished(obs) => obs,
+            other => panic!("finished expected: {other:?}"),
         }
     }
 
-    #[test]
-    fn tracker_follows_a_request_to_completion_without_reading_secrets() {
-        let now = Instant::now();
-        let mut t = Tracker::new(&["CreateTweet"]);
-        let url = "https://x.com/i/api/graphql/Q1/CreateTweet";
-        assert_eq!(
-            t.on_event(
-                "Network.requestWillBeSent",
-                &will_be_sent("r1", url, "POST"),
-                now
-            ),
-            Step::Ignored
-        );
-        assert!(t.has_requested("CreateTweet"));
-        assert_eq!(t.in_flight(), vec!["CreateTweet"]);
-        t.on_event(
-            "Network.responseReceived",
-            &json!({"requestId": "r1", "response": {"status": 200}}),
-            now,
-        );
-        let Step::Finished(obs) =
-            t.on_event("Network.loadingFinished", &json!({"requestId": "r1"}), now)
-        else {
-            panic!("finished expected");
-        };
-        assert_eq!(obs.operation, "CreateTweet");
-        assert_eq!(obs.status, Some(200));
-        assert!(!obs.failed);
-        assert_eq!(obs.wall_time, Some(1700000000.5));
-        assert!(t.in_flight().is_empty());
-        // 終わった ID の再通知は無視
-        assert_eq!(
-            t.on_event("Network.loadingFinished", &json!({"requestId": "r1"}), now),
-            Step::Ignored
-        );
+    mod classify_url {
+        use super::*;
+
+        fn graphql(operation: &str) -> Option<(RequestKind, String)> {
+            Some((RequestKind::Graphql, operation.to_string()))
+        }
+
+        fn upload(operation: &str) -> Option<(RequestKind, String)> {
+            Some((RequestKind::Upload, operation.to_string()))
+        }
+
+        #[test]
+        fn a_graphql_operation() {
+            assert_eq!(
+                classify_url(&format!("{GRAPHQL}/AbC123/CreateTweet")),
+                graphql("CreateTweet")
+            );
+        }
+
+        #[test]
+        fn a_graphql_operation_with_a_query_string() {
+            let url = format!("{GRAPHQL}/AbC123/SearchTimeline?variables=%7B%7D");
+            assert_eq!(classify_url(&url), graphql("SearchTimeline"));
+        }
+
+        #[test]
+        fn a_graphql_operation_with_a_trailing_slash() {
+            let url = format!("{GRAPHQL}/AbC123/CreateTweet/");
+            assert_eq!(classify_url(&url), graphql("CreateTweet"));
+        }
+
+        #[test]
+        fn a_graphql_path_without_an_operation() {
+            assert_eq!(classify_url(&format!("{GRAPHQL}/OnlyOne")), None);
+        }
+
+        #[test]
+        fn a_graphql_path_with_an_empty_query_id() {
+            assert_eq!(classify_url(&format!("{GRAPHQL}//CreateTweet")), None);
+        }
+
+        #[test]
+        fn a_graphql_path_with_an_extra_segment() {
+            assert_eq!(classify_url(&format!("{GRAPHQL}/q/Op/extra")), None);
+        }
+
+        #[test]
+        fn a_path_outside_graphql_on_the_graphql_host() {
+            assert_eq!(
+                classify_url("https://x.com/i/api/2/search/adaptive.json"),
+                None
+            );
+        }
+
+        #[test]
+        fn a_page_url_on_the_graphql_host() {
+            assert_eq!(classify_url("https://x.com/home"), None);
+        }
+
+        #[test]
+        fn an_upload_with_a_known_command() {
+            assert_eq!(
+                classify_url(&format!("{UPLOAD}?command=INIT")),
+                upload("INIT")
+            );
+        }
+
+        #[test]
+        fn an_upload_command_in_lower_case() {
+            let url = format!("{UPLOAD}?command=finalize&media_id=1");
+            assert_eq!(classify_url(&url), upload("FINALIZE"));
+        }
+
+        #[test]
+        fn an_upload_status_command() {
+            assert_eq!(
+                classify_url(&format!("{UPLOAD}?command=STATUS")),
+                upload("STATUS")
+            );
+        }
+
+        #[test]
+        fn an_upload_with_an_unknown_command() {
+            assert_eq!(
+                classify_url(&format!("{UPLOAD}?command=evil")),
+                upload("upload.json")
+            );
+        }
+
+        #[test]
+        fn an_upload_without_a_command() {
+            assert_eq!(classify_url(UPLOAD), upload("upload.json"));
+        }
+
+        #[test]
+        fn an_upload_at_the_root_path() {
+            assert_eq!(classify_url("https://upload.x.com/"), upload(""));
+        }
+
+        #[test]
+        fn a_plain_http_url() {
+            assert_eq!(
+                classify_url("http://x.com/i/api/graphql/q/CreateTweet"),
+                None
+            );
+        }
+
+        #[test]
+        fn an_explicit_port() {
+            assert_eq!(
+                classify_url("https://x.com:8443/i/api/graphql/q/CreateTweet"),
+                None
+            );
+        }
+
+        #[test]
+        fn embedded_credentials() {
+            assert_eq!(
+                classify_url("https://user@x.com/i/api/graphql/q/CreateTweet"),
+                None
+            );
+        }
+
+        #[test]
+        fn a_subdomain_of_the_graphql_host() {
+            assert_eq!(
+                classify_url("https://evil.x.com/i/api/graphql/q/CreateTweet"),
+                None
+            );
+        }
+
+        #[test]
+        fn the_graphql_host_as_a_prefix_of_another_domain() {
+            assert_eq!(
+                classify_url("https://x.com.evil.test/i/api/graphql/q/CreateTweet"),
+                None
+            );
+        }
+
+        #[test]
+        fn another_site() {
+            assert_eq!(
+                classify_url("https://twitter.com/i/api/graphql/q/CreateTweet"),
+                None
+            );
+        }
+
+        #[test]
+        fn text_that_is_not_a_url() {
+            assert_eq!(classify_url("not a url"), None);
+        }
+
+        #[test]
+        fn a_host_written_in_upper_case() {
+            assert_eq!(
+                classify_url("https://X.COM/i/api/graphql/Q/CreateTweet"),
+                graphql("CreateTweet")
+            );
+        }
     }
 
-    #[test]
-    fn tracker_filters_by_operation_name_not_query_id() {
-        let now = Instant::now();
-        let mut t = Tracker::new(&["SearchTimeline"]);
-        for (id, url) in [
-            ("a", "https://x.com/i/api/graphql/Q/UserByScreenName"),
-            ("b", "https://x.com/home"),
-            ("c", "https://example.com/i/api/graphql/Q/SearchTimeline"),
-        ] {
-            t.on_event(
+    mod parse_body {
+        use super::*;
+
+        fn plain(body: &str) -> ResponseBody {
+            ResponseBody {
+                body: body.to_string(),
+                base64_encoded: false,
+            }
+        }
+
+        fn base64_of(bytes: &[u8]) -> ResponseBody {
+            ResponseBody {
+                body: base64::engine::general_purpose::STANDARD.encode(bytes),
+                base64_encoded: true,
+            }
+        }
+
+        #[test]
+        fn a_plain_json_body() {
+            assert_eq!(
+                parse_body(&plain(r#"{"data":{"x":1}}"#)),
+                (Some(json!({"data": {"x": 1}})), None)
+            );
+        }
+
+        #[test]
+        fn a_base64_json_body() {
+            assert_eq!(
+                parse_body(&base64_of(br#"{"a":true}"#)),
+                (Some(json!({"a": true})), None)
+            );
+        }
+
+        #[test]
+        fn a_plain_body_that_is_not_json() {
+            assert_eq!(
+                parse_body(&plain("<html>")),
+                (None, Some(BodyIssue::NotJson))
+            );
+        }
+
+        #[test]
+        fn an_empty_body() {
+            assert_eq!(parse_body(&plain("")), (None, Some(BodyIssue::NotJson)));
+        }
+
+        #[test]
+        fn a_base64_body_with_invalid_characters() {
+            let body = ResponseBody {
+                body: "!!!".into(),
+                base64_encoded: true,
+            };
+            assert_eq!(parse_body(&body), (None, Some(BodyIssue::NotJson)));
+        }
+
+        #[test]
+        fn a_base64_body_that_decodes_to_bytes_that_are_not_json() {
+            assert_eq!(
+                parse_body(&base64_of(&[0xff, 0xfe, 0x00])),
+                (None, Some(BodyIssue::NotJson))
+            );
+        }
+
+        #[test]
+        fn a_plain_body_of_exactly_the_limit() {
+            let body = format!("{}1", " ".repeat(MAX_BODY_BYTES - 1));
+            assert_eq!(parse_body(&plain(&body)), (Some(json!(1)), None));
+        }
+
+        #[test]
+        fn a_plain_body_one_byte_over_the_limit() {
+            let body = format!("{}1", " ".repeat(MAX_BODY_BYTES));
+            assert_eq!(parse_body(&plain(&body)), (None, Some(BodyIssue::TooLarge)));
+        }
+
+        #[test]
+        fn a_base64_body_of_exactly_the_limit() {
+            let mut bytes = vec![b' '; MAX_BODY_BYTES - 1];
+            bytes.push(b'1');
+            assert_eq!(parse_body(&base64_of(&bytes)), (Some(json!(1)), None));
+        }
+
+        #[test]
+        fn a_base64_body_that_decodes_to_one_byte_over_the_limit() {
+            let bytes = vec![b' '; MAX_BODY_BYTES + 1];
+            assert_eq!(
+                parse_body(&base64_of(&bytes)),
+                (None, Some(BodyIssue::TooLarge))
+            );
+        }
+
+        #[test]
+        fn a_base64_body_too_long_to_decode() {
+            let body = ResponseBody {
+                body: "A".repeat(MAX_BODY_BYTES / 3 * 4 + 16),
+                base64_encoded: true,
+            };
+            assert_eq!(parse_body(&body), (None, Some(BodyIssue::TooLarge)));
+        }
+    }
+
+    mod on_event {
+        use super::*;
+
+        #[test]
+        fn a_request_to_an_allowed_operation_is_pending_and_not_yet_an_observation() {
+            let now = Instant::now();
+            let mut tracker = Tracker::new(&["CreateTweet"]);
+            let step = tracker.on_event(
                 "Network.requestWillBeSent",
-                &will_be_sent(id, url, "GET"),
+                &will_be_sent("r1", &graphql_create_tweet(), "POST"),
                 now,
             );
-            assert!(
-                matches!(
-                    t.on_event("Network.loadingFinished", &json!({"requestId": id}), now),
-                    Step::Ignored
-                ),
-                "{url}"
+            assert_eq!(step, Step::Ignored);
+            assert_eq!(tracker.in_flight(), vec!["CreateTweet"]);
+        }
+
+        #[test]
+        fn a_request_is_remembered_as_requested() {
+            let tracker = tracker_after_request(
+                &["CreateTweet"],
+                "r1",
+                &graphql_create_tweet(),
+                Instant::now(),
+            );
+            assert!(tracker.has_requested("CreateTweet"));
+        }
+
+        #[test]
+        fn a_finished_request_carries_the_status_and_wall_time_from_the_events() {
+            let now = Instant::now();
+            let mut tracker =
+                tracker_after_request(&["CreateTweet"], "r1", &graphql_create_tweet(), now);
+            tracker.on_event(
+                "Network.responseReceived",
+                &json!({"requestId": "r1", "response": {"status": 200}}),
+                now,
+            );
+            let step = tracker.on_event("Network.loadingFinished", &id_only("r1"), now);
+            assert_eq!(
+                step,
+                Step::Finished(Observation {
+                    request_id: "r1".to_string(),
+                    kind: RequestKind::Graphql,
+                    operation: "CreateTweet".to_string(),
+                    status: Some(200),
+                    body: None,
+                    body_issue: None,
+                    failed: false,
+                    requested_at: now,
+                    wall_time: Some(1700000000.5),
+                })
             );
         }
-        // queryId が変わっても、許可した操作名なら観測する
-        t.on_event(
-            "Network.requestWillBeSent",
-            &will_be_sent(
-                "d",
-                "https://x.com/i/api/graphql/NEWID/SearchTimeline",
-                "GET",
-            ),
-            now,
-        );
-        assert!(matches!(
-            t.on_event("Network.loadingFinished", &json!({"requestId": "d"}), now),
-            Step::Finished(_)
-        ));
-        // upload は許可リストに関係なく観測する
-        t.on_event(
-            "Network.requestWillBeSent",
-            &will_be_sent("e", "https://upload.x.com/i/media/upload.json", "POST"),
-            now,
-        );
-        assert!(matches!(
-            t.on_event("Network.loadingFinished", &json!({"requestId": "e"}), now),
-            Step::Finished(_)
-        ));
-    }
 
-    #[test]
-    fn tracker_reports_failures_and_skips_preflight() {
-        let now = Instant::now();
-        let mut t = Tracker::new(&["CreateTweet"]);
-        let url = "https://x.com/i/api/graphql/Q/CreateTweet";
-        t.on_event(
-            "Network.requestWillBeSent",
-            &will_be_sent("p", url, "OPTIONS"),
-            now,
-        );
-        assert!(!t.has_requested("CreateTweet"));
-        t.on_event(
-            "Network.requestWillBeSent",
-            &will_be_sent("f", url, "POST"),
-            now,
-        );
-        let Step::Failed(obs) = t.on_event(
-            "Network.loadingFailed",
-            &json!({"requestId": "f", "errorText": "net::ERR_X"}),
-            now,
-        ) else {
-            panic!("failed expected");
-        };
-        assert!(obs.failed);
-        assert_eq!(obs.status, None);
-    }
+        #[test]
+        fn a_finished_request_is_no_longer_in_flight() {
+            let now = Instant::now();
+            let mut tracker =
+                tracker_after_request(&["CreateTweet"], "r1", &graphql_create_tweet(), now);
+            tracker.on_event("Network.loadingFinished", &id_only("r1"), now);
+            assert_eq!(tracker.in_flight(), Vec::<&str>::new());
+        }
 
-    #[test]
-    fn redirect_reclassifies_the_same_request_id() {
-        let now = Instant::now();
-        let mut t = Tracker::new(&["CreateTweet"]);
-        t.on_event(
-            "Network.requestWillBeSent",
-            &will_be_sent("r", "https://x.com/i/api/graphql/Q/CreateTweet", "POST"),
-            now,
-        );
-        t.on_event(
-            "Network.requestWillBeSent",
-            &will_be_sent("r", "https://x.com/login", "GET"),
-            now,
-        );
-        assert!(matches!(
-            t.on_event("Network.loadingFinished", &json!({"requestId": "r"}), now),
-            Step::Ignored
-        ));
-    }
+        #[test]
+        fn a_finished_request_is_remembered_as_requested() {
+            let now = Instant::now();
+            let mut tracker =
+                tracker_after_request(&["CreateTweet"], "r1", &graphql_create_tweet(), now);
+            tracker.on_event("Network.loadingFinished", &id_only("r1"), now);
+            assert!(tracker.has_requested("CreateTweet"));
+        }
 
-    #[test]
-    fn parse_body_handles_plain_base64_and_bad_bodies() {
-        let plain = ResponseBody {
-            body: r#"{"data":{"x":1}}"#.into(),
-            base64_encoded: false,
-        };
-        assert_eq!(parse_body(&plain), (Some(json!({"data": {"x": 1}})), None));
-        let b64 = ResponseBody {
-            body: base64::engine::general_purpose::STANDARD.encode(r#"{"a":true}"#),
-            base64_encoded: true,
-        };
-        assert_eq!(parse_body(&b64), (Some(json!({"a": true})), None));
-        let bad = ResponseBody {
-            body: "<html>".into(),
-            base64_encoded: false,
-        };
-        assert_eq!(parse_body(&bad), (None, Some(BodyIssue::NotJson)));
-        let bad64 = ResponseBody {
-            body: "!!!".into(),
-            base64_encoded: true,
-        };
-        assert_eq!(parse_body(&bad64), (None, Some(BodyIssue::NotJson)));
-        let big = ResponseBody {
-            body: " ".repeat(MAX_BODY_BYTES + 1),
-            base64_encoded: false,
-        };
-        assert_eq!(parse_body(&big), (None, Some(BodyIssue::TooLarge)));
+        #[test]
+        fn a_second_finish_for_the_same_id() {
+            let now = Instant::now();
+            let mut tracker =
+                tracker_after_request(&["CreateTweet"], "r1", &graphql_create_tweet(), now);
+            tracker.on_event("Network.loadingFinished", &id_only("r1"), now);
+            let step = tracker.on_event("Network.loadingFinished", &id_only("r1"), now);
+            assert_eq!(step, Step::Ignored);
+        }
+
+        #[test]
+        fn a_finish_without_a_request() {
+            let step = Tracker::new(&["CreateTweet"]).on_event(
+                "Network.loadingFinished",
+                &id_only("unknown"),
+                Instant::now(),
+            );
+            assert_eq!(step, Step::Ignored);
+        }
+
+        #[test]
+        fn a_finish_before_any_response_has_no_status() {
+            let now = Instant::now();
+            let mut tracker =
+                tracker_after_request(&["CreateTweet"], "r1", &graphql_create_tweet(), now);
+            let obs = finished(tracker.on_event("Network.loadingFinished", &id_only("r1"), now));
+            assert_eq!(obs.status, None);
+        }
+
+        #[test]
+        fn a_status_that_does_not_fit_in_sixteen_bits() {
+            let now = Instant::now();
+            let mut tracker =
+                tracker_after_request(&["CreateTweet"], "r1", &graphql_create_tweet(), now);
+            tracker.on_event(
+                "Network.responseReceived",
+                &json!({"requestId": "r1", "response": {"status": 70000}}),
+                now,
+            );
+            let obs = finished(tracker.on_event("Network.loadingFinished", &id_only("r1"), now));
+            assert_eq!(obs.status, None);
+        }
+
+        #[test]
+        fn a_response_for_an_unknown_id_is_ignored() {
+            let now = Instant::now();
+            let mut tracker = Tracker::new(&["CreateTweet"]);
+            let step = tracker.on_event(
+                "Network.responseReceived",
+                &json!({"requestId": "unknown", "response": {"status": 200}}),
+                now,
+            );
+            assert_eq!(step, Step::Ignored);
+        }
+
+        #[test]
+        fn a_failed_request_has_no_status_and_is_marked_failed() {
+            let now = Instant::now();
+            let mut tracker =
+                tracker_after_request(&["CreateTweet"], "f", &graphql_create_tweet(), now);
+            let step = tracker.on_event(
+                "Network.loadingFailed",
+                &json!({"requestId": "f", "errorText": "net::ERR_X"}),
+                now,
+            );
+            assert_eq!(
+                step,
+                Step::Failed(Observation {
+                    request_id: "f".to_string(),
+                    kind: RequestKind::Graphql,
+                    operation: "CreateTweet".to_string(),
+                    status: None,
+                    body: None,
+                    body_issue: None,
+                    failed: true,
+                    requested_at: now,
+                    wall_time: Some(1700000000.5),
+                })
+            );
+        }
+
+        #[test]
+        fn a_failure_without_a_request() {
+            let step = Tracker::new(&["CreateTweet"]).on_event(
+                "Network.loadingFailed",
+                &id_only("unknown"),
+                Instant::now(),
+            );
+            assert_eq!(step, Step::Ignored);
+        }
+
+        #[test]
+        fn a_preflight_request_is_not_tracked() {
+            let mut tracker = Tracker::new(&["CreateTweet"]);
+            tracker.on_event(
+                "Network.requestWillBeSent",
+                &will_be_sent("p", &graphql_create_tweet(), "OPTIONS"),
+                Instant::now(),
+            );
+            assert!(!tracker.has_requested("CreateTweet"));
+        }
+
+        #[test]
+        fn an_operation_outside_the_allow_list() {
+            let mut tracker = Tracker::new(&["SearchTimeline"]);
+            tracker.on_event(
+                "Network.requestWillBeSent",
+                &will_be_sent("a", &format!("{GRAPHQL}/Q/UserByScreenName"), "GET"),
+                Instant::now(),
+            );
+            assert_eq!(tracker.in_flight(), Vec::<&str>::new());
+        }
+
+        #[test]
+        fn a_url_that_is_not_graphql() {
+            let mut tracker = Tracker::new(&["SearchTimeline"]);
+            tracker.on_event(
+                "Network.requestWillBeSent",
+                &will_be_sent("b", "https://x.com/home", "GET"),
+                Instant::now(),
+            );
+            assert_eq!(tracker.in_flight(), Vec::<&str>::new());
+        }
+
+        #[test]
+        fn an_allowed_operation_name_on_another_host() {
+            let mut tracker = Tracker::new(&["SearchTimeline"]);
+            tracker.on_event(
+                "Network.requestWillBeSent",
+                &will_be_sent(
+                    "c",
+                    "https://example.com/i/api/graphql/Q/SearchTimeline",
+                    "GET",
+                ),
+                Instant::now(),
+            );
+            assert_eq!(tracker.in_flight(), Vec::<&str>::new());
+        }
+
+        #[test]
+        fn an_allowed_operation_with_a_new_query_id() {
+            let mut tracker = Tracker::new(&["SearchTimeline"]);
+            tracker.on_event(
+                "Network.requestWillBeSent",
+                &will_be_sent("d", &format!("{GRAPHQL}/NEWID/SearchTimeline"), "GET"),
+                Instant::now(),
+            );
+            assert_eq!(tracker.in_flight(), vec!["SearchTimeline"]);
+        }
+
+        #[test]
+        fn an_upload_is_tracked_even_when_the_allow_list_is_empty() {
+            let mut tracker = Tracker::new(&[]);
+            tracker.on_event(
+                "Network.requestWillBeSent",
+                &will_be_sent("e", UPLOAD, "POST"),
+                Instant::now(),
+            );
+            assert_eq!(tracker.in_flight(), vec!["upload.json"]);
+        }
+
+        #[test]
+        fn a_redirect_to_a_url_that_is_not_watched_drops_the_request() {
+            let now = Instant::now();
+            let mut tracker =
+                tracker_after_request(&["CreateTweet"], "r", &graphql_create_tweet(), now);
+            tracker.on_event(
+                "Network.requestWillBeSent",
+                &will_be_sent("r", "https://x.com/login", "GET"),
+                now,
+            );
+            let step = tracker.on_event("Network.loadingFinished", &id_only("r"), now);
+            assert_eq!(step, Step::Ignored);
+        }
+
+        #[test]
+        fn an_event_without_a_request_id() {
+            let step = Tracker::new(&["CreateTweet"]).on_event(
+                "Network.requestWillBeSent",
+                &json!({"request": {"url": graphql_create_tweet(), "method": "POST"}}),
+                Instant::now(),
+            );
+            assert_eq!(step, Step::Ignored);
+        }
+
+        #[test]
+        fn an_event_method_that_is_not_a_network_stage() {
+            let now = Instant::now();
+            let mut tracker =
+                tracker_after_request(&["CreateTweet"], "r1", &graphql_create_tweet(), now);
+            let step = tracker.on_event("Network.dataReceived", &id_only("r1"), now);
+            assert_eq!(step, Step::Ignored);
+        }
+
+        #[test]
+        fn a_request_event_without_a_url() {
+            let mut tracker = Tracker::new(&["CreateTweet"]);
+            tracker.on_event(
+                "Network.requestWillBeSent",
+                &json!({"requestId": "r", "request": {"method": "POST"}}),
+                Instant::now(),
+            );
+            assert_eq!(tracker.in_flight(), Vec::<&str>::new());
+        }
     }
 }

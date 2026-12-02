@@ -251,74 +251,88 @@ mod tests {
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
 
-    #[test]
-    fn parses_locale_identifiers() {
-        for value in [
-            "ja",
-            "ja_JP.UTF-8",
-            "ja-JP",
-            "JA_jp",
-            "Japanese_Japan.932",
-            "ja_JP@calendar=japanese",
-        ] {
-            assert_eq!(parse(value), Some(Language::Japanese), "{value}");
-        }
-        for value in ["en_US.UTF-8", "en", "en-GB", "it_IT", "ru"] {
-            assert_eq!(parse(value), Some(Language::English), "{value}");
-        }
-        for value in ["", "  ", "C", "C.UTF-8", "POSIX"] {
-            assert_eq!(parse(value), None, "{value:?}");
-        }
-    }
+    mod parse {
+        use super::*;
 
-    #[test]
-    fn matches_chinese_scripts_and_regions() {
-        for value in [
-            "zh",
-            "zh-CN",
-            "zh_CN.UTF-8",
-            "zh-Hans",
-            "zh-Hans-CN",
-            "zh-SG",
-            "zh-Hans-SG",
-            "zh-Hans-HK",
-            "Chinese_China.936",
-        ] {
-            assert_eq!(parse(value), Some(Language::ChineseSimplified), "{value}");
+        macro_rules! parses_as {
+            ($($name:ident: $value:expr => $expected:expr,)*) => {$(
+                #[test]
+                fn $name() {
+                    assert_eq!(parse($value), $expected);
+                }
+            )*};
         }
-        for value in [
-            "zh-TW",
-            "zh_TW.UTF-8",
-            "zh-Hant",
-            "zh-Hant-TW",
-            "zh-HK",
-            "zh-MO",
-            "zh-Hant-CN",
-            "Chinese (Traditional)_Taiwan.950",
-        ] {
-            assert_eq!(parse(value), Some(Language::ChineseTraditional), "{value}");
-        }
-    }
 
-    #[test]
-    fn matches_other_primary_languages() {
-        for (value, expected) in [
-            ("ko", Language::Korean),
-            ("ko_KR.UTF-8", Language::Korean),
-            ("Korean_Korea.949", Language::Korean),
-            ("es", Language::Spanish),
-            ("es-MX", Language::Spanish),
-            ("es_ES@euro", Language::Spanish),
-            ("fr_FR@euro", Language::French),
-            ("fr-CA", Language::French),
-            ("de_DE", Language::German),
-            ("de-AT", Language::German),
-            ("pt", Language::PortugueseBrazil),
-            ("pt-BR", Language::PortugueseBrazil),
-            ("pt_PT.UTF-8", Language::PortugueseBrazil),
-            ("Portuguese_Brazil.1252", Language::PortugueseBrazil),
-        ] {
-            assert_eq!(parse(value), Some(expected), "{value}");
+        parses_as! {
+            a_bare_primary_tag: "ja" => Some(Language::Japanese),
+            a_posix_name_with_a_codeset: "ja_JP.UTF-8" => Some(Language::Japanese),
+            a_bcp47_tag: "ja-JP" => Some(Language::Japanese),
+            mixed_case: "JA_jp" => Some(Language::Japanese),
+            a_windows_english_name: "Japanese_Japan.932" => Some(Language::Japanese),
+            a_modifier_after_at: "ja_JP@calendar=japanese" => Some(Language::Japanese),
+            surrounding_whitespace_is_trimmed: "  ja_JP \n" => Some(Language::Japanese),
+            english_with_a_codeset: "en_US.UTF-8" => Some(Language::English),
+            bare_english: "en" => Some(Language::English),
+            british_english: "en-GB" => Some(Language::English),
+            an_unsupported_european_language: "it_IT" => Some(Language::English),
+            an_unsupported_language_without_a_region: "ru" => Some(Language::English),
+            an_unsupported_non_latin_name: "日本語" => Some(Language::English),
+            an_empty_value: "" => None,
+            only_whitespace: "  " => None,
+            the_c_locale: "C" => None,
+            the_c_locale_in_lower_case: "c" => None,
+            the_c_locale_with_a_codeset: "C.UTF-8" => None,
+            the_c_locale_with_a_modifier: "C@x" => None,
+            the_posix_locale: "POSIX" => None,
+            the_posix_locale_with_a_codeset: "posix.UTF-8" => None,
+            only_a_codeset: ".UTF-8" => None,
+            a_name_that_only_starts_with_c: "cs_CZ" => Some(Language::English),
+        }
+
+        parses_as! {
+            zh_alone_is_simplified: "zh" => Some(Language::ChineseSimplified),
+            zh_cn: "zh-CN" => Some(Language::ChineseSimplified),
+            zh_cn_with_a_codeset: "zh_CN.UTF-8" => Some(Language::ChineseSimplified),
+            zh_hans: "zh-Hans" => Some(Language::ChineseSimplified),
+            zh_hans_cn: "zh-Hans-CN" => Some(Language::ChineseSimplified),
+            zh_sg: "zh-SG" => Some(Language::ChineseSimplified),
+            zh_hans_sg: "zh-Hans-SG" => Some(Language::ChineseSimplified),
+            the_script_hans_beats_a_traditional_region: "zh-Hans-HK" => Some(Language::ChineseSimplified),
+            a_region_without_a_script_is_simplified: "zh-JP" => Some(Language::ChineseSimplified),
+            windows_chinese_china: "Chinese_China.936" => Some(Language::ChineseSimplified),
+            windows_chinese_alone: "Chinese" => Some(Language::ChineseSimplified),
+            zh_tw: "zh-TW" => Some(Language::ChineseTraditional),
+            zh_tw_with_a_codeset: "zh_TW.UTF-8" => Some(Language::ChineseTraditional),
+            zh_hant: "zh-Hant" => Some(Language::ChineseTraditional),
+            zh_hant_with_underscores: "zh_Hant_TW" => Some(Language::ChineseTraditional),
+            zh_hant_tw: "zh-Hant-TW" => Some(Language::ChineseTraditional),
+            zh_hk: "zh-HK" => Some(Language::ChineseTraditional),
+            zh_mo: "zh-MO" => Some(Language::ChineseTraditional),
+            the_script_hant_beats_a_simplified_region: "zh-Hant-CN" => Some(Language::ChineseTraditional),
+            windows_traditional_taiwan: "Chinese (Traditional)_Taiwan.950" => Some(Language::ChineseTraditional),
+            windows_hong_kong: "Chinese_Hong Kong SAR.950" => Some(Language::ChineseTraditional),
+            windows_macao: "Chinese_Macao SAR.950" => Some(Language::ChineseTraditional),
+            windows_macau: "Chinese_Macau.950" => Some(Language::ChineseTraditional),
+        }
+
+        parses_as! {
+            korean: "ko" => Some(Language::Korean),
+            korean_with_a_codeset: "ko_KR.UTF-8" => Some(Language::Korean),
+            windows_korean: "Korean_Korea.949" => Some(Language::Korean),
+            spanish: "es" => Some(Language::Spanish),
+            spanish_with_a_region: "es-MX" => Some(Language::Spanish),
+            spanish_with_a_modifier: "es_ES@euro" => Some(Language::Spanish),
+            windows_spanish: "Spanish_Spain.1252" => Some(Language::Spanish),
+            french_with_a_modifier: "fr_FR@euro" => Some(Language::French),
+            french_canadian: "fr-CA" => Some(Language::French),
+            windows_french: "French_France.1252" => Some(Language::French),
+            german: "de_DE" => Some(Language::German),
+            austrian_german: "de-AT" => Some(Language::German),
+            windows_german: "German_Germany.1252" => Some(Language::German),
+            portuguese: "pt" => Some(Language::PortugueseBrazil),
+            brazilian_portuguese: "pt-BR" => Some(Language::PortugueseBrazil),
+            european_portuguese_is_brazilian: "pt_PT.UTF-8" => Some(Language::PortugueseBrazil),
+            windows_portuguese: "Portuguese_Brazil.1252" => Some(Language::PortugueseBrazil),
         }
     }
 

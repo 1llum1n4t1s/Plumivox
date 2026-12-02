@@ -193,14 +193,179 @@ pub fn weighted_text(text: &str) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn text_too_long_for_the_composer_is_refused_even_when_the_weight_fits() {
-        // 長い URL は 23 と数えるので加重文字数は収まるが、投稿欄で照合できない長さは断る。
-        let url = |len: usize| json!({"text": format!("https://example.com/{}", "a".repeat(len))});
-        let long = validate(&url(MAX_TEXT_UNITS)).unwrap_err();
-        assert_eq!(long.code, "INVALID_TEXT");
-        assert!(long.message.contains("too long"));
-        assert!(validate(&url(MAX_TEXT_UNITS - 100)).is_ok());
+    use crate::test_dir::TestDir;
+
+    const PNG_HEADER: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    const JPEG_HEADER: [u8; 3] = [255, 216, 255];
+
+    fn failure(result: Result<impl std::fmt::Debug>) -> (String, String) {
+        let e = result.unwrap_err();
+        (e.code, e.message)
+    }
+
+    fn image_file(dir: &TestDir, name: &str, bytes: &[u8]) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    mod validate {
+        use super::*;
+
+        #[test]
+        fn text_too_long_for_the_composer_is_refused_even_when_the_weight_fits() {
+            // 長い URL は 23 と数えるので加重文字数は収まるが、投稿欄で照合できない長さは断る。
+            let url =
+                |len: usize| json!({"text": format!("https://example.com/{}", "a".repeat(len))});
+            assert_eq!(
+                failure(validate(&url(MAX_TEXT_UNITS))),
+                (
+                    "INVALID_TEXT".into(),
+                    "The post text is too long to enter and verify in the browser. The post was not sent. Shorten the text and call post_tweet again.".into()
+                )
+            );
+            assert!(validate(&url(MAX_TEXT_UNITS - 100)).is_ok());
+        }
+
+        #[test]
+        fn images_that_are_not_a_list() {
+            let input = json!({"text": "hello", "images": "C:/a.png"});
+            assert_eq!(
+                failure(validate(&input)),
+                (
+                    "INVALID_IMAGE".into(),
+                    "Specify absolute paths for images.".into()
+                )
+            );
+        }
+
+        #[test]
+        fn five_images_are_refused_before_any_file_is_read() {
+            let input = json!({"text": "hello", "images": vec!["a.png"; 5]});
+            assert_eq!(
+                failure(validate(&input)),
+                ("INVALID_IMAGE".into(), "Attach at most 4 images.".into())
+            );
+        }
+
+        #[test]
+        fn text_with_two_images_keeps_the_order_and_the_weight() {
+            let dir = TestDir::new("compose-validate");
+            let jpeg = image_file(&dir, "a.jpg", &[&JPEG_HEADER[..], &[0]].concat());
+            let png = image_file(&dir, "b.png", &PNG_HEADER);
+            let post = validate(&json!({"text": "あa", "images": [jpeg, png]})).unwrap();
+            assert_eq!(
+                (
+                    post.text.as_str(),
+                    post.weighted,
+                    post.images.iter().map(|i| i.name).collect::<Vec<_>>()
+                ),
+                ("あa", 3, vec!["image.jpg", "image.png"])
+            );
+        }
+
+        #[test]
+        fn text_without_images() {
+            let post = validate(&json!({"text": "hello"})).unwrap();
+            assert_eq!(
+                (post.text.as_str(), post.weighted, post.images.len()),
+                ("hello", 5, 0)
+            );
+        }
+    }
+
+    mod read_image {
+        use super::*;
+
+        #[test]
+        fn a_relative_path() {
+            assert_eq!(
+                failure(read_image("relative.png")),
+                (
+                    "INVALID_IMAGE".into(),
+                    "Specify absolute paths for images.".into()
+                )
+            );
+        }
+
+        #[test]
+        fn a_missing_file() {
+            let dir = TestDir::new("compose-image");
+            let path = dir.join("missing.png").to_string_lossy().into_owned();
+            assert_eq!(
+                failure(read_image(&path)),
+                (
+                    "INVALID_IMAGE".into(),
+                    "The image file could not be read.".into()
+                )
+            );
+        }
+
+        #[test]
+        fn a_file_shorter_than_a_signature() {
+            let dir = TestDir::new("compose-image");
+            let path = image_file(&dir, "tiny.png", &PNG_HEADER[..3]);
+            assert_eq!(
+                failure(read_image(&path)),
+                (
+                    "INVALID_IMAGE".into(),
+                    "Images must be PNG or JPEG files of 5 MiB or less.".into()
+                )
+            );
+        }
+
+        #[test]
+        fn a_png_over_5_mib() {
+            let dir = TestDir::new("compose-image");
+            let mut bytes = PNG_HEADER.to_vec();
+            bytes.resize(MAX_IMAGE + 1, 0);
+            let path = image_file(&dir, "big.png", &bytes);
+            assert_eq!(
+                failure(read_image(&path)),
+                (
+                    "INVALID_IMAGE".into(),
+                    "Images must be PNG or JPEG files of 5 MiB or less.".into()
+                )
+            );
+        }
+
+        #[test]
+        fn a_gif() {
+            let dir = TestDir::new("compose-image");
+            let path = image_file(&dir, "anim.gif", b"GIF89a-not-a-png-or-jpeg");
+            assert_eq!(
+                failure(read_image(&path)),
+                (
+                    "INVALID_IMAGE".into(),
+                    "Specify a PNG or JPEG image.".into()
+                )
+            );
+        }
+
+        #[test]
+        fn a_png_of_exactly_5_mib() {
+            let dir = TestDir::new("compose-image");
+            let mut bytes = PNG_HEADER.to_vec();
+            bytes.resize(MAX_IMAGE, 0);
+            let path = image_file(&dir, "max.png", &bytes);
+            let image = read_image(&path).unwrap();
+            assert_eq!(
+                (image.mime, image.name, image.bytes.len()),
+                ("image/png", "image.png", MAX_IMAGE)
+            );
+        }
+
+        #[test]
+        fn a_jpeg() {
+            let dir = TestDir::new("compose-image");
+            let bytes = [&JPEG_HEADER[..], &[224]].concat();
+            let path = image_file(&dir, "photo.jpg", &bytes);
+            let image = read_image(&path).unwrap();
+            assert_eq!(
+                (image.mime, image.name, image.bytes),
+                ("image/jpeg", "image.jpg", bytes)
+            );
+        }
     }
     #[test]
     fn weighted_unicode_and_urls() {

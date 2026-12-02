@@ -1066,68 +1066,134 @@ pub(crate) mod tests {
             endpoint: "http://127.0.0.1:9".into(),
             user: "fake-access:fake-secret".into(),
         };
-        let error = transfer(&id, &store, None).unwrap_err().to_string();
-        assert!(error.contains("読取り専用"));
+        assert_eq!(
+            error_text(transfer(&id, &store, None)),
+            "旧macOS universal成果物は読取り専用です"
+        );
+    }
+
+    fn error_text<T: std::fmt::Debug>(result: Result<T>) -> String {
+        result.unwrap_err().to_string()
+    }
+
+    fn put_source_files(id: &Identity, files: &[Vec<u8>], name: &str) -> TempRoot {
+        let dist = directory(name);
+        fs::create_dir(dist.join("dist")).unwrap();
+        for (name, data) in id.names().unwrap().iter().zip(files) {
+            fs::write(id.source(&dist, name), data).unwrap();
+        }
+        dist
+    }
+
+    mod identity_names_and_sources {
+        use super::*;
+
+        #[test]
+        fn windows_x64_names_an_exe_and_the_license() {
+            let id = fixture_for("windows-x64").0;
+            assert_eq!(
+                id.names().unwrap(),
+                ["plumivox.exe", "THIRD-PARTY-LICENSES.txt"]
+            );
+        }
+
+        #[test]
+        fn macos_arm64_names_a_bare_binary_and_the_license() {
+            let id = fixture_for("macos-arm64").0;
+            assert_eq!(
+                id.names().unwrap(),
+                ["plumivox", "THIRD-PARTY-LICENSES.txt"]
+            );
+        }
+
+        #[test]
+        fn legacy_macos_universal_names_a_bare_binary_and_the_license() {
+            let id = fixture_for("macos-universal").0;
+            assert_eq!(
+                id.names().unwrap(),
+                ["plumivox", "THIRD-PARTY-LICENSES.txt"]
+            );
+        }
+
+        #[test]
+        fn an_unknown_target_has_no_names() {
+            let mut id = identity();
+            id.target = "linux-x64".into();
+            assert_eq!(
+                error_text(id.names()),
+                "targetが許可された配布対象ではありません"
+            );
+        }
+
+        #[test]
+        fn sources_always_come_from_the_dist_folder() {
+            let id = fixture_for("macos-universal").0;
+            let repository = Path::new("repository");
+            assert_eq!(
+                id.source(repository, "plumivox"),
+                repository.join("dist/plumivox")
+            );
+        }
+
+        #[test]
+        fn the_prefix_is_built_from_the_whole_identity() {
+            assert_eq!(
+                identity().prefix(),
+                format!("plumivox/ci/{}/123/1/windows-x64/", "a".repeat(40))
+            );
+        }
+    }
+
+    /// 対象ごとの取得・検証・保存の往復。成果物・manifest・権限・最初の要求を確かめる。
+    fn assert_download_round_trip(target: &str, binary: &str) {
+        let (id, m, files) = fixture_for(target);
+        let temporary = directory(&format!("all-targets-{target}"));
+        let output = temporary.join("new");
+        let (store, handle) = server(vec![
+            ("200 OK", m.clone()),
+            ("200 OK", files[0].clone()),
+            ("200 OK", files[1].clone()),
+        ]);
+        transfer(&id, &store, Some(&output)).unwrap();
+        assert_eq!(fs::read(output.join(binary)).unwrap(), files[0]);
+        assert_eq!(
+            fs::read(output.join("THIRD-PARTY-LICENSES.txt")).unwrap(),
+            files[1]
+        );
+        assert_eq!(fs::read(output.join("manifest.json")).unwrap(), m);
+        #[cfg(unix)]
+        if target != "windows-x64" {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(output.join(binary))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+        }
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            String::from_utf8_lossy(&requests[0])
+                .starts_with(&format!("GET /{}manifest.json ", id.prefix()))
+        );
     }
 
     #[test]
-    fn all_targets_keep_two_files_and_fixed_sources() {
-        for (target, binary, source_directory) in [
-            ("windows-x64", "plumivox.exe", "dist"),
-            ("macos-arm64", "plumivox", "dist"),
-            ("macos-universal", "plumivox", "dist"),
-        ] {
-            let (id, m, files) = fixture_for(target);
-            id.validate().unwrap();
-            assert_eq!(id.names().unwrap(), [binary, "THIRD-PARTY-LICENSES.txt"]);
-            let repository = Path::new("repository");
-            assert_eq!(
-                id.source(repository, binary),
-                repository.join(source_directory).join(binary)
-            );
-            assert_eq!(
-                id.source(repository, "THIRD-PARTY-LICENSES.txt"),
-                repository.join("dist/THIRD-PARTY-LICENSES.txt")
-            );
-            let temporary = directory(&format!("all-targets-{target}"));
-            let output = temporary.join("new");
-            let (store, handle) = server(vec![
-                ("200 OK", m.clone()),
-                ("200 OK", files[0].clone()),
-                ("200 OK", files[1].clone()),
-            ]);
-            transfer(&id, &store, Some(&output)).unwrap();
-            assert_eq!(fs::read(output.join(binary)).unwrap(), files[0], "{target}");
-            assert_eq!(
-                fs::read(output.join("THIRD-PARTY-LICENSES.txt")).unwrap(),
-                files[1],
-                "{target}"
-            );
-            assert_eq!(
-                fs::read(output.join("manifest.json")).unwrap(),
-                m,
-                "{target}"
-            );
-            #[cfg(unix)]
-            if target != "windows-x64" {
-                use std::os::unix::fs::PermissionsExt;
-                assert_eq!(
-                    fs::metadata(output.join(binary))
-                        .unwrap()
-                        .permissions()
-                        .mode()
-                        & 0o777,
-                    0o755
-                );
-            }
-            let requests = handle.join().unwrap();
-            assert_eq!(requests.len(), 3, "{target}");
-            assert!(
-                String::from_utf8_lossy(&requests[0])
-                    .starts_with(&format!("GET /{}manifest.json ", id.prefix())),
-                "{target}"
-            );
-        }
+    fn windows_x64_download_saves_both_files_and_the_manifest() {
+        assert_download_round_trip("windows-x64", "plumivox.exe");
+    }
+
+    #[test]
+    fn macos_arm64_download_saves_both_files_and_the_manifest() {
+        assert_download_round_trip("macos-arm64", "plumivox");
+    }
+
+    #[test]
+    fn legacy_macos_universal_download_saves_both_files_and_the_manifest() {
+        assert_download_round_trip("macos-universal", "plumivox");
     }
 
     #[test]
@@ -1153,11 +1219,7 @@ pub(crate) mod tests {
     #[test]
     fn upload_publishes_manifest_only_after_both_files_are_verified() {
         let (id, m, files) = fixture();
-        let dist = directory("publish");
-        fs::create_dir(dist.join("dist")).unwrap();
-        for (name, data) in id.names().unwrap().iter().zip(&files) {
-            fs::write(id.source(&dist, name), data).unwrap();
-        }
+        let dist = put_source_files(&id, &files, "publish");
         let (store, handle) = server(vec![
             ("200 OK", vec![]),
             ("200 OK", files[0].clone()),
@@ -1177,13 +1239,12 @@ pub(crate) mod tests {
     #[test]
     fn failed_upload_does_not_publish_manifest() {
         let (id, _, files) = fixture();
-        let dist = directory("failed-publish");
-        fs::create_dir(dist.join("dist")).unwrap();
-        for (name, data) in id.names().unwrap().iter().zip(&files) {
-            fs::write(id.source(&dist, name), data).unwrap();
-        }
+        let dist = put_source_files(&id, &files, "failed-publish");
         let (store, handle) = server(vec![("200 OK", vec![]), ("200 OK", b"bad".to_vec())]);
-        assert!(transfer_from(&id, &store, None, &dist).is_err());
+        assert_eq!(
+            error_text(transfer_from(&id, &store, None, &dist)),
+            "成果物のサイズまたはSHA256が一致しません"
+        );
         let requests = handle.join().unwrap();
         assert_eq!(requests.len(), 2);
         assert!(
@@ -1192,70 +1253,487 @@ pub(crate) mod tests {
                 .any(|r| String::from_utf8_lossy(r).contains("manifest.json"))
         );
     }
+
+    #[test]
+    fn upload_fails_when_the_published_manifest_reads_back_differently() {
+        let (id, _, files) = fixture();
+        let dist = put_source_files(&id, &files, "manifest-readback");
+        let (store, handle) = server(vec![
+            ("200 OK", vec![]),
+            ("200 OK", files[0].clone()),
+            ("200 OK", vec![]),
+            ("200 OK", files[1].clone()),
+            ("200 OK", vec![]),
+            ("200 OK", b"tampered".to_vec()),
+        ]);
+        assert_eq!(
+            error_text(transfer_from(&id, &store, None, &dist)),
+            "保存したmanifestが一致しません"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn upload_rejects_an_empty_source_file_before_store_access() {
+        let (id, _, files) = fixture();
+        let dist = put_source_files(&id, &files, "empty-source");
+        fs::write(id.source(&dist, "plumivox.exe"), b"").unwrap();
+        let store = Store {
+            endpoint: "http://127.0.0.1:9/".into(),
+            user: "fake-access:fake-secret".into(),
+        };
+        assert_eq!(
+            error_text(transfer_from(&id, &store, None, &dist)),
+            "配布成果物が通常ファイルではないかサイズが不正です"
+        );
+    }
+
+    #[test]
+    fn upload_rejects_a_source_that_is_a_directory() {
+        let (id, _, files) = fixture();
+        let dist = put_source_files(&id, &files, "directory-source");
+        fs::remove_file(id.source(&dist, "plumivox.exe")).unwrap();
+        fs::create_dir(id.source(&dist, "plumivox.exe")).unwrap();
+        let store = Store {
+            endpoint: "http://127.0.0.1:9/".into(),
+            user: "fake-access:fake-secret".into(),
+        };
+        assert_eq!(
+            error_text(transfer_from(&id, &store, None, &dist)),
+            "配布成果物が通常ファイルではないかサイズが不正です"
+        );
+    }
+
+    #[test]
+    fn download_rejects_a_file_whose_size_differs_from_the_manifest() {
+        let (id, m, files) = fixture();
+        let (store, handle) = server(vec![
+            ("200 OK", m),
+            ("200 OK", files[0].clone()),
+            ("200 OK", b"short".to_vec()),
+        ]);
+        let temporary = directory("size-mismatch");
+        assert_eq!(
+            error_text(transfer(&id, &store, Some(&temporary.join("new")))),
+            "成果物のサイズまたはSHA256が一致しません"
+        );
+        handle.join().unwrap();
+    }
     #[test]
     fn corrupted_download_never_creates_output() {
         let (id, m, _) = fixture();
         let (store, handle) = server(vec![("200 OK", m), ("200 OK", b"corruption".to_vec())]);
         let temporary = directory("corrupt");
         let output = temporary.join("new");
-        assert!(transfer(&id, &store, Some(&output)).is_err());
+        assert_eq!(
+            error_text(transfer(&id, &store, Some(&output))),
+            "成果物のサイズまたはSHA256が一致しません"
+        );
         assert!(!output.exists());
         handle.join().unwrap();
     }
-    #[test]
-    fn manifest_rejects_wrong_identity_paths_duplicates_and_unknown_fields() {
-        let (id, m, _) = fixture();
-        let mut value: serde_json::Value = serde_json::from_slice(&m).unwrap();
-        for name in [
-            "../plumivox.exe",
-            "/plumivox.exe",
-            "THIRD-PARTY-LICENSES.txt",
-        ] {
-            value["files"][0]["name"] = name.into();
-            assert!(manifest(&serde_json::to_vec(&value).unwrap(), &id).is_err());
+    mod manifest_of {
+        use super::*;
+
+        const BAD_FILE: &str = "manifestに未知または不正なファイルがあります";
+        const BAD_IDENTITY: &str = "manifestのidentityまたはschemaが一致しません";
+        const BAD_FORM: &str = "manifestの形式が不正です";
+
+        fn value() -> serde_json::Value {
+            serde_json::from_slice(&fixture().1).unwrap()
         }
-        let mut other = id.clone();
-        other.run = "456".into();
-        assert!(manifest(&m, &other).is_err());
-        assert!(manifest(b"{}", &id).is_err());
-        assert!(manifest(&vec![b' '; MAX_MANIFEST + 1], &id).is_err());
-        value = serde_json::from_slice(&m).unwrap();
-        value["extra"] = true.into();
-        assert!(manifest(&serde_json::to_vec(&value).unwrap(), &id).is_err());
+        fn check(value: &serde_json::Value) -> Result<Manifest> {
+            manifest(&serde_json::to_vec(value).unwrap(), &identity())
+        }
+
+        #[test]
+        fn a_valid_manifest_keeps_both_entries() {
+            let (id, m, files) = fixture();
+            let parsed = manifest(&m, &id).unwrap();
+            assert_eq!(
+                parsed
+                    .files
+                    .iter()
+                    .map(|entry| (entry.name.as_str(), entry.size))
+                    .collect::<Vec<_>>(),
+                [
+                    ("plumivox.exe", files[0].len() as u64),
+                    ("THIRD-PARTY-LICENSES.txt", files[1].len() as u64)
+                ]
+            );
+        }
+
+        #[test]
+        fn a_parent_reference_name_is_rejected() {
+            let mut v = value();
+            v["files"][0]["name"] = "../plumivox.exe".into();
+            assert_eq!(error_text(check(&v)), BAD_FILE);
+        }
+
+        #[test]
+        fn an_absolute_name_is_rejected() {
+            let mut v = value();
+            v["files"][0]["name"] = "/plumivox.exe".into();
+            assert_eq!(error_text(check(&v)), BAD_FILE);
+        }
+
+        #[test]
+        fn a_duplicated_license_entry_is_rejected() {
+            let mut v = value();
+            v["files"][0]["name"] = "THIRD-PARTY-LICENSES.txt".into();
+            assert_eq!(error_text(check(&v)), BAD_FILE);
+        }
+
+        #[test]
+        fn a_zero_size_is_rejected() {
+            let mut v = value();
+            v["files"][0]["size"] = 0.into();
+            assert_eq!(error_text(check(&v)), BAD_FILE);
+        }
+
+        #[test]
+        fn a_size_over_the_file_limit_is_rejected() {
+            let mut v = value();
+            v["files"][0]["size"] = (MAX_FILE as u64 + 1).into();
+            assert_eq!(error_text(check(&v)), BAD_FILE);
+        }
+
+        #[test]
+        fn a_short_sha256_is_rejected() {
+            let mut v = value();
+            v["files"][0]["sha256"] = "ab".into();
+            assert_eq!(error_text(check(&v)), BAD_FILE);
+        }
+
+        #[test]
+        fn an_uppercase_sha256_is_rejected() {
+            let mut v = value();
+            v["files"][0]["sha256"] = "A".repeat(64).into();
+            assert_eq!(error_text(check(&v)), BAD_FILE);
+        }
+
+        #[test]
+        fn another_run_is_rejected() {
+            let (_, m, _) = fixture();
+            let mut other = identity();
+            other.run = "456".into();
+            assert_eq!(error_text(manifest(&m, &other)), BAD_IDENTITY);
+        }
+
+        #[test]
+        fn another_schema_is_rejected() {
+            let mut v = value();
+            v["schema"] = 2.into();
+            assert_eq!(error_text(check(&v)), BAD_IDENTITY);
+        }
+
+        #[test]
+        fn a_single_entry_is_rejected() {
+            let mut v = value();
+            v["files"].as_array_mut().unwrap().pop();
+            assert_eq!(error_text(check(&v)), BAD_IDENTITY);
+        }
+
+        #[test]
+        fn an_empty_object_is_rejected() {
+            assert_eq!(error_text(manifest(b"{}", &identity())), BAD_FORM);
+        }
+
+        #[test]
+        fn an_unknown_field_is_rejected() {
+            let mut v = value();
+            v["extra"] = true.into();
+            assert_eq!(error_text(check(&v)), BAD_FORM);
+        }
+
+        #[test]
+        fn a_body_over_the_limit_is_rejected() {
+            assert_eq!(
+                error_text(manifest(&vec![b' '; MAX_MANIFEST + 1], &identity())),
+                "manifestが上限を超えています"
+            );
+        }
     }
-    #[test]
-    fn redirects_and_missing_manifest_are_rejected() {
-        for status in ["302 Found", "404 Not Found"] {
-            let (store, handle) = server(vec![(status, vec![])]);
-            assert!(
-                store
-                    .request("manifest.json", None, None, MAX_MANIFEST)
-                    .is_err()
+
+    mod request_to {
+        use super::*;
+
+        #[test]
+        fn a_redirect_is_rejected() {
+            let (store, handle) = server(vec![("302 Found", vec![])]);
+            assert_eq!(
+                error_text(store.request("manifest.json", None, None, MAX_MANIFEST)),
+                "R2転送失敗（認証・権限・接続・objectの存在を確認してください）"
             );
             handle.join().unwrap();
         }
-    }
-    #[test]
-    fn config_escaping_and_identity_validation() {
-        assert_eq!(quote("a\\b\"c").unwrap(), "\"a\\\\b\\\"c\"");
-        assert!(quote("secret\nurl=evil").is_err());
-        let mut id = identity();
-        id.commit = "../evil".into();
-        assert!(id.validate().is_err());
-        id = identity();
-        id.attempt = "0".into();
-        assert!(id.validate().is_err());
+
+        #[test]
+        fn a_missing_object_is_rejected() {
+            let (store, handle) = server(vec![("404 Not Found", vec![])]);
+            assert_eq!(
+                error_text(store.request("manifest.json", None, None, MAX_MANIFEST)),
+                "R2転送失敗（認証・権限・接続・objectの存在を確認してください）"
+            );
+            handle.join().unwrap();
+        }
+
+        #[test]
+        fn a_created_status_counts_as_success() {
+            let (store, handle) = server(vec![("201 Created", b"ok".to_vec())]);
+            assert_eq!(
+                store.request("object", None, None, MAX_MANIFEST).unwrap(),
+                b"ok"
+            );
+            handle.join().unwrap();
+        }
+
+        #[test]
+        fn a_body_is_sent_with_put_and_a_conditional_header() {
+            let (store, handle) = server(vec![("200 OK", vec![])]);
+            store
+                .request("object", None, Some(b"payload"), MAX_MANIFEST)
+                .unwrap();
+            let requests = handle.join().unwrap();
+            let text = String::from_utf8_lossy(&requests[0]).to_lowercase();
+            assert!(text.starts_with("put /object ") && text.contains("if-none-match: *"));
+            assert!(requests[0].ends_with(b"payload"));
+        }
+
+        #[test]
+        fn a_body_that_is_not_utf8_is_rejected_before_any_connection() {
+            let store = Store {
+                endpoint: "http://127.0.0.1:9/".into(),
+                user: "fake-access:fake-secret".into(),
+            };
+            assert_eq!(
+                error_text(store.request("object", None, Some(b"\xff"), MAX_MANIFEST)),
+                "invalid utf-8 sequence of 1 bytes from index 0"
+            );
+        }
+
+        #[test]
+        fn a_response_over_the_limit_is_rejected() {
+            let (store, handle) = server(vec![("200 OK", vec![b'x'; 64])]);
+            assert_eq!(
+                error_text(store.request("object", None, None, 8)),
+                "R2応答がサイズ上限を超えています"
+            );
+            let _ = handle.join();
+        }
     }
 
-    #[test]
-    fn output_and_files_never_replace_existing_data() {
-        let parent = directory("existing");
-        let output = parent.join("new");
-        let (output, _leases) = create_output(&output).unwrap();
-        write_artifact(&output, "plumivox.exe", b"original").unwrap();
-        assert!(write_artifact(&output, "plumivox.exe", b"replacement").is_err());
-        assert_eq!(fs::read(output.join("plumivox.exe")).unwrap(), b"original");
-        assert!(create_output(&output).is_err());
+    mod exchange_with {
+        use super::*;
+
+        #[test]
+        fn a_missing_object_returns_its_status_and_body() {
+            let (store, handle) = server(vec![("404 Not Found", b"gone".to_vec())]);
+            assert_eq!(
+                store.exchange("object", "", MAX_MANIFEST).unwrap(),
+                (404, b"gone".to_vec())
+            );
+            handle.join().unwrap();
+        }
+
+        #[test]
+        fn an_unreachable_endpoint_is_a_transfer_failure() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let store = Store {
+                endpoint: format!("http://{}/", listener.local_addr().unwrap()),
+                user: "fake-access:fake-secret".into(),
+            };
+            drop(listener);
+            assert_eq!(
+                error_text(store.exchange("object", "", MAX_MANIFEST)),
+                "R2転送失敗（接続を確認してください）"
+            );
+        }
+
+        #[test]
+        fn extra_config_lines_are_passed_to_curl() {
+            let (store, handle) = server(vec![("200 OK", vec![])]);
+            store
+                .exchange("object", "header = \"X-Probe: 1\"\n", MAX_MANIFEST)
+                .unwrap();
+            let requests = handle.join().unwrap();
+            assert!(
+                String::from_utf8_lossy(&requests[0])
+                    .to_lowercase()
+                    .contains("x-probe: 1")
+            );
+        }
+    }
+
+    mod quote_of {
+        use super::*;
+
+        #[test]
+        fn backslashes_and_quotes_are_escaped() {
+            assert_eq!(quote("a\\b\"c").unwrap(), "\"a\\\\b\\\"c\"");
+        }
+
+        #[test]
+        fn a_newline_is_rejected() {
+            assert_eq!(
+                error_text(quote("secret\nurl=evil")),
+                "R2設定に制御文字は使用できません"
+            );
+        }
+    }
+
+    mod identity_validate {
+        use super::*;
+
+        fn error_for(edit: impl FnOnce(&mut Identity)) -> String {
+            let mut id = identity();
+            edit(&mut id);
+            error_text(id.validate())
+        }
+
+        const BAD_COMMIT: &str = "commitは小文字40桁のGit SHAを指定してください";
+        const BAD_NUMBER: &str = "run/attemptは正整数を指定してください";
+
+        #[test]
+        fn a_valid_identity_passes() {
+            assert_eq!(identity().validate().ok(), Some(()));
+        }
+
+        #[test]
+        fn a_path_like_commit_is_rejected() {
+            assert_eq!(error_for(|id| id.commit = "../evil".into()), BAD_COMMIT);
+        }
+
+        #[test]
+        fn a_commit_of_the_wrong_length_is_rejected() {
+            assert_eq!(error_for(|id| id.commit = "a".repeat(39)), BAD_COMMIT);
+        }
+
+        #[test]
+        fn an_uppercase_commit_is_rejected() {
+            assert_eq!(error_for(|id| id.commit = "A".repeat(40)), BAD_COMMIT);
+        }
+
+        #[test]
+        fn a_non_hex_commit_is_rejected() {
+            assert_eq!(error_for(|id| id.commit = "g".repeat(40)), BAD_COMMIT);
+        }
+
+        #[test]
+        fn a_zero_attempt_is_rejected() {
+            assert_eq!(error_for(|id| id.attempt = "0".into()), BAD_NUMBER);
+        }
+
+        #[test]
+        fn a_run_with_a_leading_zero_is_rejected() {
+            assert_eq!(error_for(|id| id.run = "012".into()), BAD_NUMBER);
+        }
+
+        #[test]
+        fn an_empty_run_is_rejected() {
+            assert_eq!(error_for(|id| id.run = String::new()), BAD_NUMBER);
+        }
+
+        #[test]
+        fn a_run_longer_than_20_digits_is_rejected() {
+            assert_eq!(error_for(|id| id.run = "1".repeat(21)), BAD_NUMBER);
+        }
+
+        #[test]
+        fn a_run_with_a_sign_is_rejected() {
+            assert_eq!(error_for(|id| id.run = "+1".into()), BAD_NUMBER);
+        }
+
+        #[test]
+        fn an_unknown_target_is_rejected() {
+            assert_eq!(
+                error_for(|id| id.target = "linux-x64".into()),
+                "targetが許可された配布対象ではありません"
+            );
+        }
+    }
+
+    mod create_output_of {
+        use super::*;
+
+        #[test]
+        fn a_new_folder_under_an_existing_parent_is_created() {
+            let parent = directory("create-new");
+            let (output, _leases) = create_output(&parent.join("new")).unwrap();
+            assert_eq!(output, parent.join("new"));
+        }
+
+        #[test]
+        fn an_existing_output_is_rejected() {
+            let parent = directory("create-existing");
+            let (output, _leases) = create_output(&parent.join("new")).unwrap();
+            assert!(create_output(&output).is_err());
+        }
+
+        #[test]
+        fn a_parent_reference_is_rejected() {
+            let parent = directory("create-parent-ref");
+            assert_eq!(
+                error_text(create_output(&parent.join("a/../new"))),
+                "出力先に親参照は使用できません"
+            );
+        }
+
+        #[test]
+        fn a_missing_parent_is_rejected() {
+            let parent = directory("create-missing-parent");
+            let error = create_output(&parent.join("absent/new")).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+                Some(std::io::ErrorKind::NotFound)
+            );
+        }
+
+        #[test]
+        fn a_parent_that_is_a_file_is_rejected() {
+            let parent = directory("create-file-parent");
+            fs::write(parent.join("file"), b"x").unwrap();
+            assert_eq!(
+                error_text(create_output(&parent.join("file/new"))),
+                "出力先の親はリンクでない既存ディレクトリが必要です"
+            );
+        }
+    }
+
+    mod write_artifact_of {
+        use super::*;
+
+        #[test]
+        fn the_bytes_are_saved() {
+            let parent = directory("write-saved");
+            write_artifact(&parent, "plumivox.exe", b"original").unwrap();
+            assert_eq!(fs::read(parent.join("plumivox.exe")).unwrap(), b"original");
+        }
+
+        #[test]
+        fn an_existing_file_is_rejected() {
+            let parent = directory("write-existing");
+            write_artifact(&parent, "plumivox.exe", b"original").unwrap();
+            let error = write_artifact(&parent, "plumivox.exe", b"replacement").unwrap_err();
+            #[cfg(windows)]
+            assert_eq!(
+                error.to_string(),
+                "本人限定の新規成果物を作成できません（既存ファイルは使用できません）"
+            );
+            #[cfg(not(windows))]
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+                Some(std::io::ErrorKind::AlreadyExists)
+            );
+        }
+
+        #[test]
+        fn an_existing_file_keeps_its_bytes() {
+            let parent = directory("write-keeps");
+            write_artifact(&parent, "plumivox.exe", b"original").unwrap();
+            let _ = write_artifact(&parent, "plumivox.exe", b"replacement");
+            assert_eq!(fs::read(parent.join("plumivox.exe")).unwrap(), b"original");
+        }
     }
 
     #[cfg(windows)]

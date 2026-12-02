@@ -446,149 +446,388 @@ mod tests {
         );
     }
 
-    #[test]
-    fn initial_publish_preserves_concurrent_destination_and_publishes_when_absent() {
-        let area = crate::test_dir::TestDir::new("setup-publish");
-        directory(&area).unwrap();
-        let staging = area.join("staging.json");
-        let destination = area.join("settings.json");
-        let _parents = guard_parent(&staging, false).unwrap();
-        let mut source = super::staging(&staging).unwrap();
-        use std::io::Write;
-        source.write_all(b"new settings").unwrap();
-        fs::write(&destination, b"concurrent settings").unwrap();
-        assert_eq!(
-            publish(&mut source, &destination, false).unwrap_err().code,
-            "SETTINGS_CHANGED"
-        );
-        assert_eq!(fs::read(&destination).unwrap(), b"concurrent settings");
-        drop(source);
-        assert!(!staging.exists());
-        let mut source = super::staging(&staging).unwrap();
-        source.write_all(b"new settings").unwrap();
-        // 排他handleを保持しているため他のプロセスは一時名を差し替えられない。
-        assert!(fs::rename(&staging, area.join("stolen.json")).is_err());
-        let absent = area.join("absent.json");
-        publish(&mut source, &absent, false).unwrap();
-        drop(source);
-        assert_eq!(fs::read(absent).unwrap(), b"new settings");
-        assert!(!staging.exists());
+    mod canonical_with_missing_tail {
+        use super::*;
+        use crate::test_dir::TestDir;
 
-        // ファイルシステムでは置換済みだが呼出し側には失敗が返った境界を再現する。
-        let uncertain_path = area.join("uncertain-staging.json");
-        let mut uncertain = super::staging(&uncertain_path).unwrap();
-        uncertain.write_all(b"replacement settings").unwrap();
-        let result = publish_with_rename(
-            &mut uncertain,
-            &destination,
-            true,
-            |file, info, bytes| unsafe {
-                assert_ne!(
-                    SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfo, info, bytes),
-                    0
-                );
-                (0, windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED)
-            },
-        );
-        assert_eq!(result.unwrap_err().code, "SETTINGS_SAVE_UNCERTAIN");
-        drop(uncertain);
-        assert_eq!(fs::read(&destination).unwrap(), b"replacement settings");
-        assert!(!uncertain_path.exists());
+        fn code(path: &Path) -> String {
+            canonical_with_missing_tail(path).unwrap_err().code
+        }
 
-        // 確定した初回衝突では元の一時実体だけを回収し、既存正本を保持する。
-        let collision_path = area.join("collision-staging.json");
-        let mut collision = super::staging(&collision_path).unwrap();
-        collision.write_all(b"unpublished settings").unwrap();
-        assert_eq!(
-            publish(&mut collision, &destination, false)
-                .unwrap_err()
-                .code,
-            "SETTINGS_CHANGED"
-        );
-        drop(collision);
-        assert!(!collision_path.exists());
-        assert_eq!(fs::read(&destination).unwrap(), b"replacement settings");
+        #[test]
+        fn an_existing_folder_has_no_extended_prefix() {
+            let area = TestDir::new("setup-canonical");
+            let canonical = canonical_with_missing_tail(&area).unwrap();
+            assert!(!canonical.to_string_lossy().starts_with(r"\\?\"));
+        }
 
-        // 衝突でも要求後の一時名を確認できなければ、勝手に削除しない。
-        let unknown_path = area.join("unknown-staging.json");
-        let mut unknown = super::staging(&unknown_path).unwrap();
-        unknown.write_all(b"retained settings").unwrap();
-        let mut inspections = 0;
-        let result = publish_with_operations(
-            &mut unknown,
-            &destination,
-            false,
-            |file, info, bytes| unsafe {
-                let moved =
-                    SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfo, info, bytes);
-                (moved, GetLastError())
-            },
-            |file| {
-                inspections += 1;
-                if inspections == 1 {
-                    handle_name(file)
-                } else {
-                    None
-                }
-            },
-        );
-        assert_eq!(result.unwrap_err().code, "SETTINGS_SAVE_UNCERTAIN");
-        drop(unknown);
-        assert_eq!(fs::read(&unknown_path).unwrap(), b"retained settings");
-        assert_eq!(fs::read(&destination).unwrap(), b"replacement settings");
-
-        // 移動済みなのにEXISTS応答となった場合も、一時名の変化で正本を保護する。
-        let moved_path = area.join("moved-staging.json");
-        let moved_destination = area.join("moved-settings.json");
-        let mut moved = super::staging(&moved_path).unwrap();
-        moved.write_all(b"published despite error").unwrap();
-        let result = publish_with_rename(
-            &mut moved,
-            &moved_destination,
-            false,
-            |file, info, bytes| unsafe {
-                assert_ne!(
-                    SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfo, info, bytes),
-                    0
-                );
-                (0, ERROR_ALREADY_EXISTS)
-            },
-        );
-        assert_eq!(result.unwrap_err().code, "SETTINGS_SAVE_UNCERTAIN");
-        drop(moved);
-        assert_eq!(
-            fs::read(moved_destination).unwrap(),
-            b"published despite error"
-        );
-        assert!(!moved_path.exists());
-
-        // 公開前のエラーと確定衝突で回収APIが失敗した場合は残存を明示する。
-        for (name, original_error) in [
-            ("write-failed.json", "SETTINGS_INVALID"),
-            ("collision-cleanup-failed.json", "SETTINGS_CHANGED"),
-        ] {
-            let retained_path = area.join(name);
-            let mut retained = super::staging(&retained_path).unwrap();
-            retained.write_all(b"retained on cleanup failure").unwrap();
-            let result = retained.finish_with_dispose(Err(fail(original_error)), |_| false);
-            assert_eq!(result.unwrap_err().code, "SETTINGS_TEMP_RETAINED");
-            drop(retained);
+        #[test]
+        fn a_missing_tail_is_appended_to_the_resolved_existing_part() {
+            let area = TestDir::new("setup-canonical");
+            let base = canonical_with_missing_tail(&area).unwrap();
             assert_eq!(
-                fs::read(retained_path).unwrap(),
-                b"retained on cleanup failure"
+                canonical_with_missing_tail(&area.join("a").join("b.json")).unwrap(),
+                base.join("a").join("b.json")
             );
         }
-        // FILE_RENAME_INFOの終端が割当て丸めのゼロ余白に依存しないよう全4境界を通す。
-        for length in 1..=4 {
-            let temporary = area.join(format!("boundary-staging-{length}"));
-            let target = area.join(format!("published-{}", "x".repeat(length)));
-            fs::write(&target, b"old boundary settings").unwrap();
-            let mut file = super::staging(&temporary).unwrap();
-            file.write_all(b"new boundary settings").unwrap();
-            publish(&mut file, &target, true).unwrap();
-            drop(file);
-            assert_eq!(fs::read(&target).unwrap(), b"new boundary settings");
-            assert!(!temporary.exists());
+
+        #[test]
+        fn dot_components_are_removed() {
+            let area = TestDir::new("setup-canonical");
+            let base = canonical_with_missing_tail(&area).unwrap();
+            assert_eq!(
+                canonical_with_missing_tail(&area.join(".").join("a").join(".").join("b")).unwrap(),
+                base.join("a").join("b")
+            );
+        }
+
+        #[test]
+        fn a_relative_path_is_made_absolute() {
+            let canonical =
+                canonical_with_missing_tail(Path::new("plumivox-missing-relative")).unwrap();
+            assert_eq!(
+                (
+                    canonical.is_absolute(),
+                    canonical.ends_with("plumivox-missing-relative")
+                ),
+                (true, true)
+            );
+        }
+
+        #[test]
+        fn a_unc_path_is_rejected() {
+            assert_eq!(
+                code(Path::new(r"\\localhost\C$\plumivox-missing")),
+                "PATH_INVALID"
+            );
+        }
+    }
+
+    mod path_ok {
+        use super::*;
+        use crate::test_dir::TestDir;
+
+        fn code(path: &Path) -> Option<String> {
+            path_ok(path).err().map(|e| e.code)
+        }
+
+        #[test]
+        fn a_new_file_in_a_private_temporary_folder() {
+            let area = TestDir::new("setup-path-ok");
+            assert_eq!(code(&area.join("settings.json")), None);
+        }
+
+        #[test]
+        fn a_relative_path() {
+            assert_eq!(
+                code(Path::new("settings.json")).as_deref(),
+                Some("PATH_INVALID")
+            );
+        }
+
+        #[test]
+        fn a_unc_path() {
+            assert_eq!(
+                code(Path::new(r"\\server\share\settings.json")).as_deref(),
+                Some("PATH_INVALID")
+            );
+        }
+
+        #[test]
+        fn an_alternate_data_stream() {
+            let area = TestDir::new("setup-path-ok");
+            assert_eq!(
+                code(&area.join("settings.json:stream")).as_deref(),
+                Some("PATH_INVALID")
+            );
+        }
+
+        #[test]
+        fn a_parent_directory_component() {
+            let area = TestDir::new("setup-path-ok");
+            assert_eq!(
+                code(&area.join("..").join("settings.json")).as_deref(),
+                Some("PATH_INVALID")
+            );
+        }
+
+        #[test]
+        fn the_repository_folder() {
+            assert_eq!(
+                code(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("settings.json")).as_deref(),
+                Some("PATH_INVALID")
+            );
+        }
+
+        #[test]
+        fn the_repository_folder_in_another_letter_case() {
+            let upper = env!("CARGO_MANIFEST_DIR").to_uppercase();
+            assert_eq!(
+                code(&PathBuf::from(upper).join("settings.json")).as_deref(),
+                Some("PATH_INVALID")
+            );
+        }
+
+        #[test]
+        fn the_host_agent_settings_folder() {
+            assert_eq!(
+                code(&home().join(".claude").join("settings.json")).as_deref(),
+                Some("PATH_INVALID")
+            );
+        }
+    }
+
+    mod lock {
+        use super::*;
+        use crate::test_dir::TestDir;
+
+        #[test]
+        fn a_second_lock_on_the_same_path() {
+            let area = TestDir::new("setup-lock");
+            let path = area.join("settings.json");
+            let _first = lock(&path).unwrap();
+            assert_eq!(
+                lock(&path).err().map(|e| e.code).as_deref(),
+                Some("SETUP_BUSY")
+            );
+        }
+
+        #[test]
+        fn a_lock_after_the_first_is_released() {
+            let area = TestDir::new("setup-lock");
+            let path = area.join("settings.json");
+            drop(lock(&path).unwrap());
+            assert!(lock(&path).is_ok());
+        }
+
+        #[test]
+        fn a_second_lock_through_a_dot_alias() {
+            let area = TestDir::new("setup-lock");
+            let _first = lock(&area.join("settings.json")).unwrap();
+            let alias = area.join(".").join("settings.json");
+            assert_eq!(
+                lock(&alias).err().map(|e| e.code).as_deref(),
+                Some("SETUP_BUSY")
+            );
+        }
+
+        #[test]
+        fn locks_on_different_paths() {
+            let area = TestDir::new("setup-lock");
+            let _first = lock(&area.join("a.json")).unwrap();
+            assert!(lock(&area.join("b.json")).is_ok());
+        }
+
+        #[test]
+        fn a_path_that_fails_validation() {
+            assert_eq!(
+                lock(Path::new("settings.json"))
+                    .err()
+                    .map(|e| e.code)
+                    .as_deref(),
+                Some("PATH_INVALID")
+            );
+        }
+    }
+
+    mod publish {
+        use super::*;
+        use crate::test_dir::TestDir;
+        use std::io::Write;
+
+        /// 隔離した作業フォルダーと、親の排他 handle（テストの間保持する）。
+        fn area() -> (TestDir, Vec<File>) {
+            let area = TestDir::new("setup-publish");
+            directory(&area).unwrap();
+            let parents = guard_parent(&area.join("staging.json"), false).unwrap();
+            (area, parents)
+        }
+
+        fn staged(path: &Path, bytes: &[u8]) -> StagingFile {
+            let mut file = super::super::staging(path).unwrap();
+            file.write_all(bytes).unwrap();
+            file
+        }
+
+        #[test]
+        fn a_first_publish_over_a_concurrent_destination() {
+            let (area, _parents) = area();
+            let staging = area.join("staging.json");
+            let destination = area.join("settings.json");
+            let mut source = staged(&staging, b"new settings");
+            fs::write(&destination, b"concurrent settings").unwrap();
+            let code = publish(&mut source, &destination, false).unwrap_err().code;
+            drop(source);
+            assert_eq!(code, "SETTINGS_CHANGED");
+            assert_eq!(fs::read(&destination).unwrap(), b"concurrent settings");
+            assert!(!staging.exists());
+        }
+
+        #[test]
+        fn a_first_publish_to_an_absent_destination() {
+            let (area, _parents) = area();
+            let staging = area.join("staging.json");
+            let absent = area.join("absent.json");
+            let mut source = staged(&staging, b"new settings");
+            publish(&mut source, &absent, false).unwrap();
+            drop(source);
+            assert_eq!(fs::read(absent).unwrap(), b"new settings");
+            assert!(!staging.exists());
+        }
+
+        #[test]
+        fn the_staging_name_cannot_be_swapped_while_the_handle_is_held() {
+            let (area, _parents) = area();
+            let staging = area.join("staging.json");
+            let _source = staged(&staging, b"new settings");
+            assert!(fs::rename(&staging, area.join("stolen.json")).is_err());
+        }
+
+        #[test]
+        fn an_error_after_the_destination_was_replaced() {
+            let (area, _parents) = area();
+            let destination = area.join("settings.json");
+            let path = area.join("uncertain-staging.json");
+            fs::write(&destination, b"old settings").unwrap();
+            let mut source = staged(&path, b"replacement settings");
+            let result = publish_with_rename(
+                &mut source,
+                &destination,
+                true,
+                |file, info, bytes| unsafe {
+                    assert_ne!(
+                        SetFileInformationByHandle(
+                            file.as_raw_handle(),
+                            FileRenameInfo,
+                            info,
+                            bytes
+                        ),
+                        0
+                    );
+                    (0, windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED)
+                },
+            );
+            drop(source);
+            assert_eq!(result.unwrap_err().code, "SETTINGS_SAVE_UNCERTAIN");
+            assert_eq!(fs::read(&destination).unwrap(), b"replacement settings");
+            assert!(!path.exists());
+        }
+
+        #[test]
+        fn a_confirmed_first_collision_removes_only_the_staging_file() {
+            let (area, _parents) = area();
+            let destination = area.join("settings.json");
+            let path = area.join("collision-staging.json");
+            fs::write(&destination, b"existing settings").unwrap();
+            let mut source = staged(&path, b"unpublished settings");
+            let code = publish(&mut source, &destination, false).unwrap_err().code;
+            drop(source);
+            assert_eq!(code, "SETTINGS_CHANGED");
+            assert!(!path.exists());
+            assert_eq!(fs::read(&destination).unwrap(), b"existing settings");
+        }
+
+        #[test]
+        fn a_collision_whose_staging_name_cannot_be_inspected() {
+            let (area, _parents) = area();
+            let destination = area.join("settings.json");
+            let path = area.join("unknown-staging.json");
+            fs::write(&destination, b"existing settings").unwrap();
+            let mut source = staged(&path, b"retained settings");
+            let mut inspections = 0;
+            let result = publish_with_operations(
+                &mut source,
+                &destination,
+                false,
+                |file, info, bytes| unsafe {
+                    let moved = SetFileInformationByHandle(
+                        file.as_raw_handle(),
+                        FileRenameInfo,
+                        info,
+                        bytes,
+                    );
+                    (moved, GetLastError())
+                },
+                |file| {
+                    inspections += 1;
+                    if inspections == 1 {
+                        handle_name(file)
+                    } else {
+                        None
+                    }
+                },
+            );
+            drop(source);
+            assert_eq!(result.unwrap_err().code, "SETTINGS_SAVE_UNCERTAIN");
+            assert_eq!(fs::read(&path).unwrap(), b"retained settings");
+            assert_eq!(fs::read(&destination).unwrap(), b"existing settings");
+        }
+
+        #[test]
+        fn an_already_exists_error_after_the_file_was_moved() {
+            let (area, _parents) = area();
+            let path = area.join("moved-staging.json");
+            let destination = area.join("moved-settings.json");
+            let mut source = staged(&path, b"published despite error");
+            let result = publish_with_rename(
+                &mut source,
+                &destination,
+                false,
+                |file, info, bytes| unsafe {
+                    assert_ne!(
+                        SetFileInformationByHandle(
+                            file.as_raw_handle(),
+                            FileRenameInfo,
+                            info,
+                            bytes
+                        ),
+                        0
+                    );
+                    (0, ERROR_ALREADY_EXISTS)
+                },
+            );
+            drop(source);
+            assert_eq!(result.unwrap_err().code, "SETTINGS_SAVE_UNCERTAIN");
+            assert_eq!(fs::read(destination).unwrap(), b"published despite error");
+            assert!(!path.exists());
+        }
+
+        #[test]
+        fn a_cleanup_failure_after_a_write_error() {
+            let (area, _parents) = area();
+            let path = area.join("write-failed.json");
+            let mut source = staged(&path, b"retained on cleanup failure");
+            let result = source.finish_with_dispose(Err(fail("SETTINGS_INVALID")), |_| false);
+            drop(source);
+            assert_eq!(result.unwrap_err().code, "SETTINGS_TEMP_RETAINED");
+            assert_eq!(fs::read(path).unwrap(), b"retained on cleanup failure");
+        }
+
+        #[test]
+        fn a_cleanup_failure_after_a_confirmed_collision() {
+            let (area, _parents) = area();
+            let path = area.join("collision-cleanup-failed.json");
+            let mut source = staged(&path, b"retained on cleanup failure");
+            let result = source.finish_with_dispose(Err(fail("SETTINGS_CHANGED")), |_| false);
+            drop(source);
+            assert_eq!(result.unwrap_err().code, "SETTINGS_TEMP_RETAINED");
+            assert_eq!(fs::read(path).unwrap(), b"retained on cleanup failure");
+        }
+
+        #[test]
+        fn destination_names_of_one_to_four_characters() {
+            // FILE_RENAME_INFOの終端が割当て丸めのゼロ余白に依存しないよう全4境界を通す。
+            let (area, _parents) = area();
+            for length in 1..=4 {
+                let temporary = area.join(format!("boundary-staging-{length}"));
+                let target = area.join(format!("published-{}", "x".repeat(length)));
+                fs::write(&target, b"old boundary settings").unwrap();
+                let mut file = staged(&temporary, b"new boundary settings");
+                publish(&mut file, &target, true).unwrap();
+                drop(file);
+                assert_eq!(fs::read(&target).unwrap(), b"new boundary settings");
+                assert!(!temporary.exists());
+            }
         }
     }
 }
