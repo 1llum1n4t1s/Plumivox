@@ -681,7 +681,11 @@ mod tests {
             let alias = base.join("alias");
             make_directory_link(&alias, Path::new(env!("CARGO_MANIFEST_DIR")));
             let refused = refused(&alias.join("state"));
+            // Unix のシンボリックリンクはフォルダーを指していてもファイルとして消す。
+            #[cfg(windows)]
             fs::remove_dir(&alias).unwrap();
+            #[cfg(not(windows))]
+            fs::remove_file(&alias).unwrap();
             assert!(refused);
         }
 
