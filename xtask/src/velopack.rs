@@ -1088,7 +1088,12 @@ mod tests {
         use super::*;
 
         fn new_directory(label: &str) -> PathBuf {
-            let directory = env::temp_dir().join(format!(
+            // macOS の一時フォルダーは /var → /private/var のリンクを通るため、リンクを解いた実パスを使う。
+            #[cfg(not(windows))]
+            let base = fs::canonicalize(env::temp_dir()).unwrap();
+            #[cfg(windows)]
+            let base = env::temp_dir();
+            let directory = base.join(format!(
                 "velopack-dir-{label}-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
