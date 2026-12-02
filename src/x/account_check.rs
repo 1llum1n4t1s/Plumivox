@@ -3,7 +3,7 @@
 //! 左のタブの「プロフィール」リンク（`a[data-testid=AppTabBar_Profile_Link]`）の href を、設定のユーザー名と
 //! 大文字小文字を無視して照合する。ログイン前の画面（`/login`・`/i/flow/login`・入口の `/`）へ移っていたら
 //! `SESSION_REQUIRED`、別のアカウントなら `ACCOUNT_MISMATCH`。画面の描画は遅れるので、判定できるまで期限つきで待つ。
-//! AI 向けの `nextStep` は英語の固定文で、CLI のコマンド名は書かない。
+//! AI 向けの `nextStep` は英語の固定文で、利用者が手で実行するログインのコマンドを書き、黙って諦めず利用者へ伝えるよう求める。
 
 use std::time::{Duration, Instant};
 
@@ -101,15 +101,60 @@ pub fn classify(view: &PageView, expected_user: &str) -> SessionState {
     SessionState::Pending
 }
 
-/// ログインが無い・切れたときの失敗（`nextStep` は英語の固定文）
+/// 利用者へ伝えるログインのコマンド。設定名が分かるときだけ `--account` を付ける
+/// （載せるのは設定名だけ。空白などを含むときは引用符で囲む）
+fn login_command(account: Option<&str>) -> String {
+    match account {
+        Some(name) if !name.is_empty() => {
+            let plain = name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+            if plain {
+                format!("plumivox --login --account {name}")
+            } else {
+                format!("plumivox --login --account \"{}\"", name.replace('"', ""))
+            }
+        }
+        _ => "plumivox --login".to_owned(),
+    }
+}
+
+/// AI がそのまま利用者へ伝えられる `nextStep`（英語の固定文。コマンド・手順・黙って諦めない依頼を含む）。
+/// `mismatch` は別のアカウントでログイン中のとき
+pub fn login_next_step(account: Option<&str>, mismatch: bool) -> String {
+    let command = login_command(account);
+    let action = if mismatch {
+        "sign out of the wrong X account in that window, sign in as the configured account"
+    } else {
+        "sign in to X in that window"
+    };
+    format!(
+        "The user must sign in by hand; you cannot. Tell the user to run this command on this PC: {command} . \
+         It opens Chrome: {action}, then close Chrome. After that, call this tool again. \
+         Do not give up silently: always give the user this exact command \
+         (if you are a subagent, report it to your parent agent)."
+    )
+}
+
+/// `SESSION_REQUIRED`・`ACCOUNT_MISMATCH` の `nextStep` を、設定名入りの文に置き換える。ほかの失敗は変えない
+pub fn name_login_account(error: &mut AppError, account: &str) {
+    let mismatch = match error.code.as_str() {
+        "SESSION_REQUIRED" => false,
+        "ACCOUNT_MISMATCH" => true,
+        _ => return,
+    };
+    if error.details.is_object() {
+        error.details["nextStep"] = json!(login_next_step(Some(account), mismatch));
+    }
+}
+
+/// ログインが無い・切れたときの失敗（`nextStep` は英語の固定文。設定名はサーバーが後で入れる）
 pub fn session_required() -> AppError {
     AppError::new(
         "SESSION_REQUIRED",
         "The X sign-in for this account is missing or expired.",
     )
-    .with_details(json!({
-        "nextStep": "Ask the user to run the Plumivox sign-in on this PC, then call this tool again."
-    }))
+    .with_details(json!({ "nextStep": login_next_step(None, false) }))
 }
 
 /// 別のアカウントでログインしているときの失敗
@@ -118,9 +163,7 @@ pub fn account_mismatch() -> AppError {
         "ACCOUNT_MISMATCH",
         "The browser is signed in to a different X account than the configured one. Nothing was done.",
     )
-    .with_details(json!({
-        "nextStep": "Ask the user to run the Plumivox sign-in on this PC with the configured account, then call this tool again."
-    }))
+    .with_details(json!({ "nextStep": login_next_step(None, true) }))
 }
 
 fn unexpected_screen() -> AppError {

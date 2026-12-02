@@ -643,11 +643,10 @@ impl Server {
             "userMatches": matches,
         });
         if !matches {
-            result["nextStep"] = json!(if signed_in {
-                "The browser is signed in to a different X account than the configured one. Ask the user to run the Plumivox sign-in on this PC with the configured account."
-            } else {
-                "Ask the user to run the Plumivox sign-in on this PC, then check again."
-            });
+            result["nextStep"] = json!(account_check::login_next_step(
+                Some(&selected.account),
+                signed_in
+            ));
         }
         Ok(result)
     }
@@ -754,6 +753,7 @@ fn stamp_account(result: Result<Value>, selected: &XAccount) -> Result<Value> {
             Ok(value)
         }
         Err(mut error) => {
+            account_check::name_login_account(&mut error, &selected.account);
             let details = with_field(
                 std::mem::take(&mut error.details),
                 "account",

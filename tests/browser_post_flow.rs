@@ -265,7 +265,8 @@ fn failures_before_the_click_send_nothing_and_are_not_recorded() {
         .as_str()
         .unwrap()
         .to_string();
-    assert!(step.contains("Plumivox sign-in on this PC"));
+    assert!(step.contains("plumivox --login"));
+    assert!(step.contains("Do not give up silently"));
 }
 
 #[test]

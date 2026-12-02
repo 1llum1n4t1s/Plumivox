@@ -19,7 +19,7 @@
 
 - ログイン前の画面（`/login`・`/i/flow/login`・入口）なら`SESSION_REQUIRED`。左のタブの`a[data-testid=AppTabBar_Profile_Link]`のhrefが設定のユーザー名と（大文字小文字を無視して）違えば`ACCOUNT_MISMATCH`。どちらも何も送らない。
 - 描画が遅れるので、判定できるまで最大20秒、0.5秒おきに見る。
-- `nextStep`は「本人にこのPCでPlumivoxのサインインを実行してもらう」という英語の固定文で、CLIのコマンド名は書かない。
+- `nextStep`は英語の固定文で、(1) 利用者が実行するコマンド（設定名が分かれば`plumivox --login --account <設定名>`、分からなければ`plumivox --login`。設定名以外の値は載せない）、(2) 手でサインインして Chrome を閉じ、もう一度そのツールを呼ぶこと、(3) AIはサインインできないので黙って諦めず、必ずこのコマンドを利用者へ伝えること（サブエージェントなら親へ報告）、を含む。設定名は`stamp_account`が`account_check::name_login_account`で入れる。`check_session`の`nextStep`も同じ文。
 - `check_session`は同じ確認を読み取り専用で行い、`{signedIn, userMatches}`を返す（未ログインはエラーではない）。
 
 複数アカウントの取り違え防止の全体は [security.md](../design/security.md#複数アカウントの取り違え防止) を参照する。

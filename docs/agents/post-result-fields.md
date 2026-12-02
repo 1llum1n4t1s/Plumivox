@@ -1,6 +1,6 @@
 # 投稿結果の追加欄とツール説明
 
-[投稿の成否](../design/post-error-fields.md) から分けた、エラーの追加欄と`post_tweet`の説明の詳細。冷却の`nextStep`（`post_in_progress`以外）には、シェルで`plumivox --post-guard clear`を実行して解除し、新しい呼び出しで送り直せると英語で書く（Xの拒否の理由には、送り直すとXの制限が重くなりうるという1文を添える）。他のAIが読む文言にCLIのコマンド名は書かない。
+[投稿の成否](../design/post-error-fields.md) から分けた、エラーの追加欄と`post_tweet`の説明の詳細。冷却の`nextStep`（`post_in_progress`以外）には、シェルで`plumivox --post-guard clear`を実行して解除し、新しい呼び出しで送り直せると英語で書く（Xの拒否の理由には、送り直すとXの制限が重くなりうるという1文を添える）。AIが読む文言にCLIのコマンド名を書くのは、この冷却の解除と、利用者が実行するサインイン（`plumivox --login`）の案内だけにする。
 
 ## 追加欄
 
@@ -9,7 +9,7 @@
   - `POST_UNCERTAIN`：投稿済みかもしれないので数分待ってget_my_postsで確認する。
   - `automation_suspected`・`rate_limit`・`daily_limit`・`account_locked`・`account_suspended`：Xが制限している可能性があるので本人に伝え、数分以上待って確認する。
   - それ以外：再送前に確認し、繰り返し再送しない。
-- 画像アップロード・読取り・ログインのエラーには、この`nextStep`を付けない。ログイン・本人確認のエラーの`nextStep`は、本人にこのPCでPlumivoxのサインインを実行してもらう固定文にする。
+- 画像アップロード・読取り・ログインのエラーには、この`nextStep`を付けない。ログイン・本人確認のエラーの`nextStep`は、利用者が`plumivox --login [--account 設定名]`を実行する手順と、黙って諦めず必ず利用者へ伝える依頼を含む固定文にする。
 - 冷却中・保存先が使えないときは`POST_COOLDOWN`・`POST_GUARD_UNAVAILABLE`（stage `post_guard`、postAttempted false、uploadAttempts 0）。`POST_COOLDOWN`と、拒否で冷却が始まった・延びたエラーには`cooldownReason`・`retryAfter`（RFC 3339 UTC）・`retryAfterSeconds`を付ける。
 - `POST_COOLDOWN`の`nextStep`は、`post_in_progress`なら何も送っていないこと、必要なら`retryAfter`の後に同じ内容で1回だけ呼んでよいことを伝え、Xの制限の理由なら本人に`retryAfter`を伝え、シェルで`plumivox --post-guard clear`を実行して解除し新しい呼び出しで送り直してよい（ただし送り直すとXの制限が重くなりうる）ことを伝える。`NEXT_STEP_UNCERTAIN`は`retryAfter`があれば再送をその後にするよう伝える。
 - 全応答（成功・失敗）に、選んだ`account`（設定名）と`userName`が付く（[複数アカウントの取り違え防止](account-mismatch-prevention.md)）。
