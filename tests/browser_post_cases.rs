@@ -838,6 +838,77 @@ async fn posting(h: &mut Harness) -> Result<()> {
             }
         }
     );
+    case!(
+        h,
+        "A composer that disappears after the click reports its step and page area and is not recorded",
+        {
+            for (scene, code, area, kept) in [
+                ("composer-vanish", "BROWSER_UNEXPECTED_SCREEN", "home", true),
+                (
+                    "composer-to-compose",
+                    "BROWSER_UNEXPECTED_SCREEN",
+                    "compose",
+                    false,
+                ),
+                (
+                    "composer-to-account",
+                    "HUMAN_CHECK_REQUIRED",
+                    "humanCheck",
+                    false,
+                ),
+            ] {
+                let env = one_account(h)?;
+                env.scene("alice", scene)?;
+                let mut c = env
+                    .spawn(&Opts {
+                        guard_minute_ms: Some(MINUTE_MS),
+                        ..Opts::default()
+                    })
+                    .await?;
+                let e = call_err(&c, "post_tweet", text_args("vanishing composer")).await?;
+                ensure!(
+                    e["code"] == code
+                        && e["stage"] == "browser_prepare"
+                        && e["postAttempted"] == false
+                        && e["composerStep"] == "afterClick"
+                        && e["pageArea"] == area
+                        && e["browserSession"].is_string() == kept,
+                    "Unexpected result for {scene}: {e}"
+                );
+                let fragment = if code == "HUMAN_CHECK_REQUIRED" {
+                    "human check"
+                } else {
+                    "disappeared after it was clicked"
+                };
+                ensure!(
+                    e["message"].as_str().is_some_and(|m| m.contains(fragment)),
+                    "Unexpected message for {scene}: {e}"
+                );
+                // 人間チェックの nextStep は、サーバーが設定名入りの文にする
+                ensure!(
+                    code != "HUMAN_CHECK_REQUIRED"
+                        || e["nextStep"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("--account")),
+                    "No account in nextStep for {scene}: {e}"
+                );
+                ensure!(post_clicks(&env.trace("alice")) == 0, "Clicked for {scene}");
+                if let Some(session) = e["browserSession"].as_str() {
+                    let closed = json!({"browserSession": session, "action": "close"});
+                    call_ok(&c, "browser_action", closed).await?;
+                    eventually("the kept tab to be closed", || {
+                        has_method(&env.trace("alice"), "Browser.close")
+                    })
+                    .await?;
+                }
+                // 記録されない（冷却が付かない）ので、次の投稿は送れる
+                env.scene("alice", "post-ok")?;
+                let v = call_ok(&c, "post_tweet", text_args("recovered post")).await?;
+                ensure!(v["tweetId"].is_string(), "No post after {scene}: {v}");
+                close(&mut c).await?;
+            }
+        }
+    );
     let long = Opts {
         guard_minute_ms: Some(LONG_MINUTE_MS),
         ..Opts::default()

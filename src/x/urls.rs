@@ -126,6 +126,38 @@ pub fn is_forbidden_path(path: &str) -> bool {
         })
 }
 
+/// 画面の区分の固定語（診断用。生のパス・ホストは出さない）。
+/// `home`・`compose`・`humanCheck`（`/account/access`）・`account`・`flow`・`premium`・`otherForbidden`・`otherAllowed`・`otherHost`
+pub fn page_area(host: &str, path: &str) -> &'static str {
+    if !is_x_host(host) {
+        return "otherHost";
+    }
+    let lower = path.to_lowercase();
+    let under = |root: &str| {
+        lower
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    if under("/home") {
+        "home"
+    } else if lower.starts_with("/compose") {
+        "compose"
+    } else if under("/account/access") {
+        // 人間チェック（captcha 等）を求める画面
+        "humanCheck"
+    } else if under("/account") {
+        "account"
+    } else if lower.starts_with("/i/flow") {
+        "flow"
+    } else if lower.starts_with("/i/premium") {
+        "premium"
+    } else if is_forbidden_path(path) {
+        "otherForbidden"
+    } else {
+        "otherAllowed"
+    }
+}
+
 /// 汎用操作で開いてよい場所か（ホストが `x.com` で、禁止パスでない）
 pub fn is_allowed_destination(host: &str, path: &str) -> bool {
     is_x_host(host) && !is_forbidden_path(path)
@@ -134,6 +166,26 @@ pub fn is_allowed_destination(host: &str, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_area_is_a_fixed_word_without_the_raw_path() {
+        for (host, path, area) in [
+            ("x.com", "/home", "home"),
+            ("x.com", "/Home/", "home"),
+            ("x.com", "/compose/post", "compose"),
+            ("x.com", "/account/access", "humanCheck"),
+            ("x.com", "/account/access/x", "humanCheck"),
+            ("x.com", "/account/switch", "account"),
+            ("x.com", "/i/flow/login", "flow"),
+            ("x.com", "/i/premium_sign_up", "premium"),
+            ("x.com", "/settings/account", "otherForbidden"),
+            ("x.com", "/alice/status/1", "otherAllowed"),
+            ("x.com", "/accounting_firm", "otherAllowed"),
+            ("example.com", "/home", "otherHost"),
+        ] {
+            assert_eq!(page_area(host, path), area, "{host}{path}");
+        }
+    }
 
     #[test]
     fn surfaces_that_can_send_are_forbidden_paths() {

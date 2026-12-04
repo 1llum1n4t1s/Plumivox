@@ -51,6 +51,8 @@
 //   クリック前の最終確認で覆いが出る）。呼び出しの間に作るファイル: `<user-data-dir>/fake-switch-account.txt`
 //   （できた後、プロフィールのリンクが別のアカウントになる）、`<user-data-dir>/fake-extra-attachments.txt`（数だけ、
 //   画面に勝手に付いた添付を足す）
+// - 投稿欄が消える場面（クリック後に投稿欄と投稿ボタンが画面から消える）: `composer-vanish`（`/home` のまま）、
+//   `composer-to-compose`（`/compose/post` へ移る）、`composer-to-account`（`/account/access` へ移る）
 // - アカウントの取り違えの場面: `account-menu`（ホームに、アカウントの切り替えのボタン・切り替え先のメニュー項目・
 //   `/account/switch` と `/logout` へのリンクを足す）、`switch-after-typing`（投稿欄に文字が入った後、プロフィールのリンクが
 //   別のアカウントになる）、`post-other-author`（CreateTweet の応答の投稿者が別のアカウント）
@@ -113,6 +115,8 @@ struct PageModel {
     path: String,
     composer: String,
     focused: bool,
+    /// `composer-vanish`・`composer-to-compose`・`composer-to-account`: 投稿欄のクリックの後で、投稿欄と投稿ボタンが画面から消えた
+    composer_gone: bool,
     attachments: usize,
     /// 画像を選んだ後に、`page_view` を返した回数（`sheet-after-upload` が、添付の完了の確認より後に覆いを出す基準）
     views_since_upload: std::cell::Cell<u32>,
@@ -791,6 +795,20 @@ fn handle_command(
                 let y = params["y"].as_f64().unwrap_or(-1.0);
                 if inside(COMPOSER_RECT, x, y) {
                     state.page.focused = true;
+                    // クリックの後に投稿欄が消える場面（`/home` のまま・`/compose/post`・`/account/access` へ移る）
+                    let moved = if state.has("composer-to-compose") {
+                        Some("/compose/post")
+                    } else if state.has("composer-to-account") {
+                        Some("/account/access")
+                    } else {
+                        None
+                    };
+                    if let Some(path) = moved {
+                        state.page.path = path.to_string();
+                    }
+                    if moved.is_some() || state.has("composer-vanish") {
+                        state.page.composer_gone = true;
+                    }
                 }
                 if dialog_shown(&state) && inside(DIALOG_DISMISS_RECT, x, y) {
                     state.page.dialog_dismissed = true;
@@ -993,7 +1011,9 @@ fn page_view(state: &State) -> Value {
         composer["valueLength"] = json!(page.composer.chars().count());
         composer["focused"] = json!(page.focused);
         composer["inComposer"] = json!(true);
-        candidates.push(composer);
+        if !page.composer_gone {
+            candidates.push(composer);
+        }
         let mut button = element(2, "button", "tweetButtonInline", "button", POST_BUTTON_RECT);
         button["inComposer"] = json!(true);
         button["disabled"] = json!(page.composer.trim().is_empty());
@@ -1034,7 +1054,7 @@ fn page_view(state: &State) -> Value {
             button["hit"] = json!(false);
             button["coveredBy"] = json!({ "tag": "div", "testid": "BottomBar", "role": "" });
         }
-        if !state.has("button-offscreen") || page.scrolled {
+        if (!state.has("button-offscreen") || page.scrolled) && !page.composer_gone {
             candidates.push(button);
         }
         if page.attachments > 0 {

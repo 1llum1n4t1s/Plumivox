@@ -20,6 +20,7 @@ use crate::browser::BrowserError;
 use crate::browser::cancel::CancelSignal;
 use crate::browser::cdp::DEFAULT_TIMEOUT;
 use crate::browser::host::{BrowserHost, Purpose};
+use crate::browser::human;
 use crate::browser::network::{
     NetworkObserver, Observation, RequestKind, UPLOAD_FINALIZE, UPLOAD_INIT,
 };
@@ -542,6 +543,8 @@ pub fn submit(
     let before_click = |e: AppError| tag_prepare(e, stage, uploads);
     let point = (|| -> Result<Point, AppError> {
         cancel.check()?;
+        // 入力や添付の直後に押さない。少し待ってから画面を確かめる
+        human::pause(cancel, 500, 1500)?;
         // 候補が開いたままなら、Escape を1回だけ送る（ループにしない）
         close_typeahead(page, cancel)?;
         // クリックの直前に、どの経路でも添付の枚数が画像の数と等しいことを確かめる
@@ -552,7 +555,9 @@ pub fn submit(
         })?;
         let point = select_post_button(&view)?;
         page.prepare_for_input(cancel)?;
-        page.hover_at(point.x, point.y, cancel)?;
+        // 投稿ボタンまでマウスを複数段で動かし、少し置く。押す点は、中心で押せると確かめた点のまま
+        human::move_to(page, point, cancel)?;
+        human::pause(cancel, 150, 450)?;
         cancel.check()?;
         Ok(point)
     })()
@@ -746,11 +751,18 @@ fn composer_query() -> Query {
 /// 投稿欄が現れるまで待つ（覆いが出たらその時点で止める）
 fn wait_for_composer(page: &CdpPage, cancel: &CancelSignal) -> Result<PageView, AppError> {
     let deadline = Instant::now() + COMPOSER_WAIT;
+    let mut settled = false;
     loop {
         let view = collect(page, cancel)?;
         reject_overlay(&view)?;
         if !find(&view.candidates, &composer_query()).is_empty() {
-            return Ok(view);
+            if settled {
+                return Ok(view);
+            }
+            // 読み込みの直後に操作しない。少し待ってから画面を取り直す（待つ間に配置が変わっても、取り直した画面で操作する）
+            settled = true;
+            human::pause(cancel, 800, 2000)?;
+            continue;
         }
         if Instant::now() >= deadline {
             return Err(unexpected(
@@ -778,25 +790,91 @@ fn type_text(
             "The post composer is not empty. Nothing was sent.",
         ));
     }
-    let point = clickable_point(composer)?;
+    // 押せることは中心点で確かめる。実際に押すのは、欄の中のランダムな点（人の操作に近づける）
+    let center = clickable_point(composer)?;
+    let point = human::random_point(&composer.rect, center);
+    human::pause(cancel, 300, 900)?;
     page.prepare_for_input(cancel)?;
-    page.click_at(point.x, point.y, cancel)?;
-    let focused = collect(page, cancel)?;
-    let composer = select_one(&focused.candidates, &composer_query())?;
-    if !composer.focused {
-        return Err(unexpected(
-            "The post composer could not be focused. Nothing was sent.",
-        ));
-    }
-    page.insert_text(text, cancel)?;
+    human::click(page, point, cancel)?;
+    // クリック直後は画面が一瞬乱れることがある。投稿欄が1つあり focused になるまで待つ（覆いは待たずに止める）
+    poll_view(page, cancel, SETTLE_BEFORE_CLICK, |view| {
+        composer_step_check(view, COMPOSER_STEP_AFTER_CLICK, |composer| {
+            if composer.focused {
+                Ok(())
+            } else {
+                Err(unexpected(
+                    "The post composer could not be focused. Nothing was sent.",
+                ))
+            }
+        })
+    })?;
+    human::pause(cancel, 300, 800)?;
+    // 1 文字ずつに近い入力（文字ごとにランダムな間隔。合計の上限あり）。本文の照合は入力の後に必ず行う
+    human::type_text(page, text, cancel)?;
+    human::pause(cancel, 250, 700)?;
     // 本文が #… や @… で終わると、候補（typeahead）と、外側クリック用の透明な全画面の要素が開き、投稿ボタンを覆う。
     // Escape を1回送って閉じる（/home のインライン欄では、本文も作成欄も変わらないことを本物の X で観測した）。
     // その後の本文の照合が、本文が変わっていないことを確かめる
     press_escape(page, cancel)?;
     poll_view(page, cancel, SETTLE_BEFORE_CLICK, |view| {
-        check_composer_text(view, text)
+        composer_step_check(view, COMPOSER_STEP_AFTER_TYPING, |composer| {
+            if composer_matches(composer, text) {
+                Ok(())
+            } else {
+                Err(unexpected(
+                    "The text in the post composer did not match what was typed. Nothing was sent.",
+                ))
+            }
+        })
     })
     .map(|_| ())
+}
+
+/// 投稿欄の入力の段階の固定語（エラーの `composerStep`）
+const COMPOSER_STEP_AFTER_CLICK: &str = "afterClick";
+const COMPOSER_STEP_AFTER_TYPING: &str = "afterTyping";
+
+/// 投稿欄を1つに絞って `check` に渡す。失敗には、段階の固定語（`composerStep`）と、画面の区分（`pageArea`。生のパスは出さない）を足す。
+/// 投稿欄が消えていたら、その段階に合わせた固有の文面にする
+fn composer_step_check(
+    view: &PageView,
+    step: &'static str,
+    check: impl FnOnce(&Candidate) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    let result = match select_one(&view.candidates, &composer_query()) {
+        Ok(composer) => check(composer),
+        Err(SelectError::NotFound) => Err(unexpected(if step == COMPOSER_STEP_AFTER_CLICK {
+            "The post composer disappeared after it was clicked. Nothing was sent."
+        } else {
+            "The post composer disappeared after the text was typed. Nothing was sent."
+        })),
+        Err(e) => Err(e.into()),
+    };
+    let area = urls::page_area(&view.page.host, &view.page.path);
+    result.map_err(|error| {
+        // X が人間チェックの画面へ移したときは、汎用の想定外の画面ではなく固有の失敗にする（タブは残さない）
+        let mut error = if area == "humanCheck" {
+            human_check_required()
+        } else {
+            error
+        };
+        if !error.details.is_object() {
+            error.details = json!({});
+        }
+        error.details["composerStep"] = json!(step);
+        error.details["pageArea"] = json!(area);
+        error
+    })
+}
+
+/// X が人間チェック（`/account/access`）を求めている。何も送っていない（準備段階の失敗なので記録も冷却もしない）。
+/// 解くのは本人だけで、自動操作で通さない
+fn human_check_required() -> AppError {
+    AppError::new(
+        "HUMAN_CHECK_REQUIRED",
+        "X is asking for a human check on this account. Nothing was sent.",
+    )
+    .with_details(json!({ "nextStep": account_check::human_check_next_step(None) }))
 }
 
 /// 照合用に正規化する（NFC・改行コード・前後の空白）

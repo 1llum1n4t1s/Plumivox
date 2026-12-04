@@ -7,6 +7,7 @@ pub mod cancel;
 pub mod cdp;
 pub mod chrome;
 pub mod host;
+pub mod human;
 pub mod launcher;
 pub mod network;
 pub mod page;

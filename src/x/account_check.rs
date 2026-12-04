@@ -136,15 +136,28 @@ pub fn login_next_step(account: Option<&str>, mismatch: bool) -> String {
     )
 }
 
-/// `SESSION_REQUIRED`・`ACCOUNT_MISMATCH` の `nextStep` を、設定名入りの文に置き換える。ほかの失敗は変えない
+/// 人間チェック（`HUMAN_CHECK_REQUIRED`）の `nextStep`（英語の固定文）。解くのは本人だけで、通り抜けようとさせない
+pub fn human_check_next_step(account: Option<&str>) -> String {
+    let command = login_command(account);
+    format!(
+        "The user must solve the human check by hand; you cannot, and you must not try to get past it. \
+         Tell the user to run this command on this PC: {command} . \
+         It opens Chrome: solve the check in that window, then close Chrome. After that, call this tool again. \
+         Do not give up silently: always give the user this exact command \
+         (if you are a subagent, report it to your parent agent)."
+    )
+}
+
+/// `SESSION_REQUIRED`・`ACCOUNT_MISMATCH`・`HUMAN_CHECK_REQUIRED` の `nextStep` を、設定名入りの文に置き換える。ほかの失敗は変えない
 pub fn name_login_account(error: &mut AppError, account: &str) {
-    let mismatch = match error.code.as_str() {
-        "SESSION_REQUIRED" => false,
-        "ACCOUNT_MISMATCH" => true,
+    let next_step = match error.code.as_str() {
+        "SESSION_REQUIRED" => login_next_step(Some(account), false),
+        "ACCOUNT_MISMATCH" => login_next_step(Some(account), true),
+        "HUMAN_CHECK_REQUIRED" => human_check_next_step(Some(account)),
         _ => return,
     };
     if error.details.is_object() {
-        error.details["nextStep"] = json!(login_next_step(Some(account), mismatch));
+        error.details["nextStep"] = json!(next_step);
     }
 }
 

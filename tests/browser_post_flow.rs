@@ -150,10 +150,16 @@ fn a_successful_post_clicks_once_and_reports_the_id() {
     assert_eq!(value["weightedLength"], TEXT.len());
     assert!(scene.run.record);
     assert_eq!(scene.post_clicks(), 1);
-    // 本文は Input.insertText で入れる（スクリプトへ埋め込まない）
+    // 本文は Input.insertText で 1 文字ずつ入れる（スクリプトへ埋め込まない）。つなげると本文と同じ
     let typed = calls(&scene.trace, "Input.insertText");
-    assert_eq!(typed.len(), 1);
-    assert_eq!(typed[0]["params"]["text"], TEXT);
+    assert_eq!(typed.len(), TEXT.chars().count());
+    let joined: String = typed
+        .iter()
+        .map(|c| c["params"]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(joined, TEXT);
+    // マウスは投稿欄・投稿ボタンのそれぞれへ複数段で動かしてから押す
+    assert!(calls(&scene.trace, "Input.dispatchMouseEvent").len() > 2 * 8);
     // 移動はホームへの1回だけ（クリックの後に移動・再読込しない）
     assert_eq!(calls(&scene.trace, "Page.navigate").len(), 1);
     assert!(calls(&scene.trace, "Page.reload").is_empty());
@@ -270,6 +276,48 @@ fn failures_before_the_click_send_nothing_and_are_not_recorded() {
 }
 
 #[test]
+fn a_composer_that_disappears_after_the_click_reports_its_step_and_page_area() {
+    for (scenario, code, area, kept) in [
+        ("composer-vanish", "BROWSER_UNEXPECTED_SCREEN", "home", true),
+        (
+            "composer-to-compose",
+            "BROWSER_UNEXPECTED_SCREEN",
+            "compose",
+            false,
+        ),
+        (
+            "composer-to-account",
+            "HUMAN_CHECK_REQUIRED",
+            "humanCheck",
+            false,
+        ),
+    ] {
+        let scene = run_scene(scenario);
+        let error = scene.error();
+        assert_eq!(error.code, code, "{scenario}");
+        assert_eq!(error.details["composerStep"], "afterClick", "{scenario}");
+        assert_eq!(error.details["pageArea"], area, "{scenario}");
+        assert_eq!(error.details["postAttempted"], false, "{scenario}");
+        assert_eq!(error.details["stage"], "browser_prepare", "{scenario}");
+        let expected = if code == "HUMAN_CHECK_REQUIRED" {
+            "human check"
+        } else {
+            "disappeared after it was clicked"
+        };
+        assert!(error.message.contains(expected), "{scenario}");
+        assert!(error.details["nextStep"].is_string() == (code == "HUMAN_CHECK_REQUIRED"));
+        assert!(!scene.run.record, "{scenario}");
+        // タブを残すのは、許可された場所（/home）のままのときだけ
+        assert_eq!(scene.run.kept.is_some(), kept, "{scenario}");
+        assert_eq!(scene.post_clicks(), 0, "{scenario}");
+        assert!(
+            calls(&scene.trace, "Input.insertText").is_empty(),
+            "{scenario}"
+        );
+    }
+}
+
+#[test]
 fn an_account_switch_after_typing_stops_at_the_final_check_without_a_click() {
     let scene = run_scene("switch-after-typing");
     let error = scene.error();
@@ -280,7 +328,10 @@ fn an_account_switch_after_typing_stops_at_the_final_check_without_a_click() {
     assert!(!scene.run.record);
     assert_eq!(scene.post_clicks(), 0);
     // 入力までは進んでいる（クリック直前の照合で止まった）
-    assert_eq!(calls(&scene.trace, "Input.insertText").len(), 1);
+    assert_eq!(
+        calls(&scene.trace, "Input.insertText").len(),
+        TEXT.chars().count()
+    );
 }
 
 #[test]
