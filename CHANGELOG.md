@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.1.7 - 2026-12-06
+
 ### 変更
 
 - アプリアイコン（`assets/icon/plumivox.png`・`plumivox.ico`）を追加し、Windows の `plumivox.exe` に埋め込みました（`build.rs`）。Setup（Velopack）の梱包（`vpk pack --icon`）にも同じアイコンを使います。
