@@ -106,7 +106,11 @@ pub fn type_text(page: &CdpPage, text: &str, cancel: &CancelSignal) -> Result<()
     let chunks = chunks(text);
     let deadline = Instant::now() + scaled(TYPING_BUDGET);
     for (i, chunk) in chunks.iter().enumerate() {
-        page.insert_text(chunk, cancel)?;
+        if is_newline(chunk) {
+            page.press_enter(cancel)?;
+        } else {
+            page.insert_text(chunk, cancel)?;
+        }
         let left = chunks.len() - i - 1;
         if left > 0 {
             cancel.sleep(typing_delay(
@@ -116,6 +120,12 @@ pub fn type_text(page: &CdpPage, text: &str, cancel: &CancelSignal) -> Result<()
         }
     }
     Ok(())
+}
+
+/// 改行の単位か。改行は `Input.insertText` で入れると X の編集欄（Draft.js）でカーソルが先頭へ戻り、
+/// 以降の段落が逆順に積まれるため、Enter キーで入れる
+pub fn is_newline(chunk: &str) -> bool {
+    matches!(chunk, "\n" | "\r\n" | "\r")
 }
 
 /// 次の文字までの間隔。残り時間を残りの文字数で割った値を超えず、平均は `TYPING_MEAN_MS`
@@ -171,7 +181,15 @@ fn is_extender(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::chunks;
+    use super::{chunks, is_newline};
+
+    #[test]
+    fn only_line_breaks_are_sent_as_enter() {
+        let parts = chunks("a\n\nb 👇\r\nhttps://x.example\n#t");
+        let newlines: Vec<_> = parts.iter().filter(|p| is_newline(p)).collect();
+        assert_eq!(newlines, vec![&"\n", &"\n", &"\r\n", &"\n"]);
+        assert!(!is_newline("👇") && !is_newline("a"));
+    }
 
     #[test]
     fn chunks_keep_sequences_whole_and_rejoin_to_the_original() {

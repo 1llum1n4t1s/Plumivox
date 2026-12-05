@@ -308,6 +308,24 @@ impl CdpPage {
         .map(|_| ())
     }
 
+    /// Enter を 1 回押す（投稿欄の改行用。`Input.insertText` の改行は X の編集欄でカーソルが先頭へ戻るため、キー入力で送る）
+    pub fn press_enter(&self, cancel: &CancelSignal) -> Result<()> {
+        for kind in ["keyDown", "keyUp"] {
+            let mut params = json!({
+                "type": kind,
+                "key": "Enter",
+                "code": "Enter",
+                "windowsVirtualKeyCode": 13,
+                "nativeVirtualKeyCode": 13,
+            });
+            if kind == "keyDown" {
+                params["text"] = json!("\r");
+            }
+            self.send("Input.dispatchKeyEvent", Some(params), DEFAULT_TIMEOUT, cancel)?;
+        }
+        Ok(())
+    }
+
     /// 特殊キーを 1 回押す（Delete / Escape など）
     pub fn press_key(
         &self,
