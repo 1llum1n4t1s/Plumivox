@@ -386,6 +386,14 @@ pub(crate) fn pack(options: &PackOptions) -> Result {
             ),
         ]);
     }
+    // Setup と Velopack の更新ツールに同じアイコンを使う。
+    arguments.extend([
+        "--icon".to_string(),
+        root()
+            .join("assets/icon/plumivox.ico")
+            .display()
+            .to_string(),
+    ]);
     // vpk とその子の一時ファイルを、梱包専用のフォルダーに閉じる。
     let status = quiet(
         Command::new("vpk")
