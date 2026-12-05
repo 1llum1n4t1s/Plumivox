@@ -321,7 +321,12 @@ impl CdpPage {
             if kind == "keyDown" {
                 params["text"] = json!("\r");
             }
-            self.send("Input.dispatchKeyEvent", Some(params), DEFAULT_TIMEOUT, cancel)?;
+            self.send(
+                "Input.dispatchKeyEvent",
+                Some(params),
+                DEFAULT_TIMEOUT,
+                cancel,
+            )?;
         }
         Ok(())
     }
