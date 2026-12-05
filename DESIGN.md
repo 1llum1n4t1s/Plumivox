@@ -8,7 +8,7 @@ Plumivoxは、利用者のPCにある専用プロファイルのGoogle Chromeを
 
 ## 主要コンポーネント
 
-`server.rs`（MCP・ツール検証・全応答のアカウント表示）、`config.rs`（設定の再読込み・アカウント選択・重複検出）、`storage.rs`（状態ルートと本人限定の保存の作法）、`browser/`（CDP・Chromeの起動と寿命・プロファイルの排他・ページ内スクリプト・要素選択・通信の観測）、`x/`（URL・本人確認・投稿・結果判定・読み取り・cursor・AIの汎用操作）、`login_cli.rs`（`--login`）、`api_rejection.rs`（Xの拒否の分類と伏字）、`rejection_log.rs`（拒否文面の任意記録）、`post_guard*.rs`（投稿の冷却）、`setup*.rs`（初期設定）、`app_update*`・`connect.rs`（Setup）、`xtask/`（ビルド・検査）。一覧は [architecture.md](docs/design/architecture.md)、検証は [testing.md](docs/design/testing.md)、配布CIと依存更新は [release-process.md](docs/design/release-process.md)。
+`server.rs`（MCP・ツール検証・全応答のアカウント表示）、`config.rs`（設定の再読込み・アカウント選択・重複検出）、`storage.rs`（状態ルートと本人限定の保存の作法）、`browser/`（CDP・Chromeの起動と寿命・プロファイルの排他・ページ内スクリプト・要素選択・通信の観測）、`x/`（URL・本人確認・投稿・結果判定・読み取り・cursor・AIの汎用操作）、`login_cli.rs`（`--login`）、`api_rejection.rs`（Xの拒否の分類と伏字）、`rejection_log.rs`（拒否文面の任意記録）、`post_guard*.rs`（投稿の冷却）、`setup*.rs`（初期設定）、`app_update*`・`connect.rs`（Setup）、`xtask/`（ビルド・検査）。一覧は [architecture.md](docs/design/architecture.md)、検証は [testing.md](docs/design/testing.md)（偽Chromeの場面は [fake-chrome-scenarios.md](docs/design/fake-chrome-scenarios.md)、Setupの隔離検証は [velopack-isolated-test.md](docs/design/velopack-isolated-test.md)）、配布CIと依存更新は [release-process.md](docs/design/release-process.md)。
 
 ## 初期設定とアカウント設定
 

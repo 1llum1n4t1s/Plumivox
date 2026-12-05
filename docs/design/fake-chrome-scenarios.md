@@ -1,0 +1,13 @@
+# 偽Chromeの場面一覧
+
+[fake-chrome-scenarios.md](../agents/fake-chrome-scenarios.md) から分けた、偽Chrome（`plumivox-fake-chrome`）の場面名の一覧。
+
+`handle_command`の分岐に足して増やす。
+
+- 投稿：`post-ok`・`post-226`・`post-344`・`post-429`・`post-5xx`・`post-noresponse`・`post-norequest`・`post-no-id`・`post-toast-only`・`post-hold`
+- ログインと本人確認：`login-wall`・`account-mismatch`・`login-flow`・`login-closed`
+- 画像：`upload-fail`・`upload-429`・`upload-226`
+- 投稿欄が消える：`composer-vanish`（`/home`のまま）・`composer-to-compose`（`/compose/post`へ移る）・`composer-to-account`（`/account/access`へ移る）。いずれも`composerStep:afterClick`・`pageArea`・`postAttempted:false`で記録されず、`browserSession`が返るのは`/home`のときだけ。`composer-to-account`の`code`は`HUMAN_CHECK_REQUIRED`（`pageArea:humanCheck`）、ほかは`BROWSER_UNEXPECTED_SCREEN`
+- 覆い：`boost-sheet`・`unexpected-dialog`・`dialog-once`・`sheet-after-upload`
+- 読み取り：`read-zero`・`read-promoted`・`read-429`・`read-silent`・`read-rate-screen`・`detail-missing`・`following-stale`
+- Chrome自体：`no-debug-port`・`slow-release`・`closing`

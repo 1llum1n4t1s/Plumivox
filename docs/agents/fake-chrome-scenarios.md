@@ -18,15 +18,7 @@
 
 ## 偽Chromeの場面
 
-`handle_command`の分岐に足して増やす。
-
-- 投稿：`post-ok`・`post-226`・`post-344`・`post-429`・`post-5xx`・`post-noresponse`・`post-norequest`・`post-no-id`・`post-toast-only`・`post-hold`
-- ログインと本人確認：`login-wall`・`account-mismatch`・`login-flow`・`login-closed`
-- 画像：`upload-fail`・`upload-429`・`upload-226`
-- 投稿欄が消える：`composer-vanish`（`/home`のまま）・`composer-to-compose`（`/compose/post`へ移る）・`composer-to-account`（`/account/access`へ移る）。いずれも`composerStep:afterClick`・`pageArea`・`postAttempted:false`で記録されず、`browserSession`が返るのは`/home`のときだけ。`composer-to-account`の`code`は`HUMAN_CHECK_REQUIRED`（`pageArea:humanCheck`）、ほかは`BROWSER_UNEXPECTED_SCREEN`
-- 覆い：`boost-sheet`・`unexpected-dialog`・`dialog-once`・`sheet-after-upload`
-- 読み取り：`read-zero`・`read-promoted`・`read-429`・`read-silent`・`read-rate-screen`・`detail-missing`・`following-stale`
-- Chrome自体：`no-debug-port`・`slow-release`・`closing`
+場面は`handle_command`の分岐に足して増やす。一覧（投稿・ログイン・画像・投稿欄の消失・覆い・読み取り・Chrome自体）は [fake-chrome-scenarios.md](../design/fake-chrome-scenarios.md) を参照する。
 
 ## 検証項目
 
@@ -35,5 +27,5 @@
 - **汎用操作**：禁止リストがすべて拒否される。`browser_snapshot`に投稿本文・passwordの値・クエリ文字列が出ない。セッションの寿命と`submitRef`の再開条件。
 - **複数アカウント**（`browser_account_cases.rs`）：同じユーザー名の設定名の拒否（`ACCOUNT_DUPLICATE`と`list_accounts`の`warnings`）、応答の`account`・`userName`、設定が書き換わった後のセッションの拒否、アカウント省略時の接続先。
 - **拒否記録**：無効・期限切れなら記録しない。有効なときの伏字、`schema:2`・`xCodes`・上限、`accountKey`が無いこと。
-- **人らしい入力**：偽Chromeは`Input.insertText`を1文字ずつ受けて投稿欄へ足し、`mouseMoved`を複数段で受ける（待ちは試験用ビルドが既定0。`PLUMIVOX_HUMAN_PACE_PERCENT`）。`browser_post_flow`が、1文字ごとの呼び出しをつなぐと本文と同じこと・投稿欄と投稿ボタンへ複数段で動くことを確かめる。絵文字などの分け方は`src/browser/human.rs`の単体試験。
+- **人らしい入力**：偽Chromeは`Input.insertText`を1文字ずつ受けて投稿欄へ足し、`mouseMoved`を複数段で受ける。`browser_post_flow`が、1文字ごとの呼び出しをつなぐと本文と同じこと・投稿欄と投稿ボタンへ複数段で動くことを確かめる。絵文字などの分け方は`src/browser/human.rs`の単体試験。
 - **試験用の切替**：冷却の時間は`test-fixture`ビルドだけの`PLUMIVOX_POST_GUARD_TEST`（整数は「1分の代わりにするms」）で縮める。本番ビルドは読まない。
