@@ -4,15 +4,15 @@
 
 ## 目的と境界
 
-Plumivoxは、利用者のPCにある専用プロファイルのGoogle Chromeを、Rustから Chrome DevTools Protocol（CDP）で操作して、Xへの投稿と、投稿・検索・フォロー中タイムラインの読み取りを提供するローカルMCPサーバーである。Rust製のネイティブ実行ファイルをstdioで起動し（Windowsは Setup で導入した実行ファイル、macOSと従来の利用者はCodexプラグインの同梱実行ファイル）、Xの資格情報・TOTP・Cookieは持たない。ログインは利用者が専用プロファイルのChromeで手で行う。サードパーティのAPI（twitterapi.io）とVPSの管理プロキシは、Plumivoxは使わなくなった。詳細は [overview.md](docs/design/overview.md)。
+Plumivoxは、利用者のPCにある専用プロファイルのGoogle Chromeを、Rustから Chrome DevTools Protocol（CDP）で操作して、Xへの投稿と、投稿・検索・フォロー中タイムラインの読み取りを提供するローカルMCPサーバーである。Rust製のネイティブ実行ファイルをstdioで起動し（Windowsは Setup で導入した実行ファイル、macOSと従来の利用者はCodexプラグインの同梱実行ファイル）、Xの資格情報・TOTP・Cookieは持たない。ログインは利用者が専用プロファイルのChromeで手で行う。サードパーティのAPIとVPSのプロキシは使わない。詳細は [overview.md](docs/design/overview.md)。
 
 ## 主要コンポーネント
 
-`server.rs`（MCP・ツール検証・全応答のアカウント表示）、`config.rs`（設定の再読込み・アカウント選択・重複検出）、`storage.rs`（状態ルートと本人限定の保存の作法）、`browser/`（CDP・Chromeの起動と寿命・プロファイルの排他・ページ内スクリプト・要素選択・通信の観測）、`x/`（URL・本人確認・投稿・結果判定・読み取り・cursor・AIの汎用操作）、`login_cli.rs`（`--login`）、`api_rejection.rs`（Xの拒否の分類と伏字）、`rejection_log.rs`（拒否文面の任意記録）、`post_guard*.rs`（投稿の冷却）、`setup*.rs`（初期設定）、`app_update*`・`connect.rs`（Setup）、`xtask/`（ビルド・検査）。一覧は [architecture.md](docs/design/architecture.md)、検証は [testing.md](docs/design/testing.md)（偽Chromeの場面は [fake-chrome-scenarios.md](docs/design/fake-chrome-scenarios.md)、Setupの隔離検証は [velopack-isolated-test.md](docs/design/velopack-isolated-test.md)）、配布CIと依存更新は [release-process.md](docs/design/release-process.md)。
+`server.rs`（MCP・ツール検証）、`config.rs`（設定・アカウント選択）、`storage.rs`（保存の作法）、`browser/`（CDP・Chromeの起動と排他・通信の観測）、`x/`（本人確認・投稿・結果判定・読み取り）、`post_guard*.rs`（投稿の冷却）、`setup*.rs`・`app_update*`（初期設定・Setup）、`xtask/`（ビルド・検査）など。一覧は [architecture.md](docs/design/architecture.md)、検証は [testing.md](docs/design/testing.md)（偽Chromeの場面は [fake-chrome-scenarios.md](docs/design/fake-chrome-scenarios.md)、Setupの隔離検証は [velopack-isolated-test.md](docs/design/velopack-isolated-test.md)）、配布CIと依存更新は [release-process.md](docs/design/release-process.md)。
 
 ## 初期設定とアカウント設定
 
-設定ファイルは環境変数、明示パス、既存の`secrets.json`、標準保存先の順に選び、起動後は別ファイルへ切り替えない。アカウントは`x_accounts`（アカウントの設定名ごとのXユーザー名と既定アカウント）に持ち、`x_accounts`が無いときだけ旧`twitterapi_io`節のユーザー名と既定アカウントを読む（旧節の秘密値は読まず、消さない）。`--setup`は設定名・既定・Xユーザー名を保存し、専用プロファイルのフォルダーを作り、`--login`で利用者のログインへ進む。既存値を上書きせず、同じユーザー名・設定名の重複を拒否する。詳細は [configuration.md](docs/design/configuration.md)。
+設定ファイルは起動時に選び、別ファイルへ切り替えない。アカウントは`x_accounts`（設定名ごとのXユーザー名と既定）に持ち、無いときだけ旧`twitterapi_io`節のユーザー名を読む（秘密値は読まない）。`--setup`は設定名・既定・Xユーザー名を保存して専用プロファイルを作り、`--login`へ進む。既存値を上書きせず、重複を拒否する。詳細は [configuration.md](docs/design/configuration.md)。
 
 ## ブラウザ操作
 
