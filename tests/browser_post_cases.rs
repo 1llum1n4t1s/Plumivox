@@ -1076,6 +1076,81 @@ async fn image_upload(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
+    case!(
+        h,
+        "Unrelated queued network events do not hide the upload requests",
+        {
+            // upload の前に、無関係な要求のイベントが 15000 件溜まる。1 周 1 件の処理では上限までに upload へ届かない
+            let env = one_account(h)?;
+            env.scene("alice", "network-noise")?;
+            let mut c = env
+                .spawn(&Opts {
+                    upload_wait_ms: Some("5000"),
+                    ..Opts::default()
+                })
+                .await?;
+            let v = call_ok(
+                &c,
+                "post_tweet",
+                json!({"text":"noisy network","images":[path_str(&env.png)]}),
+            )
+            .await?;
+            ensure!(v["tweetId"].is_string(), "No post ID: {v}");
+            ensure!(
+                post_clicks(&env.trace("alice")) == 1,
+                "Unexpected click count"
+            );
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "An attachment without any upload request fails early without a click",
+        {
+            let env = one_account(h)?;
+            env.scene("alice", "upload-unobserved")?;
+            let mut c = env
+                .spawn(&Opts {
+                    upload_wait_ms: Some("30000"),
+                    upload_grace_ms: Some("1500"),
+                    ..Opts::default()
+                })
+                .await?;
+            let started = std::time::Instant::now();
+            let e = call_err(
+                &c,
+                "post_tweet",
+                json!({"text":"unobserved upload","images":[path_str(&env.png)]}),
+            )
+            .await?;
+            ensure!(
+                started.elapsed() < Duration::from_secs(15),
+                "Not an early failure: {:?}",
+                started.elapsed()
+            );
+            ensure!(
+                e["code"] == "IMAGE_UPLOAD_FAILED"
+                    && e["stage"] == "image_upload"
+                    && e["postAttempted"] == false
+                    && e["uploadAttempts"] == 0,
+                "Unexpected failure: {e}"
+            );
+            let wait = &e["uploadWait"];
+            ensure!(
+                wait["reason"] == "noUploadRequest"
+                    && wait["uploadRequestsSeen"] == 0
+                    && wait["attached"] == 1
+                    && wait["finalizedUploads"] == 0
+                    && wait["pendingRequests"] == 0,
+                "Unexpected uploadWait: {e}"
+            );
+            ensure!(
+                post_clicks(&env.trace("alice")) == 0,
+                "Clicked after an early failure"
+            );
+            close(&mut c).await?;
+        }
+    );
     Ok(())
 }
 

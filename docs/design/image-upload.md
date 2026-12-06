@@ -5,7 +5,7 @@
 ## 添付
 
 - 検証済みのバイト列（PNG・JPEG、1枚5MiBまで、4枚まで）を状態ルートの一時フォルダー（`uploads`）へ写し、`DOM.setFileInputFiles`で添付する。投稿欄の中の`fileInput`がちょうど1つのときだけ使い、そうでなければ何も選ばずに止まる。
-- 添付の完了（待ちは90秒まで）は次がすべて成り立つこと。
+- 添付の完了（待ちは60秒まで。投稿全体をMCPの呼び出しの上限120秒未満に収め、成功後の切断による二重投稿を避ける）は次がすべて成り立つこと。待ちの各周で、先に溜まった`Network`イベントを空にするまで処理する（`NetworkObserver::pump_queued`、予算2秒。ホーム表示以降に溜まった無関係なイベントの後ろに`upload.x.com`の要求が埋もれて、1周1件の処理では届かなかったため）。
   - 投稿欄の添付の入れ物（`data-testid="attachments"`）の中の画像ごとの`role="group"`の枠の数が画像の数と等しい（取り消しボタンは testid が無く名前が言語で変わるので使わない）。
   - 画像ごとの`upload.x.com`の`INIT`→`APPEND`→`FINALIZE`が2xxで終わる。
   - 通信中の要求が残っておらず、投稿ボタンが押せる。
@@ -14,7 +14,8 @@
 
 - **画像のアップロードは再試行しない**。失敗は`IMAGE_UPLOAD_FAILED`（stage `image_upload`、`postAttempted:false`）で、Xが拒否した応答は`x_details`で分類して冷却に数える。
 - `uploadAttempts`はXへ実際に送れた画像の枚数（終わった`INIT`と通信中の`INIT`の数）で、ローカルの失敗は0。
-- 時間切れでは`uploadWait`を返す。中身は`expected`・`attached`・`finalizedUploads`・`pendingRequests`の数、`postButtonReady`、固定語`postButton`、窓の高さ`windowHeight`、`postButton`が`covered`のときの覆っている要素の識別`typeaheadOpen`（ハッシュタグ・メンションの候補が開いていたかの真偽）、`postButtonCoveredBy`（testidがあればtestid、無ければ「tag role」だけ。本文・URL・テキストは入れない）、投稿ボタンが1つのときだけその`postButtonTop`・`postButtonBottom`（スクロール後のビューポート座標）。URL・本文・応答の中身は入れない。
+- **早期失敗**：溜まりを処理し終え、添付の枠の数が画像の数と等しく、投稿ボタンが押せるのに、`upload.x.com`への要求（OPTIONSを除く）が1件も見えない状態が猶予（15秒。待ちの上限より長くならない）続いたら、待ちの上限を待たず、クリックせずに`IMAGE_UPLOAD_FAILED`（`postAttempted:false`、`uploadAttempts:0`、`uploadWait.reason:"noUploadRequest"`）で止める。時間切れは`uploadWait.reason:"timeout"`で区別する。要求が1件でも見えたら早期失敗にしない（FINALIZEの成功を完了条件とする設計は変えない）。
+- 失敗では`uploadWait`を返す。中身は`reason`、`expected`・`attached`・`finalizedUploads`・`pendingRequests`・`uploadRequestsSeen`（`upload.x.com`への要求を見た数。URLは出さない）の数、`postButtonReady`、固定語`postButton`、窓の高さ`windowHeight`、`postButton`が`covered`のときの覆っている要素の識別`typeaheadOpen`（ハッシュタグ・メンションの候補が開いていたかの真偽）、`postButtonCoveredBy`（testidがあればtestid、無ければ「tag role」だけ。本文・URL・テキストは入れない）、投稿ボタンが1つのときだけその`postButtonTop`・`postButtonBottom`（スクロール後のビューポート座標）。URL・本文・応答の中身は入れない。
 - `postButton`は`none`（無い）・`multiple`（2つ以上）・`notVisible`（見えない。`postButtonTop`≥`windowHeight`なら窓の下、`postButtonBottom`≤0なら窓の上に外れている）・`disabled`・`covered`（中心が別の要素に覆われている）・`ready`のどれか。
 
 ## 投稿ボタンのスクロール

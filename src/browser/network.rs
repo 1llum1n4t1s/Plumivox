@@ -185,6 +185,8 @@ pub struct Tracker {
     allowed: Vec<String>,
     pending: HashMap<String, Pending>,
     requested: Vec<String>,
+    /// upload.x.com への要求を見た数（OPTIONS を除く）
+    upload_requests: usize,
 }
 
 fn request_id(params: &Value) -> Option<&str> {
@@ -201,7 +203,13 @@ impl Tracker {
                 .collect(),
             pending: HashMap::new(),
             requested: Vec::new(),
+            upload_requests: 0,
         }
+    }
+
+    /// upload.x.com への要求（OPTIONS を除く）を見た数
+    pub fn upload_requests_seen(&self) -> usize {
+        self.upload_requests
     }
 
     /// 要求が出たのを見た操作名（完了前のものも含む）
@@ -240,6 +248,9 @@ impl Tracker {
                 if verb == Some("OPTIONS") {
                     return Step::Ignored;
                 }
+                if url.and_then(classify_url).map(|(kind, _)| kind) == Some(RequestKind::Upload) {
+                    self.upload_requests += 1;
+                }
                 if let Some((kind, operation)) = url.and_then(|u| self.watched(u)) {
                     self.requested.push(operation.clone());
                     self.pending.insert(
@@ -276,6 +287,15 @@ impl Tracker {
             _ => Step::Ignored,
         }
     }
+}
+
+/// `pump_queued` の結果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drained {
+    /// 処理したイベントの数
+    pub processed: usize,
+    /// 溜まりを空にして終わった（`false` は予算を使い切って、まだ残っているかもしれない）
+    pub complete: bool,
 }
 
 /// 1 つのタブのネットワークを観測する（購読を持つ。drop で購読をやめる）
@@ -317,6 +337,39 @@ impl NetworkObserver {
     /// 終わった観測を全部取り出す
     pub fn take_done(&mut self) -> Vec<Observation> {
         self.done.drain(..).collect()
+    }
+
+    /// upload.x.com への要求（OPTIONS を除く）を見た数。URL は持たない
+    pub fn upload_requests_seen(&self) -> usize {
+        self.tracker.upload_requests_seen()
+    }
+
+    /// 溜まったイベントを、1ms 以内に次が来なくなるまで（または `budget` を使い切るまで）処理する。
+    /// `pump` は 1 周 1 件なので、ホーム表示などで溜まった無関係なイベントの後ろにある要求を、これで先に読み出す
+    pub fn pump_queued(
+        &mut self,
+        page: &CdpPage,
+        budget: Duration,
+        cancel: &CancelSignal,
+    ) -> Result<Drained> {
+        let deadline = Instant::now() + budget;
+        let mut processed = 0usize;
+        loop {
+            if Instant::now() >= deadline {
+                return Ok(Drained {
+                    processed,
+                    complete: false,
+                });
+            }
+            // `Duration::ZERO` は即時のタイムアウトになるので使わない
+            if !self.pump(page, Duration::from_millis(1), cancel)? {
+                return Ok(Drained {
+                    processed,
+                    complete: true,
+                });
+            }
+            processed += 1;
+        }
     }
 
     /// イベントを 1 件まで待って処理する。処理したら `true`、時間切れは `false`
@@ -412,6 +465,26 @@ mod tests {
             Step::Finished(obs) => obs,
             other => panic!("finished expected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn upload_requests_are_counted_by_request_not_by_options_or_other_hosts() {
+        let now = Instant::now();
+        let mut tracker = Tracker::new(&[]);
+        for (id, url, method) in [
+            ("1", UPLOAD, "POST"),
+            ("2", UPLOAD, "OPTIONS"),
+            ("3", "https://pbs.twimg.com/media/a.jpg", "GET"),
+            ("4", &graphql_create_tweet(), "POST"),
+            ("5", UPLOAD, "POST"),
+        ] {
+            tracker.on_event(
+                "Network.requestWillBeSent",
+                &will_be_sent(id, url, method),
+                now,
+            );
+        }
+        assert_eq!(tracker.upload_requests_seen(), 2);
     }
 
     mod classify_url {

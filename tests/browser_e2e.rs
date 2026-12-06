@@ -130,8 +130,10 @@ pub struct Opts {
     pub session_ttl_ms: Option<&'static str>,
     /// `PLUMIVOX_BROWSER_LOCK_WAIT_MS`（プロファイルのロックを待つ上限）
     pub lock_wait_ms: Option<&'static str>,
-    /// `PLUMIVOX_POST_UPLOAD_WAIT_MS`（画像の添付を待つ上限。指定がなければ既定の 90 秒）
+    /// `PLUMIVOX_POST_UPLOAD_WAIT_MS`（画像の添付を待つ上限。指定がなければ既定の 60 秒）
     pub upload_wait_ms: Option<&'static str>,
+    /// `PLUMIVOX_POST_UPLOAD_GRACE_MS`（upload の要求が見えないまま添付の枠だけが出た状態を、失敗にするまでの猶予。既定 15 秒）
+    pub upload_grace_ms: Option<&'static str>,
 }
 
 /// 1ケースの作業場所
@@ -203,6 +205,9 @@ impl Env {
         }
         if let Some(ms) = opts.upload_wait_ms {
             env.push(("PLUMIVOX_POST_UPLOAD_WAIT_MS".into(), ms.into()));
+        }
+        if let Some(ms) = opts.upload_grace_ms {
+            env.push(("PLUMIVOX_POST_UPLOAD_GRACE_MS".into(), ms.into()));
         }
         if let Some(ms) = opts.lock_wait_ms {
             env.push(("PLUMIVOX_BROWSER_LOCK_WAIT_MS".into(), ms.into()));

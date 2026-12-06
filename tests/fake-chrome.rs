@@ -51,6 +51,8 @@
 //   クリック前の最終確認で覆いが出る）。呼び出しの間に作るファイル: `<user-data-dir>/fake-switch-account.txt`
 //   （できた後、プロフィールのリンクが別のアカウントになる）、`<user-data-dir>/fake-extra-attachments.txt`（数だけ、
 //   画面に勝手に付いた添付を足す）
+// - 画像の Network 観測の場面: `network-noise`（画像を選んだ直後、upload の前に無関係な要求（pbs.twimg.com）の
+//   イベントを 5000 要求×3 件出す）、`upload-unobserved`（添付の枠だけが増え、upload.x.com のイベントは出ない）
 // - 投稿欄が消える場面（クリック後に投稿欄と投稿ボタンが画面から消える）: `composer-vanish`（`/home` のまま）、
 //   `composer-to-compose`（`/compose/post` へ移る）、`composer-to-account`（`/account/access` へ移る）
 // - アカウントの取り違えの場面: `account-menu`（ホームに、アカウントの切り替えのボタン・切り替え先のメニュー項目・
@@ -80,6 +82,8 @@ const SCENARIO_ENV: &str = "PLUMIVOX_FAKE_CHROME_SCENARIO";
 const OUTPUT_ENV: &str = "PLUMIVOX_BROWSER_E2E_OUTPUT_DIR";
 const MAX_SECONDS_ENV: &str = "PLUMIVOX_FAKE_CHROME_MAX_SECONDS";
 const BROWSER_ID: &str = "fake-browser-0001";
+/// `network-noise` が出す無関係な要求の数（1 要求につき 3 イベント）
+const NOISE_REQUESTS: usize = 5000;
 /// 記録から落とす欄名（小文字で比較）
 const SECRET_KEYS: &[&str] = &[
     "headers",
@@ -1555,12 +1559,30 @@ fn upload_images(state: &mut State, count: usize) -> Vec<Value> {
     }
     // 画像が付いた（枠は選んだ直後に出る）
     state.page.attachments += count;
+    if state.has("upload-unobserved") {
+        // 枠だけが増え、upload.x.com の Network イベントは 1 件も出ない
+        return Vec::new();
+    }
+    // network-noise: upload の前に、無関係な要求（画像の配信ホスト）の完了イベントを大量に溜める
+    let mut noise = Vec::new();
+    if state.has("network-noise") {
+        for _ in 0..NOISE_REQUESTS {
+            let noise_id = next_request_id(state);
+            noise.extend(network_events(
+                &noise_id,
+                "https://pbs.twimg.com/media/noise.jpg",
+                "GET",
+                Some(200),
+            ));
+        }
+    }
     if state.has("upload-stall") {
         // INIT の要求が出たまま終わらない（通信中の要求が残る）
-        return network_events(&id, &url("INIT"), "POST", None);
+        noise.extend(network_events(&id, &url("INIT"), "POST", None));
+        return noise;
     }
     // 本物の X の順序と状態コード: 画像ごとに INIT（202）→ APPEND（204、本文なし）→ FINALIZE（201）
-    let mut events = Vec::new();
+    let mut events = noise;
     for _ in 0..count {
         for (command, status, body) in [
             ("INIT", 202, "{\"media_id\":1}"),

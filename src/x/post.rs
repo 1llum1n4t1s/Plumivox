@@ -71,7 +71,12 @@ const FILE_INPUT_EXPRESSION: &str = r#"(function () {
 /// 投稿欄が現れるまで待つ上限
 const COMPOSER_WAIT: Duration = Duration::from_secs(15);
 /// 画像の添付が終わるまで待つ上限
-const UPLOAD_WAIT: Duration = Duration::from_secs(90);
+/// （投稿の全体を MCP の呼び出しの上限 120 秒未満に収め、成功後の切断による二重投稿を避ける）
+const UPLOAD_WAIT: Duration = Duration::from_secs(60);
+/// upload の要求が見えないまま添付の枠だけが出て投稿ボタンが押せる状態が続いたら失敗にするまでの猶予
+const UPLOAD_GRACE: Duration = Duration::from_secs(15);
+/// 溜まった Network イベントを空にする 1 回あたりの予算
+const QUEUE_BUDGET: Duration = Duration::from_secs(2);
 /// クリックの後、`CreateTweet` の応答を待つ上限
 const RESPONSE_WAIT: Duration = Duration::from_secs(30);
 /// 本文が読めないときに、トーストを探す上限
@@ -220,6 +225,17 @@ fn upload_wait() -> Duration {
         return wait;
     }
     UPLOAD_WAIT
+}
+
+/// upload の要求が見えないまま添付の枠だけが出たとき、失敗にするまでの猶予（上限は `upload_wait` まで）。
+/// 試験用ビルドだけが環境変数で短くできる
+fn upload_grace() -> Duration {
+    #[cfg(feature = "test-fixture")]
+    let grace =
+        crate::test_support::env_ms("PLUMIVOX_POST_UPLOAD_GRACE_MS").unwrap_or(UPLOAD_GRACE);
+    #[cfg(not(feature = "test-fixture"))]
+    let grace = UPLOAD_GRACE;
+    grace.min(upload_wait())
 }
 
 /// 準備から送信までを、1回のブラウザ操作の中で行う
@@ -1073,6 +1089,8 @@ fn attach_images(
 ) -> Result<StagedFiles, AppError> {
     // ここまでの失敗はローカルの失敗（X へは何も送っていない）。`sent` は 0 のまま
     let (staged, files) = stage_images(request.staging_root, &request.post.images)?;
+    // ホーム表示以降に溜まった無関係なイベントを先に読み出す（後の upload の要求がその後ろに埋もれないように）
+    observer.pump_queued(page, QUEUE_BUDGET, cancel)?;
     page.set_file_input_files(FILE_INPUT_EXPRESSION, &files, cancel)?;
     let expected = request.post.images.len();
     let mut seen = 0usize;
@@ -1137,8 +1155,13 @@ fn wait_for_uploads(
     let deadline = Instant::now() + upload_wait();
     // 成功で終わった FINALIZE の数（画像 1 枚につき 1 つ）
     let mut finalized = 0usize;
+    let grace = upload_grace();
+    // upload の要求が 1 件も無いまま、添付の枠だけが出て投稿ボタンが押せる状態になった時刻
+    let mut unobserved_since: Option<Instant> = None;
     loop {
         observer.pump(page, POLL, cancel)?;
+        // pump は 1 周 1 件なので、溜まりを空にしてから判定する（空にできたかも早期失敗の条件）
+        let drained = observer.pump_queued(page, QUEUE_BUDGET, cancel)?;
         for obs in observer.take_done() {
             if obs.kind == RequestKind::Upload && obs.operation == UPLOAD_INIT {
                 *seen += 1;
@@ -1176,9 +1199,40 @@ fn wait_for_uploads(
         {
             return Ok(());
         }
+        // 早期失敗: 溜まりを処理し終え、枚数が合い、投稿ボタンが押せるのに、upload の要求が 1 件も見えない状態が
+        // 猶予の間続いた。待っても進まないのでクリックせずに止める（時間切れとは別の理由）
+        let requests = observer.upload_requests_seen();
+        let unobserved = drained.complete
+            && attached == expected
+            && requests == 0
+            && select_post_button(&view).is_ok();
+        let (since, give_up) = unobserved_step(unobserved_since, unobserved, Instant::now(), grace);
+        unobserved_since = since;
+        if give_up {
+            let pending = observer.in_flight().len();
+            return Err(upload_wait_error(
+                &view,
+                UploadWaitCounts {
+                    expected,
+                    finalized,
+                    pending,
+                    requests,
+                },
+                UploadWaitFailure::NoUploadRequest,
+            ));
+        }
         if Instant::now() >= deadline {
             let pending = observer.in_flight().len();
-            return Err(upload_timeout(&view, expected, finalized, pending));
+            return Err(upload_wait_error(
+                &view,
+                UploadWaitCounts {
+                    expected,
+                    finalized,
+                    pending,
+                    requests,
+                },
+                UploadWaitFailure::TimedOut,
+            ));
         }
     }
 }
@@ -1195,17 +1249,69 @@ fn upload_failure(obs: &Observation) -> AppError {
     error
 }
 
-/// 時間内に添付が完了しなかったときのエラー。どの条件が満たされなかったかを切り分ける数だけを details に入れる
+/// 「upload の要求が見えない状態」の計時を 1 周進める。`unobserved` が偽なら計時をやめ（やり直し）、
+/// 真なら初めての周から数えて、猶予を過ぎたら `true`（失敗にする）
+fn unobserved_step(
+    since: Option<Instant>,
+    unobserved: bool,
+    now: Instant,
+    grace: Duration,
+) -> (Option<Instant>, bool) {
+    if !unobserved {
+        return (None, false);
+    }
+    let since = since.unwrap_or(now);
+    (Some(since), now.saturating_duration_since(since) >= grace)
+}
+
+/// 添付の待ちが終わらなかった理由
+enum UploadWaitFailure {
+    /// 上限の時間を過ぎた
+    TimedOut,
+    /// 添付の枠は出たが、upload.x.com への要求が 1 件も見えないまま猶予が過ぎた
+    NoUploadRequest,
+}
+
+/// 添付の待ちの切り分けに使う数
+struct UploadWaitCounts {
+    expected: usize,
+    finalized: usize,
+    pending: usize,
+    requests: usize,
+}
+
+/// 添付が完了しなかったときのエラー。どの条件が満たされなかったかを切り分ける数だけを details に入れる
 /// （URL・本文・応答の中身は入れない）
-fn upload_timeout(view: &PageView, expected: usize, finalized: usize, pending: usize) -> AppError {
-    let mut error =
-        image_failed("The image upload did not complete in time. The post was not sent.");
+fn upload_wait_error(
+    view: &PageView,
+    counts: UploadWaitCounts,
+    failure: UploadWaitFailure,
+) -> AppError {
+    let UploadWaitCounts {
+        expected,
+        finalized,
+        pending,
+        requests,
+    } = counts;
+    let (message, reason) = match failure {
+        UploadWaitFailure::TimedOut => (
+            "The image upload did not complete in time. The post was not sent.",
+            "timeout",
+        ),
+        UploadWaitFailure::NoUploadRequest => (
+            "The image upload never started. The post was not sent.",
+            "noUploadRequest",
+        ),
+    };
+    let mut error = image_failed(message);
     error.details = json!({
         "uploadWait": {
+            "reason": reason,
             "expected": expected,
             "attached": attachment_count(view),
             "finalizedUploads": finalized,
             "pendingRequests": pending,
+            "uploadRequestsSeen": requests,
             "postButtonReady": select_post_button(view).is_ok(),
             "postButton": post_button_state(view),
             "typeaheadOpen": typeahead_open(view),
@@ -1260,6 +1366,35 @@ fn tag_prepare(mut error: AppError, stage: &str, uploads: usize) -> AppError {
     error.details["postAttempted"] = json!(false);
     error.details["uploadAttempts"] = json!(uploads);
     error
+}
+
+#[cfg(test)]
+mod unobserved_step_tests {
+    use super::*;
+
+    const GRACE: Duration = Duration::from_secs(15);
+
+    #[test]
+    fn the_clock_starts_on_the_first_unobserved_lap_and_gives_up_after_the_grace() {
+        let t0 = Instant::now();
+        let (since, give_up) = unobserved_step(None, true, t0, GRACE);
+        assert_eq!((since, give_up), (Some(t0), false));
+        let (since, give_up) =
+            unobserved_step(since, true, t0 + GRACE - Duration::from_millis(1), GRACE);
+        assert_eq!((since, give_up), (Some(t0), false));
+        let (_, give_up) = unobserved_step(since, true, t0 + GRACE, GRACE);
+        assert!(give_up);
+    }
+
+    #[test]
+    fn a_lap_that_is_not_unobserved_stops_and_restarts_the_clock() {
+        // 溜まりが未処理・枠が合わない・要求が見えた、のどれでも `unobserved` は偽
+        let t0 = Instant::now();
+        let (since, give_up) = unobserved_step(Some(t0), false, t0 + GRACE * 2, GRACE);
+        assert_eq!((since, give_up), (None, false));
+        let (since, give_up) = unobserved_step(since, true, t0 + GRACE * 2, GRACE);
+        assert_eq!((since, give_up), (Some(t0 + GRACE * 2), false));
+    }
 }
 
 #[cfg(test)]

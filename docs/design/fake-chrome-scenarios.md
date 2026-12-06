@@ -6,7 +6,7 @@
 
 - 投稿：`post-ok`・`post-226`・`post-344`・`post-429`・`post-5xx`・`post-noresponse`・`post-norequest`・`post-no-id`・`post-toast-only`・`post-hold`
 - ログインと本人確認：`login-wall`・`account-mismatch`・`login-flow`・`login-closed`
-- 画像：`upload-fail`・`upload-429`・`upload-226`
+- 画像：`upload-fail`・`upload-429`・`upload-226`・`upload-stall`・`network-noise`（upload の前に無関係な要求のイベントを5000要求×3件溜める）・`upload-unobserved`（添付の枠だけが増え、upload のイベントは出ない）
 - 投稿欄が消える：`composer-vanish`（`/home`のまま）・`composer-to-compose`（`/compose/post`へ移る）・`composer-to-account`（`/account/access`へ移る）。いずれも`composerStep:afterClick`・`pageArea`・`postAttempted:false`で記録されず、`browserSession`が返るのは`/home`のときだけ。`composer-to-account`の`code`は`HUMAN_CHECK_REQUIRED`（`pageArea:humanCheck`）、ほかは`BROWSER_UNEXPECTED_SCREEN`
 - 覆い：`boost-sheet`・`unexpected-dialog`・`dialog-once`・`sheet-after-upload`
 - 読み取り：`read-zero`・`read-promoted`・`read-429`・`read-silent`・`read-rate-screen`・`detail-missing`・`following-stale`
