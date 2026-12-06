@@ -821,9 +821,7 @@ fn type_text(
             if composer_matches(composer, text) {
                 Ok(())
             } else {
-                Err(unexpected(
-                    "The text in the post composer did not match what was typed. Nothing was sent.",
-                ))
+                Err(composer_mismatch(composer, text))
             }
         })
     })
@@ -882,6 +880,7 @@ fn normalize_text(text: &str) -> String {
     text.nfc()
         .collect::<String>()
         .replace("\r\n", "\n")
+        .replace('\u{00A0}', " ")
         .trim()
         .to_string()
 }
@@ -894,14 +893,47 @@ pub fn composer_matches(candidate: &Candidate, text: &str) -> bool {
     candidate.value_length == value.chars().count() && normalize_text(value) == normalize_text(text)
 }
 
+/// 診断に載せる文字数の上限
+const MISMATCH_PREVIEW_CHARS: usize = 400;
+
+/// 改行・復帰・nbsp を見える形にし、上限で切る
+fn visualize(text: &str) -> String {
+    let shown: String = text
+        .chars()
+        .take(MISMATCH_PREVIEW_CHARS)
+        .map(|c| match c {
+            '\n' => "\\n".to_string(),
+            '\r' => "\\r".to_string(),
+            '\u{00A0}' => "\\u00a0".to_string(),
+            c => c.to_string(),
+        })
+        .collect();
+    if text.chars().count() > MISMATCH_PREVIEW_CHARS {
+        format!("{shown}…")
+    } else {
+        shown
+    }
+}
+
+/// 本文の不一致の失敗。実際の値と期待値（可視化・上限あり）を `details` に足す
+fn composer_mismatch(candidate: &Candidate, text: &str) -> AppError {
+    let mut error =
+        unexpected("The text in the post composer did not match what was typed. Nothing was sent.");
+    error.details = json!({
+        "composerValue": candidate.value.as_deref().map(visualize),
+        "composerValueLength": candidate.value_length,
+        "expectedText": visualize(text),
+        "expectedLength": text.chars().count(),
+    });
+    error
+}
+
 fn check_composer_text(view: &PageView, text: &str) -> Result<(), AppError> {
     let composer = select_one(&view.candidates, &composer_query())?;
     if composer_matches(composer, text) {
         Ok(())
     } else {
-        Err(unexpected(
-            "The text in the post composer did not match what was typed. Nothing was sent.",
-        ))
+        Err(composer_mismatch(composer, text))
     }
 }
 
@@ -1228,4 +1260,59 @@ fn tag_prepare(mut error: AppError, stage: &str, uploads: usize) -> AppError {
     error.details["postAttempted"] = json!(false);
     error.details["uploadAttempts"] = json!(uploads);
     error
+}
+
+#[cfg(test)]
+mod composer_match_tests {
+    use super::*;
+
+    fn composer(value: &str) -> Candidate {
+        Candidate {
+            value: Some(value.to_string()),
+            value_length: value.chars().count(),
+            ..Candidate::default()
+        }
+    }
+
+    const BODY: &str = "Title!\n\nLine two.\n\nLearn more 👇\nhttps://example.com/x\n\n#A #B";
+
+    #[test]
+    fn same_blank_lines_match_and_nbsp_is_a_space() {
+        assert!(composer_matches(&composer(BODY), BODY));
+        assert!(composer_matches(
+            &composer(&BODY.replace("two.", "two.\u{00A0}")),
+            &BODY.replace("two.", "two. ")
+        ));
+    }
+
+    #[test]
+    fn a_mismatch_reports_visible_and_capped_values() {
+        let error = composer_mismatch(&composer("a\nb\u{00A0}"), "a\n\nb");
+        assert_eq!(error.details["composerValue"], "a\\nb\\u00a0");
+        assert_eq!(error.details["expectedText"], "a\\n\\nb");
+        assert_eq!(error.details["expectedLength"], 4);
+        let long = "x".repeat(1000);
+        let capped = composer_mismatch(&composer(&long), &long);
+        assert_eq!(
+            capped.details["composerValue"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            401
+        );
+    }
+
+    #[test]
+    fn a_different_blank_line_count_or_order_does_not_match() {
+        assert!(!composer_matches(
+            &composer(&BODY.replace("\n\n", "\n")),
+            BODY
+        ));
+        assert!(!composer_matches(
+            &composer(&BODY.replace("Line two.\n\n", "Line two.\n\n\n")),
+            BODY
+        ));
+        assert!(!composer_matches(&composer("Line two.\n\nTitle!"), BODY));
+    }
 }

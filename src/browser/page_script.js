@@ -330,7 +330,17 @@ function (opts) {
     }
     if (role === "textbox" || role === "searchbox") {
       var ce = el.getAttribute("contenteditable");
-      if (ce !== null && ce.toLowerCase() !== "false") return String(el.innerText || el.textContent || "");
+      if (ce !== null && ce.toLowerCase() !== "false") {
+        // Draft.js の編集欄は、1 段落（空行を含む）が 1 つの [data-block] になる。innerText は空の段落や
+        // ブロックの境界で改行の数が揺れるため、ブロックの textContent を "\n" で繋いで正確な行数で読む
+        var blocks = el.querySelectorAll("[data-block='true']");
+        if (blocks.length > 0) {
+          var lines = [];
+          for (var b = 0; b < blocks.length; b++) lines.push(String(blocks[b].textContent || ""));
+          return lines.join("\n");
+        }
+        return String(el.innerText || el.textContent || "");
+      }
     }
     return null;
   }
