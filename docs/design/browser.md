@@ -46,3 +46,7 @@
 - **固定手順を先にする**：決まった画面の決まった要素だけを触れば、動作が予測でき、偽ChromeのE2Eで確かめられる。想定外の画面は別の仕組みに切り出す。
 - **ロックで直列化し、常駐しない**：共有daemonは状態を持つ分だけ境界が増える。操作が終われば閉じるほうが、Chromeの残骸と取り違えの余地が少ない。
 - **未確認**：Xの実際のDOM（9言語の表示名・`data-testid`・パス）は変わりうる。E2Eは偽Chromeなので、実際のXでの動作を証明しない。
+
+## 投稿欄で止まったときの追加欄
+
+投稿欄のクリック後・入力後に`SETTLE_BEFORE_CLICK`（8秒）待っても投稿欄が整わないと、段階`composerStep`（`afterClick`・`afterTyping`）と画面の区分`pageArea`（`urls::page_area`の固定語）を付ける。生のパス・本文は出さない。`pageArea`が`humanCheck`（`/account/access`）なら`HUMAN_CHECK_REQUIRED`にし、記録・冷却・タブ保持をせず、本人が`plumivox --login`で解く案内を返す。検知を避ける偽装はしない。
