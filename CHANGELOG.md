@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 1.2.1 - 2026-12-09
+
+### 追加
+
+- MCP ツール `login_account` を追加しました。専用プロファイルの普通の Chrome（デバッグポートも CDP もなし）を X のログイン画面で開き、窓が閉じるのは待たずに返します。利用者が手でサインインして窓を閉じてから、AI が `check_session` で確かめます。利用者が `plumivox --login` を実行しなくても済みます。X の資格情報の入力代行・保存、自動再試行、冷却ガードの解除はしません。
+- `SESSION_REQUIRED`・`ACCOUNT_MISMATCH`・`HUMAN_CHECK_REQUIRED` と `check_session` の `nextStep`、ツール説明を、コマンドではなく `login_account` を案内する文面に変えました。窓が開いている間の `BROWSER_PROFILE_IN_USE` にも `nextStep` を付けました。
+
 ## 1.2.0 - 2026-12-06
 
 ### 修正
