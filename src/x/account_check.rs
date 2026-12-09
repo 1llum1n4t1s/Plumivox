@@ -3,7 +3,7 @@
 //! 左のタブの「プロフィール」リンク（`a[data-testid=AppTabBar_Profile_Link]`）の href を、設定のユーザー名と
 //! 大文字小文字を無視して照合する。ログイン前の画面（`/login`・`/i/flow/login`・入口の `/`）へ移っていたら
 //! `SESSION_REQUIRED`、別のアカウントなら `ACCOUNT_MISMATCH`。画面の描画は遅れるので、判定できるまで期限つきで待つ。
-//! AI 向けの `nextStep` は英語の固定文で、利用者が手で実行するログインのコマンドを書き、黙って諦めず利用者へ伝えるよう求める。
+//! AI 向けの `nextStep` は英語の固定文で、利用者が手でログインする窓を開く MCP ツール `login_account` を案内し、黙って諦めず利用者へ伝えるよう求める。
 
 use std::time::{Duration, Instant};
 
@@ -101,59 +101,67 @@ pub fn classify(view: &PageView, expected_user: &str) -> SessionState {
     SessionState::Pending
 }
 
-/// 利用者へ伝えるログインのコマンド。設定名が分かるときだけ `--account` を付ける
-/// （載せるのは設定名だけ。空白などを含むときは引用符で囲む）
-fn login_command(account: Option<&str>) -> String {
+/// `login_account` を呼ぶ指示の一節。設定名が分かるときだけ `account` を付ける
+/// （載せるのは設定名だけ。JSON の文字列として書く）
+fn login_call(account: Option<&str>) -> String {
     match account {
         Some(name) if !name.is_empty() => {
-            let plain = name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-            if plain {
-                format!("plumivox --login --account {name}")
-            } else {
-                format!("plumivox --login --account \"{}\"", name.replace('"', ""))
-            }
+            let name = serde_json::to_string(name).unwrap_or_default();
+            format!("the login_account tool (account: {name})")
         }
-        _ => "plumivox --login".to_owned(),
+        _ => "the login_account tool".to_owned(),
     }
 }
 
-/// AI がそのまま利用者へ伝えられる `nextStep`（英語の固定文。コマンド・手順・黙って諦めない依頼を含む）。
+/// `login_account` で開いた窓の扱い方（英語の固定文。各 `nextStep` に共通）
+const WINDOW_RULES: &str = "Never type or ask for the user's X credentials yourself. Wait until the user says they are done; do not call check_session or login_account while the window is open.";
+
+/// AI がそのまま利用者へ伝えられる `nextStep`（英語の固定文。使うツール・手順・黙って諦めない依頼を含む）。
 /// `mismatch` は別のアカウントでログイン中のとき
 pub fn login_next_step(account: Option<&str>, mismatch: bool) -> String {
-    let command = login_command(account);
+    let call = login_call(account);
     let action = if mismatch {
-        "sign out of the wrong X account in that window, sign in as the configured account"
+        "sign out of the wrong X account and sign in as the configured account"
     } else {
-        "sign in to X in that window"
+        "sign in to X"
     };
     format!(
-        "The user must sign in by hand; you cannot. Tell the user to run this command on this PC: {command} . \
-         It opens Chrome: {action}, then close Chrome. After that, call this tool again. \
-         Do not give up silently: always give the user this exact command \
-         (if you are a subagent, report it to your parent agent)."
+        "The user must sign in by hand; you cannot. Call {call}: it opens a Chrome window with the X sign-in page on the user's PC. Tell the user to {action} in that window and then close the window (on macOS, quit Chrome with Cmd+Q). {WINDOW_RULES} After the user is done, call this tool again. Do not give up silently: if you cannot call login_account (for example you are a subagent), report to your parent agent that the user needs to sign in."
     )
 }
 
 /// 人間チェック（`HUMAN_CHECK_REQUIRED`）の `nextStep`（英語の固定文）。解くのは本人だけで、通り抜けようとさせない
 pub fn human_check_next_step(account: Option<&str>) -> String {
-    let command = login_command(account);
+    let call = login_call(account);
     format!(
-        "The user must solve the human check by hand; you cannot, and you must not try to get past it. \
-         Tell the user to run this command on this PC: {command} . \
-         It opens Chrome: solve the check in that window, then close Chrome. After that, call this tool again. \
-         Do not give up silently: always give the user this exact command \
-         (if you are a subagent, report it to your parent agent)."
+        "The user must solve the human check by hand; you cannot, and you must not try to get past it. Call {call}: it opens a Chrome window on the user's PC. Tell the user to solve the check in that window and then close the window (on macOS, quit Chrome with Cmd+Q). {WINDOW_RULES} After the user is done, call this tool again. Do not give up silently: if you cannot call login_account (for example you are a subagent), report to your parent agent that the user needs to solve the check."
     )
 }
 
-/// `SESSION_REQUIRED`・`ACCOUNT_MISMATCH`・`HUMAN_CHECK_REQUIRED` の `nextStep` を、設定名入りの文に置き換える。ほかの失敗は変えない
+/// `login_account` が窓を開けたときの `nextStep`（英語の固定文）
+pub fn login_window_opened_next_step(user_name: &str) -> String {
+    format!(
+        "A Chrome window with the X sign-in page is open on the user's PC. Tell the user to sign in to X as @{user_name} in that window and then close the window (on macOS, quit Chrome with Cmd+Q). {WINDOW_RULES} After the user is done, call check_session to confirm the sign-in."
+    )
+}
+
+/// `BROWSER_PROFILE_IN_USE`（別の Chrome の窓が、同じプロファイルを使っている）の `nextStep`（英語の固定文）。
+/// 窓は、`login_account` で開いたものかもしれない
+pub fn profile_in_use_next_step() -> String {
+    "A Chrome window without remote debugging is using this account's profile. It may be the sign-in window opened by login_account. Do not open another one. Tell the user to finish signing in and close that window (on macOS, quit Chrome with Cmd+Q), wait until the user says they are done, then call check_session (do not call login_account again) to confirm the sign-in. If you were posting or reading, call that tool again once check_session shows the sign-in works."
+        .to_owned()
+}
+
+/// `SESSION_REQUIRED`・`ACCOUNT_MISMATCH`・`HUMAN_CHECK_REQUIRED` の `nextStep` を、設定名入りの文に置き換える。
+/// `BROWSER_PROFILE_IN_USE` には、`nextStep` が無ければ付ける。ほかの失敗は変えない
 pub fn name_login_account(error: &mut AppError, account: &str) {
     let next_step = match error.code.as_str() {
         "SESSION_REQUIRED" => login_next_step(Some(account), false),
         "ACCOUNT_MISMATCH" => login_next_step(Some(account), true),
         "HUMAN_CHECK_REQUIRED" => human_check_next_step(Some(account)),
+        "BROWSER_PROFILE_IN_USE" if error.details["nextStep"].is_null() => {
+            profile_in_use_next_step()
+        }
         _ => return,
     };
     if error.details.is_object() {
@@ -278,6 +286,60 @@ mod tests {
             ..Candidate::default()
         };
         view("x.com", path, vec![candidate])
+    }
+
+    mod next_step {
+        use super::*;
+
+        #[test]
+        fn the_sign_in_step_points_to_login_account_without_a_command() {
+            for text in [
+                login_next_step(None, false),
+                login_next_step(Some("main"), true),
+                human_check_next_step(Some("main")),
+            ] {
+                assert!(text.contains("login_account"), "{text}");
+                assert!(!text.contains("plumivox --login"), "{text}");
+                assert!(text.contains("Do not give up silently"), "{text}");
+            }
+        }
+
+        #[test]
+        fn the_account_name_is_written_as_a_json_string() {
+            assert!(login_next_step(Some("main"), false).contains("(account: \"main\")"));
+            assert!(login_next_step(Some("a\"b"), false).contains("(account: \"a\\\"b\")"));
+            assert!(!login_next_step(None, false).contains("(account:"));
+        }
+
+        #[test]
+        fn a_profile_in_use_failure_gets_a_next_step_only_when_it_has_none() {
+            let mut error = AppError::new("BROWSER_PROFILE_IN_USE", "in use");
+            name_login_account(&mut error, "main");
+            assert_eq!(error.details["nextStep"], json!(profile_in_use_next_step()));
+            error.details["nextStep"] = json!("custom");
+            name_login_account(&mut error, "main");
+            assert_eq!(error.details["nextStep"], json!("custom"));
+        }
+
+        #[test]
+        fn other_failures_keep_their_details() {
+            let mut error = AppError::new("BROWSER_BUSY", "busy");
+            name_login_account(&mut error, "main");
+            assert!(error.details["nextStep"].is_null());
+        }
+
+        #[test]
+        fn the_opened_window_step_names_the_user_and_forbids_credentials() {
+            let text = login_window_opened_next_step("alice");
+            assert!(
+                text.contains("@alice") && text.contains("check_session"),
+                "{text}"
+            );
+            assert!(
+                text.contains("Never type or ask for the user's X credentials"),
+                "{text}"
+            );
+        }
     }
 
     mod classify {

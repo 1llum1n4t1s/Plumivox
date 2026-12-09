@@ -17,7 +17,7 @@ Windows x64 or an Apple Silicon Mac, Google Chrome, and Claude Code or Codex. No
 ## Initial setup
 
 1. `plumivox.exe --setup` registers the account (setting name, X user name without `@`). `--set-default-account <name>` changes only the default.
-2. `plumivox --login [--account NAME]` opens the account's dedicated Chrome. Sign in by hand, then close it.
+2. `plumivox --login [--account NAME]` opens the account's dedicated Chrome. Sign in by hand, then close it. Without a command: the AI calls `login_account`, which opens the same window; tell the AI when you have signed in and closed it.
 3. `plumivox --setup --check` verifies local settings without Chrome or network. Then have the AI call `list_accounts` and `check_session`.
 
 See the [setup guide](docs/setup.md) and [account configuration](docs/configuration.md).
@@ -28,6 +28,7 @@ See the [setup guide](docs/setup.md) and [account configuration](docs/configurat
 | --- | --- |
 | `list_accounts` | Accounts and readiness; starts no Chrome |
 | `check_session` | Read-only sign-in check |
+| `login_account` | Opens the account's Chrome on the X sign-in page for you to sign in by hand; returns without waiting for the window to close |
 | `get_my_posts` | Your own posts (up to 50 per call) |
 | `get_tweets` | Public posts by ID (up to 20) |
 | `get_following_feed` | The home "Following" tab; ads are skipped |
@@ -43,7 +44,7 @@ Feed and search calls return up to `limit` posts (default 20, max 50) with `cove
 
 A post is never resent automatically and each call clicks the post button at most once. An unconfirmed result is `POST_UNCERTAIN`: check `get_my_posts` before posting again.
 
-- `SESSION_REQUIRED` (run `--login`), `ACCOUNT_MISMATCH`, and `ACCOUNT_DUPLICATE` send nothing.
+- `SESSION_REQUIRED` (the AI calls `login_account`, or run `--login`), `ACCOUNT_MISMATCH`, and `ACCOUNT_DUPLICATE` send nothing.
 - **Posting pause:** per X user name, shared across the PC. `post_tweet` then returns `POST_COOLDOWN` with `retryAfter`. You clear it with `plumivox --post-guard clear` (all accounts, no confirmation; add `--account <name>` or `--user <X user name>` to narrow it). Check it with `plumivox --post-guard status`. An AI may run it itself when posting is stopped by the pause; there is no MCP tool for it.
 - **Rejection log:** off by default; `--rejection-log on|off|status|show|clear` keeps redacted X rejection text locally for 1 to 30 days.
 

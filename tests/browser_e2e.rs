@@ -134,6 +134,9 @@ pub struct Opts {
     pub upload_wait_ms: Option<&'static str>,
     /// `PLUMIVOX_POST_UPLOAD_GRACE_MS`（upload の要求が見えないまま添付の枠だけが出た状態を、失敗にするまでの猶予。既定 15 秒）
     pub upload_grace_ms: Option<&'static str>,
+    /// `PLUMIVOX_FAKE_CHROME_MAX_SECONDS`（偽 Chrome が自分から終わるまでの秒数。既定 90）。プロファイルがまだ無く、
+    /// 場面を書けないときに、普通の Chrome のふりを短く終わらせる
+    pub fake_chrome_seconds: Option<&'static str>,
 }
 
 /// 1ケースの作業場所
@@ -189,7 +192,10 @@ impl Env {
                 "PLUMIVOX_BROWSER_E2E_OUTPUT_DIR".into(),
                 self.traces.to_string_lossy().into(),
             ),
-            ("PLUMIVOX_FAKE_CHROME_MAX_SECONDS".into(), "90".into()),
+            (
+                "PLUMIVOX_FAKE_CHROME_MAX_SECONDS".into(),
+                opts.fake_chrome_seconds.unwrap_or("90").into(),
+            ),
             (
                 "PLUMIVOX_POST_RESPONSE_WAIT_MS".into(),
                 opts.response_wait_ms.unwrap_or("1500").into(),

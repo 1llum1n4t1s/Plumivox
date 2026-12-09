@@ -37,9 +37,10 @@ PCセットアップはWindows・macOSともネイティブの`--setup`を対象
 | `--setup`で旧形式の引数（`--api-key`・`--prepare-key`・`--private-key-path`）を渡す | `MODE_INVALID`で拒否する |
 | `--setup --check` | 設定の形式・アカウントの選択・ユーザー名・重複・プロファイルのフォルダー・Chromeの場所・所有者と権限だけを確認する。Chromeを起動せず、ネットワークにも接続しない |
 | `--login`のログイン待ち | CDPなしの普通のChromeを開き、待つ間は接続しない。窓が閉じたら画面なしで1回だけ本人確認し、一致なら終了コード0、未ログインは1、別のアカウントは3（待ち続けない）。同じプロファイルを別のChromeが使用中はエラーで案内する |
+| MCPの`login_account` | `--login`と同じ窓（CDPなし）を開いて、窓が閉じるのは待たずに返す。窓が開いている間のほかのツールと2回目の呼び出しは`BROWSER_PROFILE_IN_USE`（追加の起動なし）。窓が閉じた後の`check_session`で本人確認する。標準出力へ何も書かず、資格情報の欄を持たない |
 | `--setup`の最後のログインで別アカウントだった | `LOGIN_MISMATCH`で、そのアカウントをログイン済みとして扱わない。プロファイルは消さない |
 
-`tests/setup_e2e.rs`は設定の保存・保持・拒否、保存先の選択、ローカル確認、重複の拒否を検証する。`tests/browser_e2e.rs`は偽Chromeで`--login`の成功・不一致・未ログイン・プロファイル使用中を検証する。
+`tests/setup_e2e.rs`は設定の保存・保持・拒否、保存先の選択、ローカル確認、重複の拒否を検証する。`tests/browser_e2e.rs`は偽Chromeで`--login`の成功・不一致・未ログイン・プロファイル使用中と、MCPの`login_account`（窓を開いて閉じるのを待たずに返す・開いている間の`BROWSER_PROFILE_IN_USE`・閉じた後の`check_session`・プロファイルの新規作成・引き渡し）を検証する。
 
 ## 投稿・読み取りとブラウザ
 

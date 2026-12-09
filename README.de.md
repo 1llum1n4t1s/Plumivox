@@ -17,7 +17,7 @@ Windows x64 oder ein Mac mit Apple Silicon, Google Chrome sowie Claude Code oder
 ## Ersteinrichtung
 
 1. `plumivox.exe --setup` registriert das Konto (Einstellungsname und X-Benutzername ohne `@`). `--set-default-account <name>` ändert nur das Standardkonto.
-2. `plumivox --login [--account NAME]` öffnet das dedizierte Chrome des Kontos. Melden Sie sich von Hand an und schließen Sie es dann.
+2. `plumivox --login [--account NAME]` öffnet das dedizierte Chrome des Kontos. Melden Sie sich von Hand an und schließen Sie es dann. Ohne Befehl: Die KI ruft `login_account` auf und öffnet dasselbe Fenster; sagen Sie der KI Bescheid, sobald Sie angemeldet sind und das Fenster geschlossen haben.
 3. `plumivox --setup --check` prüft die lokalen Einstellungen ohne Chrome und ohne Netzwerk. Lassen Sie danach die KI `list_accounts` und `check_session` aufrufen.
 
 Siehe die [Einrichtungsanleitung](docs/setup.md) und die [Kontokonfiguration](docs/configuration.md).
@@ -28,6 +28,7 @@ Siehe die [Einrichtungsanleitung](docs/setup.md) und die [Kontokonfiguration](do
 | --- | --- |
 | `list_accounts` | Konten und Bereitschaft; startet kein Chrome |
 | `check_session` | Schreibgeschützte Anmeldeprüfung |
+| `login_account` | Öffnet das Chrome des Kontos auf der X-Anmeldeseite, damit Sie sich von Hand anmelden; kehrt zurück, ohne auf das Schließen des Fensters zu warten |
 | `get_my_posts` | Ihre eigenen Posts (bis zu 50 pro Aufruf) |
 | `get_tweets` | Öffentliche Posts nach ID (bis zu 20) |
 | `get_following_feed` | Der Home-Tab „Following“; Werbung wird übersprungen |
@@ -43,7 +44,7 @@ Feed- und Suchaufrufe liefern bis zu `limit` Posts (Standard 20, maximal 50) mit
 
 Ein Post wird nie automatisch erneut gesendet, und jeder Aufruf klickt die Schaltfläche zum Posten höchstens einmal. Ein unbestätigtes Ergebnis ist `POST_UNCERTAIN`: Prüfen Sie `get_my_posts`, bevor Sie erneut posten.
 
-- `SESSION_REQUIRED` (führen Sie `--login` aus), `ACCOUNT_MISMATCH` und `ACCOUNT_DUPLICATE` senden nichts.
+- `SESSION_REQUIRED` (die KI ruft `login_account` auf, oder führen Sie `--login` aus), `ACCOUNT_MISMATCH` und `ACCOUNT_DUPLICATE` senden nichts.
 - **Post-Pause:** pro X-Benutzername, gemeinsam für den gesamten PC. `post_tweet` gibt dann `POST_COOLDOWN` mit `retryAfter` zurück. Sie heben sie mit `plumivox --post-guard clear` auf (alle Konten, ohne Bestätigung; mit `--account <Name>` oder `--user <X-Benutzername>` eingrenzbar). Den Stand zeigt `plumivox --post-guard status`. Eine KI darf den Befehl selbst ausführen, wenn die Pause das Posten stoppt; es gibt kein MCP-Tool dafür.
 - **Ablehnungsprotokoll:** standardmäßig aus; `--rejection-log on|off|status|show|clear` speichert geschwärzten X-Ablehnungstext 1 bis 30 Tage lokal.
 

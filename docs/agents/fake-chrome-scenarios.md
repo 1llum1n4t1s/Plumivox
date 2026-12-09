@@ -27,5 +27,6 @@
 - **汎用操作**：禁止リストがすべて拒否される。`browser_snapshot`に投稿本文・passwordの値・クエリ文字列が出ない。セッションの寿命と`submitRef`の再開条件。
 - **複数アカウント**（`browser_account_cases.rs`）：同じユーザー名の設定名の拒否（`ACCOUNT_DUPLICATE`と`list_accounts`の`warnings`）、応答の`account`・`userName`、設定が書き換わった後のセッションの拒否、アカウント省略時の接続先。
 - **拒否記録**：無効・期限切れなら記録しない。有効なときの伏字、`schema:2`・`xCodes`・上限、`accountKey`が無いこと。
+- **`login_account`**（`browser_post_cases.rs`の`login_account_cases`、`browser_host.rs`）：普通のChrome（`debugPort:false`・ログインURL・既定のフラグ3つ）を開いて窓が閉じるのを待たずに返し、その窓へCDPが0件。窓が開いている間の`check_session`・2回目の`login_account`は`BROWSER_PROFILE_IN_USE`で、追加の起動が無い。窓が閉じた後の`check_session`は`signedIn:true`。プロファイルが無い状態から作る（選んだ設定名だけ）。`handoff`は失敗で画面なしの起動が無く、`plain-exit`がすぐなら`BROWSER_UNAVAILABLE`。偽Chromeは`plain-exit`で寿命を区切る（取り残さない）。
 - **人らしい入力**：偽Chromeは`Input.insertText`を1文字ずつ受けて投稿欄へ足し、`mouseMoved`を複数段で受ける。`browser_post_flow`が、1文字ごとの呼び出しをつなぐと本文と同じこと・投稿欄と投稿ボタンへ複数段で動くことを確かめる。絵文字などの分け方は`src/browser/human.rs`の単体試験。
 - **試験用の切替**：冷却の時間は`test-fixture`ビルドだけの`PLUMIVOX_POST_GUARD_TEST`（整数は「1分の代わりにするms」）で縮める。本番ビルドは読まない。

@@ -17,7 +17,7 @@ Windows x64 또는 Apple Silicon Mac, Google Chrome, 그리고 Claude Code 또�
 ## 초기 설정
 
 1. `plumivox.exe --setup`으로 계정을 등록합니다(설정 이름과 `@`를 뺀 X 사용자 이름). `--set-default-account <name>`은 기본 계정만 바꿉니다.
-2. `plumivox --login [--account NAME]`은 해당 계정 전용 Chrome을 엽니다. 직접 로그인한 다음 닫으세요.
+2. `plumivox --login [--account NAME]`은 해당 계정 전용 Chrome을 엽니다. 직접 로그인한 다음 닫으세요. 명령을 쓰고 싶지 않다면 AI가 `login_account`로 같은 창을 엽니다. 로그인하고 창을 닫았다면 AI에게 알려 주세요.
 3. `plumivox --setup --check`는 Chrome이나 네트워크 없이 로컬 설정을 확인합니다. 그런 다음 AI에게 `list_accounts`와 `check_session`을 호출하게 하세요.
 
 [설정 가이드](docs/setup.md)와 [계정 구성](docs/configuration.md)을 참조하세요.
@@ -28,6 +28,7 @@ Windows x64 또는 Apple Silicon Mac, Google Chrome, 그리고 Claude Code 또�
 | --- | --- |
 | `list_accounts` | 계정과 준비 상태. Chrome을 시작하지 않음 |
 | `check_session` | 읽기 전용 로그인 확인 |
+| `login_account` | X 로그인 화면에서 해당 계정의 Chrome을 열어 직접 로그인하게 합니다(창이 닫히기를 기다리지 않고 바로 반환) |
 | `get_my_posts` | 내 게시물(호출당 최대 50개) |
 | `get_tweets` | ID로 지정한 공개 게시물(최대 20개) |
 | `get_following_feed` | 홈의 "팔로잉" 탭. 광고는 건너뜀 |
@@ -43,7 +44,7 @@ Windows x64 또는 Apple Silicon Mac, Google Chrome, 그리고 Claude Code 또�
 
 게시물은 자동으로 다시 전송되지 않으며, 호출 한 번에 게시 버튼은 최대 한 번만 누릅니다. 확인되지 않은 결과는 `POST_UNCERTAIN`입니다. 다시 게시하기 전에 `get_my_posts`를 확인하세요.
 
-- `SESSION_REQUIRED`(`--login` 실행), `ACCOUNT_MISMATCH`, `ACCOUNT_DUPLICATE`일 때는 아무것도 전송하지 않습니다.
+- `SESSION_REQUIRED`(AI가 `login_account` 호출 또는 `--login` 실행), `ACCOUNT_MISMATCH`, `ACCOUNT_DUPLICATE`일 때는 아무것도 전송하지 않습니다.
 - **게시 일시 중지:** X 사용자 이름별이며 PC 전체가 공유합니다. 이때 `post_tweet`은 `retryAfter`와 함께 `POST_COOLDOWN`을 반환합니다. `plumivox --post-guard clear`로 해제합니다(확인 없이 모든 계정을 해제하며 `--account 설정명` 또는 `--user X사용자이름`으로 좁힐 수 있음). 상태는 `plumivox --post-guard status`로 확인합니다. AI는 일시 중지로 게시가 멈추면 스스로 실행해도 되며, MCP에는 해제 도구가 없습니다.
 - **거부 로그:** 기본값은 꺼짐입니다. `--rejection-log on|off|status|show|clear`는 가려 처리한 X의 거부 메시지를 1~30일 동안 로컬에 보관합니다.
 

@@ -17,7 +17,7 @@ Windows x64 或 Apple Silicon Mac、Google Chrome，以及 Claude Code 或 Codex
 ## 初始设置
 
 1. `plumivox.exe --setup` 注册账号（设置名称，以及不带 `@` 的 X 用户名）。`--set-default-account <name>` 只更改默认账号。
-2. `plumivox --login [--account NAME]` 打开该账号专用的 Chrome。手动登录，然后关闭它。
+2. `plumivox --login [--account NAME]` 打开该账号专用的 Chrome。手动登录，然后关闭它。不想用命令时，AI 会调用 `login_account` 打开同一个窗口；登录并关闭窗口后，请告诉 AI。
 3. `plumivox --setup --check` 在不使用 Chrome 和网络的情况下检查本地设置。然后让 AI 调用 `list_accounts` 和 `check_session`。
 
 请参阅[设置指南](docs/setup.md)和[账号配置](docs/configuration.md)。
@@ -28,6 +28,7 @@ Windows x64 或 Apple Silicon Mac、Google Chrome，以及 Claude Code 或 Codex
 | --- | --- |
 | `list_accounts` | 账号及就绪状态；不启动 Chrome |
 | `check_session` | 只读的登录检查 |
+| `login_account` | 在 X 登录页面打开该账号的 Chrome，由你手动登录（不等待窗口关闭，立即返回） |
 | `get_my_posts` | 你自己的帖子（每次调用最多 50 条） |
 | `get_tweets` | 按 ID 获取公开帖子（最多 20 条） |
 | `get_following_feed` | 主页的“正在关注”标签页；跳过广告 |
@@ -43,7 +44,7 @@ Windows x64 或 Apple Silicon Mac、Google Chrome，以及 Claude Code 或 Codex
 
 帖子绝不会自动重发，每次调用最多只点击一次发布按钮。无法确认的结果是 `POST_UNCERTAIN`：再次发帖之前请先检查 `get_my_posts`。
 
-- `SESSION_REQUIRED`（请运行 `--login`）、`ACCOUNT_MISMATCH` 和 `ACCOUNT_DUPLICATE` 不会发送任何内容。
+- `SESSION_REQUIRED`（AI 调用 `login_account`，或请运行 `--login`）、`ACCOUNT_MISMATCH` 和 `ACCOUNT_DUPLICATE` 不会发送任何内容。
 - **发帖暂停：** 按 X 用户名计算，由整台电脑共享。此时 `post_tweet` 会返回带有 `retryAfter` 的 `POST_COOLDOWN`。使用 `plumivox --post-guard clear` 解除（无需确认，解除所有账号；可用 `--account 设置名` 或 `--user X用户名` 缩小范围）。用 `plumivox --post-guard status` 查看状态。当暂停导致无法发帖时，AI 可以自行运行它；MCP 中没有解除工具。
 - **拒绝日志：** 默认关闭；`--rejection-log on|off|status|show|clear` 会把经过脱敏的 X 拒绝文本在本地保留 1 到 30 天。
 

@@ -17,7 +17,7 @@ Windows x64 o un Mac con Apple Silicon, Google Chrome, y Claude Code o Codex. Si
 ## Configuración inicial
 
 1. `plumivox.exe --setup` registra la cuenta (nombre del ajuste y nombre de usuario de X sin `@`). `--set-default-account <name>` cambia solo la cuenta predeterminada.
-2. `plumivox --login [--account NAME]` abre el Chrome dedicado de la cuenta. Inicia sesión a mano y ciérralo.
+2. `plumivox --login [--account NAME]` abre el Chrome dedicado de la cuenta. Inicia sesión a mano y ciérralo. Sin comando: la IA llama a `login_account`, que abre la misma ventana; avisa a la IA cuando hayas iniciado sesión y cerrado la ventana.
 3. `plumivox --setup --check` verifica los ajustes locales sin Chrome ni red. Después pide a la IA que llame a `list_accounts` y `check_session`.
 
 Consulta la [guía de configuración](docs/setup.md) y la [configuración de cuentas](docs/configuration.md).
@@ -28,6 +28,7 @@ Consulta la [guía de configuración](docs/setup.md) y la [configuración de cue
 | --- | --- |
 | `list_accounts` | Cuentas y su disponibilidad; no inicia Chrome |
 | `check_session` | Comprobación de inicio de sesión de solo lectura |
+| `login_account` | Abre el Chrome de la cuenta en la página de inicio de sesión de X para que inicies sesión a mano; vuelve sin esperar a que se cierre la ventana |
 | `get_my_posts` | Tus propias publicaciones (hasta 50 por llamada) |
 | `get_tweets` | Publicaciones públicas por ID (hasta 20) |
 | `get_following_feed` | La pestaña «Siguiendo» de la página de inicio; se omiten los anuncios |
@@ -43,7 +44,7 @@ Las llamadas de feed y de búsqueda devuelven hasta `limit` publicaciones (20 po
 
 Una publicación nunca se reenvía automáticamente y cada llamada pulsa el botón de publicar como máximo una vez. Un resultado sin confirmar es `POST_UNCERTAIN`: revisa `get_my_posts` antes de volver a publicar.
 
-- `SESSION_REQUIRED` (ejecuta `--login`), `ACCOUNT_MISMATCH` y `ACCOUNT_DUPLICATE` no envían nada.
+- `SESSION_REQUIRED` (la IA llama a `login_account`, o ejecuta `--login`), `ACCOUNT_MISMATCH` y `ACCOUNT_DUPLICATE` no envían nada.
 - **Pausa de publicación:** por nombre de usuario de X, compartida en todo el PC. Entonces `post_tweet` devuelve `POST_COOLDOWN` con `retryAfter`. La levantas con `plumivox --post-guard clear` (todas las cuentas, sin confirmación; acótala con `--account <nombre>` o `--user <usuario de X>`). Consúltala con `plumivox --post-guard status`. Una IA puede ejecutarlo por sí misma cuando la pausa detiene la publicación; no hay herramienta MCP para ello.
 - **Registro de rechazos:** desactivado por defecto; `--rejection-log on|off|status|show|clear` conserva localmente, de 1 a 30 días, el texto de rechazo de X censurado.
 

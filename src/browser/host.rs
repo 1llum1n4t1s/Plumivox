@@ -7,7 +7,8 @@
 //! - 操作ごとに自分のタブを作り（`Target.createTarget` → `attachToTarget`）、終わったら閉じる
 //! - 画面なしで、残りのページタブ（`sessions.json` に記録された期限内のタブ）が無ければ `Browser.close`
 //! - `sessions.json`: 操作の後も残すタブ（targetId・pid・期限だけ）。他のプロセスが、期限切れ・pid 消滅・実体の無いタブを片付ける
-//! - ログイン用（`--login`）の口は [`BrowserHost::open_login_window`]（ポートも CDP も無い普通の Chrome。窓が閉じるまで待つ）
+//! - ログイン用（`--login`）の口は [`BrowserHost::open_login_window`]（ポートも CDP も無い普通の Chrome。窓が閉じるまで待つ）。
+//!   MCP の `login_account` は [`BrowserHost::open_login_window_in_background`]（同じ窓を開き、閉じるのは待たずに返す）
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -295,6 +296,79 @@ impl BrowserHost {
         // ロック待ちではなく `ProfileInUse` を受け取る
         Ok(LoginWindow { chrome, lock })
     }
+
+    /// MCP の `login_account` 用。[`Self::open_login_window`] で窓を開き、窓が閉じるのは待たずに返す。
+    ///
+    /// 窓を閉じるまでの待ち（[`LoginWindow::wait_closed_notifying`]）は背景のスレッドへ渡す。ロックはそのスレッドが
+    /// 持ち、使用中の印が付くかプロセスが終わるまで手放さない（時間切れでは手放さない）。同じスレッドが Chrome の
+    /// プロセスも回収する。取消でも Chrome は止めない（待つのをやめるだけ）。
+    /// 返すのは、印が付いて少し待っても窓が残っているとき（または印を待つ上限を過ぎたとき）。
+    /// 先に終わったら失敗にする（別の Chrome の窓へ引き渡された＝`ProfileInUse`、すぐ閉じた＝`Unavailable`）。
+    /// 本人確認はしない（利用者が窓を閉じた後に `check_session` で行う）。標準出力へは何も書かない。
+    pub fn open_login_window_in_background(
+        &self,
+        user_name: &str,
+        url: &str,
+        cancel: &CancelSignal,
+    ) -> Result<()> {
+        let window = self.open_login_window(user_name, url, cancel)?;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("plumivox-login-window".to_string())
+            .spawn(move || {
+                let released = sender.clone();
+                let end = window.wait_closed_notifying(&CancelSignal::never(), &mut || {
+                    let _ = released.send(LoginEvent::Released);
+                });
+                let _ = sender.send(LoginEvent::Ended(end));
+            })
+            .map_err(|_| {
+                BrowserError::Io("the sign-in window thread could not start".to_string())
+            })?;
+        let started = Instant::now();
+        let mut settle_until: Option<Instant> = None;
+        loop {
+            cancel.check()?;
+            let limit = settle_until.unwrap_or(started + LOGIN_START_WAIT);
+            let now = Instant::now();
+            if now >= limit {
+                return Ok(());
+            }
+            match receiver.recv_timeout((limit - now).min(Duration::from_millis(100))) {
+                Ok(LoginEvent::Released) => {
+                    settle_until = Some(Instant::now() + LOGIN_SETTLE_WAIT);
+                }
+                Ok(LoginEvent::Ended(end)) => {
+                    return Err(match end {
+                        Ok(LoginEnd::HandedOff) => BrowserError::ProfileInUse,
+                        Ok(LoginEnd::Closed) => BrowserError::Unavailable(
+                            "Chrome closed right after it started".to_string(),
+                        ),
+                        Err(error) => error,
+                    });
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(BrowserError::Io(
+                        "the sign-in window thread ended unexpectedly".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// `open_login_window_in_background` が、使用中の印が付くのを待つ上限（超えたら窓は開いたものとして返す）
+const LOGIN_START_WAIT: Duration = Duration::from_secs(15);
+/// 印が付いた後、窓がすぐ終わらない（引き渡し・起動の失敗ではない）ことを確かめる時間
+const LOGIN_SETTLE_WAIT: Duration = Duration::from_millis(1500);
+
+/// 背景スレッドから、窓を開く側へ知らせる出来事
+enum LoginEvent {
+    /// ロックを手放した（使用中の印が付いた、またはプロセスが終わった）
+    Released,
+    /// Chrome のプロセスが終わった
+    Ended(Result<LoginEnd>),
 }
 
 /// 起動時の掃除がロックを待つ上限（使用中のプロファイルは飛ばす）
@@ -368,9 +442,21 @@ impl LoginWindow {
     /// 使用中の印が付いたとき、またはプロセスが終わったときに、ロックを手放す。
     /// 取消では待つのをやめて `Cancelled`（Chrome は止めない。ロックは手放す）
     pub fn wait_closed(self, cancel: &CancelSignal) -> Result<LoginEnd> {
+        self.wait_closed_notifying(cancel, &mut || {})
+    }
+
+    /// [`Self::wait_closed`] と同じ。加えて、ロックを手放した直後に `on_release` を 1 回呼ぶ
+    pub fn wait_closed_notifying(
+        self,
+        cancel: &CancelSignal,
+        on_release: &mut dyn FnMut(),
+    ) -> Result<LoginEnd> {
         let Self { mut chrome, lock } = self;
         let mut lock = Some(lock);
-        chrome.wait_closed_releasing(cancel, &mut || drop(lock.take()))
+        chrome.wait_closed_releasing(cancel, &mut || {
+            drop(lock.take());
+            on_release();
+        })
     }
 }
 

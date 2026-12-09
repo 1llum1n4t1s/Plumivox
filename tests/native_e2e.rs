@@ -159,6 +159,7 @@ async fn native_stdio_contract() -> Result<()> {
                     "get_my_posts",
                     "get_tweets",
                     "list_accounts",
+                    "login_account",
                     "post_tweet",
                     "search_tweets"
                 ]

@@ -889,7 +889,7 @@ async fn posting(h: &mut Harness) -> Result<()> {
                     code != "HUMAN_CHECK_REQUIRED"
                         || e["nextStep"]
                             .as_str()
-                            .is_some_and(|s| s.contains("--account")),
+                            .is_some_and(|s| s.contains("login_account") && s.contains("\"main\"")),
                     "No account in nextStep for {scene}: {e}"
                 );
                 ensure!(post_clicks(&env.trace("alice")) == 0, "Clicked for {scene}");
@@ -2035,6 +2035,7 @@ async fn login_cases(h: &mut Harness) -> Result<()> {
             }
         );
     }
+    login_account_cases(h).await?;
     case!(
         h,
         "plumivox --login exits 1 when the window was closed without signing in",
@@ -2149,6 +2150,167 @@ async fn login_cases(h: &mut Harness) -> Result<()> {
                 .filter(|e| e["event"] == "launch")
                 .count();
             ensure!(launches == 1, "A second Chrome was started: {launches}");
+        }
+    );
+    Ok(())
+}
+
+/// MCP の `login_account`: 普通の Chrome の窓を開いて、窓が閉じるのは待たずに返す。
+async fn login_account_cases(h: &mut Harness) -> Result<()> {
+    case!(
+        h,
+        "login_account opens a plain Chrome window without waiting, and check_session works once the window is closed",
+        {
+            let env = one_account(h)?;
+            env.scene("alice", "plain-exit=8000")?;
+            let dir = env.profile("alice")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let opened = call_ok(&c, "login_account", json!({})).await?;
+            // 窓はまだ開いている（閉じるのを待たずに返した）。応答には設定名とユーザー名が付き、資格情報の欄は無い。
+            ensure!(
+                plumivox::browser::launcher::profile_in_use(&dir),
+                "login_account waited for the window to close"
+            );
+            ensure!(
+                opened["windowOpened"] == true
+                    && opened["account"] == "main"
+                    && opened["userName"] == "alice"
+                    && opened["nextStep"].as_str().is_some_and(|s| {
+                        s.contains("@alice")
+                            && s.contains("check_session")
+                            && s.contains("Cmd+Q")
+                            && !s.contains("plumivox --login")
+                    }),
+                "Unexpected login_account result: {opened}"
+            );
+            // 窓が開いている間は、ほかのツールも 2 回目の窓も BROWSER_PROFILE_IN_USE（追加の起動も接続もしない）。
+            for tool in ["check_session", "login_account"] {
+                let e = call_err(&c, tool, json!({})).await?;
+                ensure!(
+                    e["code"] == "BROWSER_PROFILE_IN_USE"
+                        && e["account"] == "main"
+                        && e["nextStep"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("login_account") && s.contains("Cmd+Q")),
+                    "Unexpected failure while the window is open ({tool}): {e}"
+                );
+            }
+            let trace = env.trace("alice");
+            ensure!(launches(&trace) == 1, "Unexpected launches: {trace:?}");
+            ensure!(
+                trace[0]["debugPort"] == false
+                    && trace[0]["headless"] == false
+                    && trace[0]["url"] == LOGIN_ENTRY
+                    && trace[0]["flags"]
+                        == json!([
+                            "--user-data-dir",
+                            "--no-first-run",
+                            "--no-default-browser-check"
+                        ]),
+                "The login window was not a plain Chrome on the login entry: {}",
+                trace[0]
+            );
+            ensure!(
+                trace.iter().all(|e| e["method"].is_null()),
+                "A CDP command was sent to the login window"
+            );
+            // 利用者が窓を閉じた後は、画面なしの Chrome で本人確認ができる。
+            eventually("the login window to close", || {
+                !plumivox::browser::launcher::profile_in_use(&dir)
+            })
+            .await?;
+            let checked = call_ok(&c, "check_session", json!({})).await?;
+            ensure!(
+                checked["signedIn"] == true && checked["userMatches"] == true,
+                "Unexpected check_session result: {checked}"
+            );
+            check_login_window_was_plain(&env.trace("alice"))?;
+            ensure!(post_clicks(&env.trace("alice")) == 0);
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "login_account creates the missing profile and names the account to sign in as",
+        {
+            let env = h.env(&[("one", "alice"), ("two", "bobby")], Some("one"))?;
+            let mut c = env
+                .spawn(&Opts {
+                    fake_chrome_seconds: Some("3"),
+                    ..Opts::default()
+                })
+                .await?;
+            let listed = call_ok(&c, "list_accounts", json!({})).await?;
+            ensure!(
+                listed["accounts"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().all(|x| x["browserProfile"] == "missing")),
+                "A profile existed before login_account: {listed}"
+            );
+            let opened = call_ok(&c, "login_account", json!({"account":"two"})).await?;
+            ensure!(
+                opened["account"] == "two"
+                    && opened["userName"] == "bobby"
+                    && opened["nextStep"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("@bobby")),
+                "Unexpected login_account result: {opened}"
+            );
+            let listed = call_ok(&c, "list_accounts", json!({})).await?;
+            let state = |name: &str| {
+                listed["accounts"]
+                    .as_array()
+                    .and_then(|a| a.iter().find(|x| x["account"] == name))
+                    .map(|x| x["browserProfile"].clone())
+            };
+            ensure!(
+                state("two") == Some(json!("present")) && state("one") == Some(json!("missing")),
+                "Only the chosen account gets a profile: {listed}"
+            );
+            ensure!(launches(&env.trace("alice")) == 0 && launches(&env.trace("bobby")) == 1);
+            // 偽 Chrome が自分から終わるまで待つ（ケースの片付けの前に）
+            let dir = env.profile("bobby")?;
+            eventually("the fake Chrome to end by itself", || {
+                !plumivox::browser::launcher::profile_in_use(&dir)
+            })
+            .await?;
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "login_account fails without a headless Chrome when the window passes to another Chrome",
+        {
+            let env = one_account(h)?;
+            env.scene("alice", "handoff")?;
+            let dir = env.profile("alice")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let e = call_err(&c, "login_account", json!({})).await?;
+            ensure!(e["code"] == "BROWSER_PROFILE_IN_USE", "Unexpected: {e}");
+            let headless = env
+                .trace("alice")
+                .iter()
+                .filter(|e| e["event"] == "launch" && e["headless"] == true)
+                .count();
+            ensure!(headless == 0, "A headless Chrome was started");
+            eventually("the other fake Chrome to end", || {
+                !plumivox::browser::launcher::profile_in_use(&dir)
+            })
+            .await?;
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "login_account is refused for an unknown account and does not open Chrome",
+        {
+            let env = one_account(h)?;
+            env.scene("alice", "plain-exit=500")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let e = call_err(&c, "login_account", json!({"account":"nobody"})).await?;
+            ensure!(e["code"] == "ACCOUNT_UNKNOWN", "Unexpected: {e}");
+            ensure!(launches(&env.trace("alice")) == 0, "Chrome was started");
+            close(&mut c).await?;
         }
     );
     Ok(())

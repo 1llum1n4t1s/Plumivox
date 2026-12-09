@@ -313,6 +313,84 @@ fn cancelling_the_wait_leaves_the_login_window_open() {
 }
 
 #[test]
+fn a_background_login_window_returns_while_the_window_is_open_and_refuses_other_operations() {
+    let state = TempState::new();
+    let host = BrowserHost::new(Some(state.path())).with_lock_wait(Duration::from_millis(200));
+    let dir = host.profile_dir("alice").unwrap();
+    std::fs::write(dir.join("fake-scenario.txt"), "plain-exit=6000").unwrap();
+
+    host.open_login_window_in_background("alice", LOGIN_URL, &never())
+        .unwrap();
+    // 窓はまだ開いている（閉じるのを待たずに返した）。ロックは手放していて、ほかの操作は ProfileInUse
+    assert!(profile_in_use(&dir));
+    let error = host
+        .with_page("alice", Purpose::Read, &never(), |_| Ok(()))
+        .unwrap_err();
+    assert_eq!(error, BrowserError::ProfileInUse);
+    // 2回目の窓も開かない
+    let error = host
+        .open_login_window_in_background("alice", LOGIN_URL, &never())
+        .unwrap_err();
+    assert_eq!(error, BrowserError::ProfileInUse);
+    let trace = read_trace(&dir);
+    assert_eq!(launches(&trace), 1);
+    assert_eq!(trace[0]["debugPort"], false);
+    assert_eq!(trace[0]["url"], LOGIN_URL);
+    assert!(methods(&trace).is_empty());
+    // 窓が閉じた後は、普通に使える
+    wait_for("the fake Chrome to end by itself", || !profile_in_use(&dir));
+    host.with_page("alice", Purpose::Read, &never(), |_| Ok(()))
+        .unwrap();
+}
+
+#[test]
+fn a_slow_starting_background_login_window_keeps_the_lock_until_it_marks_the_profile() {
+    let state = TempState::new();
+    let host = BrowserHost::new(Some(state.path())).with_lock_wait(Duration::from_millis(200));
+    let dir = host.profile_dir("alice").unwrap();
+    std::fs::write(
+        dir.join("fake-scenario.txt"),
+        "slow-mark=7000,plain-exit=3000",
+    )
+    .unwrap();
+
+    // 印が付く前に返さない（待ち上限の範囲内）。返った後は、印が付いていて窓が開いている
+    host.open_login_window_in_background("alice", LOGIN_URL, &never())
+        .unwrap();
+    assert!(profile_in_use(&dir));
+    assert_eq!(launches(&read_trace(&dir)), 1);
+    wait_for("the fake Chrome to end by itself", || !profile_in_use(&dir));
+}
+
+#[test]
+fn a_background_login_window_that_hands_over_to_another_chrome_fails() {
+    let state = TempState::new();
+    let host = BrowserHost::new(Some(state.path()));
+    let dir = host.profile_dir("alice").unwrap();
+    std::fs::write(dir.join("fake-scenario.txt"), "handoff").unwrap();
+
+    let error = host
+        .open_login_window_in_background("alice", LOGIN_URL, &never())
+        .unwrap_err();
+    assert_eq!(error, BrowserError::ProfileInUse);
+    wait_for("the other fake Chrome to end", || !profile_in_use(&dir));
+}
+
+#[test]
+fn a_background_login_window_that_closes_right_away_fails() {
+    let state = TempState::new();
+    let host = BrowserHost::new(Some(state.path()));
+    let dir = host.profile_dir("alice").unwrap();
+    std::fs::write(dir.join("fake-scenario.txt"), "plain-exit=200").unwrap();
+
+    let error = host
+        .open_login_window_in_background("alice", LOGIN_URL, &never())
+        .unwrap_err();
+    assert!(matches!(error, BrowserError::Unavailable(_)), "{error:?}");
+    assert!(!profile_in_use(&dir));
+}
+
+#[test]
 fn a_login_window_that_hands_over_to_another_chrome_is_reported() {
     let state = TempState::new();
     let host = BrowserHost::new(Some(state.path()));

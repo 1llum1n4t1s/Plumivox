@@ -73,6 +73,8 @@ macOSでは`"$pluginRoot/dist/plumivox" --setup --set-default-account blog_posti
 
 macOSでは`"$pluginRoot/dist/plumivox" --login --account main`を使います。
 
+コマンドを使いたくないときは、AIに頼めます。AIが`check_session`で未ログインを知ると、MCPツール`login_account`で同じChromeの窓を開き、利用者に伝えます。利用者が窓でログインして閉じたことをAIへ伝えると、AIが`check_session`で確かめます。`login_account`は窓を開くだけで、Xのユーザー名・パスワード・2FAの入力は代行も保存もしません。窓が開いている間は、ほかの操作が`BROWSER_PROFILE_IN_USE`になります。
+
 1. 普通のChrome（そのアカウント専用のプロファイル。ポートもCDPも付けない）が開き、Xのログイン画面を表示します。
 2. 利用者が、Chromeの画面でユーザー名・パスワード・2FAを入力してログインし、終わったらChromeの窓を閉じます。Plumivoxはこの間、ブラウザに一切接続せず、窓が閉じられるまで待ちます（時間制限なし。Ctrl+Cで待つのをやめられ、Chromeは閉じません）。
 3. 窓が閉じたら、画面なしで1回だけ、ログイン中のアカウントが設定の`user_name`と同じかを確かめ、同じなら「ログインしました」と表示します。ログイン状態は、専用プロファイルに残ります。
@@ -88,7 +90,7 @@ macOSでは`"$pluginRoot/dist/plumivox" --login --account main`を使います�
 
 別のアカウントでログインしてしまったときは、`--login`は待ち続けず終了コード3で終わります。そのプロファイルのChromeでログアウトしてから、`--login`を実行し直してください。`--setup`から呼んだ場合は、不一致を`LOGIN_MISMATCH`として報告し、そのアカウントはログイン済みとして扱いません（プロファイルは消しません）。
 
-ログインが切れたとき（Xの都合でセッションが失効したときなど）も、同じ`--login`をやり直します。AI側には`SESSION_REQUIRED`として返り、本人にこのPCでPlumivoxのサインインを実行してもらうよう案内します。
+ログインが切れたとき（Xの都合でセッションが失効したときなど）も、同じ`--login`をやり直します（AIの`login_account`でも構いません）。AI側には`SESSION_REQUIRED`として返り、AIが`login_account`で窓を開いて、本人にサインインしてもらうよう案内します。
 
 ## 3. 投稿せずに確認する
 
@@ -103,7 +105,7 @@ macOSでは`"$pluginRoot/dist/plumivox" --setup --check`を使います。確認
 - 設定ファイルが読めて、形式が正しい。
 - アカウントを選べる（複数登録で既定が無いとき、既定が不正なときはエラー）。
 - Xユーザー名が正しい形式で、同じユーザー名が複数のアカウントに重複していない（`USER_DUPLICATE_IN_SETTINGS`・`ACCOUNT_DUPLICATE`）。
-- そのアカウントのプロファイルのフォルダーがある（無いと`BROWSER_PROFILE_MISSING`。`--login`で作る）。
+- そのアカウントのプロファイルのフォルダーがある（無いと`BROWSER_PROFILE_MISSING`。`--login`か`login_account`で作る）。
 - Google Chromeの場所が分かる（無いと`BROWSER_UNAVAILABLE`）。
 - 設定ファイルの所有者と権限。
 
@@ -114,9 +116,9 @@ macOSでは`"$pluginRoot/dist/plumivox" --setup --check`を使います。確認
 | 状況 | 確認する場所 |
 | --- | --- |
 | `BROWSER_UNAVAILABLE` | Google Chromeを入れる。別のブラウザ（Edge・Braveなど）は使えない |
-| `SESSION_REQUIRED` | `plumivox --login --account 設定名`で、Chromeの画面からログインし直す |
-| `ACCOUNT_MISMATCH` | プロファイルが別のXアカウントでログインしている。Chromeの画面でログアウトして、設定のユーザーでログインし直す（`--login`）。または設定の`user_name`を直す |
-| `BROWSER_PROFILE_IN_USE` | ログインで開いたChromeの画面が残っている。そのウィンドウを閉じてやり直す |
+| `SESSION_REQUIRED` | AIに`login_account`で窓を開いてもらい（または`plumivox --login --account 設定名`）、Chromeの画面からログインし直す |
+| `ACCOUNT_MISMATCH` | プロファイルが別のXアカウントでログインしている。Chromeの画面でログアウトして、設定のユーザーでログインし直す（`login_account`または`--login`）。または設定の`user_name`を直す |
+| `BROWSER_PROFILE_IN_USE` | ログインで開いたChromeの画面（`--login`または`login_account`）が残っている。そのウィンドウを閉じてやり直す |
 | `BROWSER_BUSY` | 同じアカウントの別の操作が使用中。少し待ってやり直す |
 | `BROWSER_UNEXPECTED_SCREEN` | Xの画面が想定と違う。AIが`browser_snapshot`・`browser_action`で邪魔なものを閉じて、続行できる（[想定外の画面で止まったとき](configuration.md#想定外の画面で止まったときbrowser_snapshotbrowser_action)） |
 | `RATE_LIMITED` | Xのレート制限。自動では再試行しない。時間をおく |

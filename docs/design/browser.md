@@ -10,7 +10,7 @@
 | `src/browser/chrome.rs` / `launcher.rs` / `host.rs` | Chromeの特定、起動・接続、プロファイルの排他、タブの寿命、`sessions.json` |
 | `src/browser/page_script.js` / `script.rs` / `select.rs` / `snapshot.rs` / `network.rs` | ページ内スクリプト、要素選択と禁止判定、画面構造の伏字、通信の観測 |
 | `src/x/` | X固有の手順（URL・本人確認・投稿・結果判定・読み取り・cursor・汎用操作） |
-| `src/login_cli.rs` | `plumivox --login` |
+| `src/login_cli.rs` | `plumivox --login`（MCPの`login_account`は`server.rs`と`host.rs`の`open_login_window_in_background`） |
 
 ## Chromeの場所と起動・プロファイルと排他
 
@@ -38,7 +38,7 @@
 
 ## ログインCLI
 
-`plumivox --login`は、専用プロファイルの普通のChromeをCDPなしで画面ありで開き、利用者が窓を閉じるまで接続せずに待つ。閉じた後に1回だけ本人確認する（終了コード0〜3）。ログインの入力は代行も保存もしない。[詳細](../agents/login-and-identity.md#ログインcli)。
+`plumivox --login`は、専用プロファイルの普通のChromeをCDPなしで画面ありで開き、利用者が窓を閉じるまで接続せずに待つ。閉じた後に1回だけ本人確認する（終了コード0〜3）。ログインの入力は代行も保存もしない。コマンドを使わずに済むよう、MCPの`login_account`が同じ窓を開き、窓が閉じるのは待たずに返す（本人確認は利用者が閉じた後に`check_session`）。[詳細](../agents/login-and-identity.md#ログインcli)。
 
 ## 設計判断
 
@@ -49,4 +49,4 @@
 
 ## 投稿欄で止まったときの追加欄
 
-投稿欄のクリック後・入力後に`SETTLE_BEFORE_CLICK`（8秒）待っても投稿欄が整わないと、段階`composerStep`（`afterClick`・`afterTyping`）と画面の区分`pageArea`（`urls::page_area`の固定語）を付ける。生のパス・本文は出さない。`pageArea`が`humanCheck`（`/account/access`）なら`HUMAN_CHECK_REQUIRED`にし、記録・冷却・タブ保持をせず、本人が`plumivox --login`で解く案内を返す。検知を避ける偽装はしない。
+投稿欄のクリック後・入力後に`SETTLE_BEFORE_CLICK`（8秒）待っても投稿欄が整わないと、段階`composerStep`（`afterClick`・`afterTyping`）と画面の区分`pageArea`（`urls::page_area`の固定語）を付ける。生のパス・本文は出さない。`pageArea`が`humanCheck`（`/account/access`）なら`HUMAN_CHECK_REQUIRED`にし、記録・冷却・タブ保持をせず、AIが`login_account`で窓を開き、本人が解く案内を返す。検知を避ける偽装はしない。

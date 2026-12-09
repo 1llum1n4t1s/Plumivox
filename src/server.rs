@@ -6,6 +6,7 @@ use crate::{
     },
     config::{self, AccountStore, XAccount},
     error::{AppError, Result},
+    login_cli::LOGIN_URL,
     post_guard, rejection_log,
     x::{
         account_check::{self, SETTLE_WAIT, SessionState},
@@ -651,6 +652,25 @@ impl Server {
         Ok(result)
     }
 
+    /// 専用プロファイルの Chrome を、X のログイン画面で画面ありで開く（利用者が手でサインインするため）。
+    /// ポートも CDP も付けない普通の Chrome で、開いたら窓が閉じるのは待たずに返す（本人確認は、利用者が窓を閉じた後に
+    /// `check_session` で行う）。X の資格情報は扱わず、入力を代行しない。自動で再試行せず、冷却ガードには触れない。
+    /// 標準出力へは何も書かない（`login_cli` の案内は使わない）。
+    async fn login_account(&self, selected: &XAccount, cancel: CancellationToken) -> Result<Value> {
+        let host = self.browser.clone();
+        let user_name = selected.user_name.clone();
+        let signal = CancelSignal::new(cancel);
+        tokio::task::spawn_blocking(move || {
+            host.open_login_window_in_background(&user_name, LOGIN_URL, &signal)
+        })
+        .await
+        .map_err(|_| internal_error())??;
+        Ok(json!({
+            "windowOpened": true,
+            "nextStep": account_check::login_window_opened_next_step(&selected.user_name),
+        }))
+    }
+
     /// アカウント一覧。設定名・既定・ユーザー名・`browserProfile`（専用プロファイルの有無）・
     /// `postConfigured`（ユーザー名が正しい形式で、プロファイルがある）を返す。
     /// 設定の読み取りは `x_accounts`（と旧設定のユーザー名・既定）の 1 回だけ。
@@ -691,7 +711,8 @@ impl Server {
         self.sweep().await;
         match name {
             "browser_snapshot" | "browser_action" | "post_tweet" | "check_session"
-            | "get_my_posts" | "get_tweets" | "get_following_feed" | "search_tweets" => {
+            | "login_account" | "get_my_posts" | "get_tweets" | "get_following_feed"
+            | "search_tweets" => {
                 // アカウントを使うツール。選んだアカウントの設定名とユーザー名を、成功・失敗のどちらの応答にも付ける。
                 // 選べなかった（`ACCOUNT_*`）ときは、呼び出しが指定した設定名だけを付ける。
                 let selected = match self.accounts.get_x_account(account).await {
@@ -725,6 +746,7 @@ impl Server {
             }
             "post_tweet" => self.post_tweet(selected, input, cancel).await,
             "check_session" => self.check_session(selected, cancel).await,
+            "login_account" => self.login_account(selected, cancel).await,
             _ => self.read_tool(name, selected, input, cancel).await,
         }
     }
@@ -1154,6 +1176,17 @@ mod tests {
                 schema,
             );
             assert_eq!(input, Ok(json!({"text":"hello", "images":[]})));
+        }
+
+        #[test]
+        fn login_account_takes_only_an_optional_account() {
+            let schema = tool_schema("login_account");
+            assert_eq!(validate(&json!({}), schema), Ok(json!({})));
+            assert_eq!(
+                validate(&json!({"account":"main","password":"x"}), schema),
+                Ok(json!({"account":"main"}))
+            );
+            assert_eq!(validate(&json!({"account":""}), schema), Err(()));
         }
 
         #[test]

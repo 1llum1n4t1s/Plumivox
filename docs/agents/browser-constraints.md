@@ -4,8 +4,8 @@ Chromeの起動・プロファイル・CDP・ページ内スクリプト・投�
 
 - 対応するブラウザはGoogle Chromeだけ。場所の特定（`chrome.rs`）に本番で使える上書き手段を足さない。試験用ビルド（`test-fixture`）は環境変数`PLUMIVOX_BROWSER_TEST_CHROME`の偽Chromeだけを見て、無ければ`BROWSER_UNAVAILABLE`で止め、本物を探さない。
 - Chromeは自動化フラグなしで、`--remote-debugging-port=0`と`DevToolsActivePort`で起動し、接続は`ws://`のloopbackだけにする。画面なしは`--headless=new`とユーザーエージェントの書き換え、Windowsは`CREATE_NO_WINDOW`。普段使いのChromeとは`--user-data-dir`を分け、触らない。
-- プロファイルはXのユーザー名ごと（`<状態ルート>/browser/<hash>/`）で、秘密と同等に扱う。中身（Cookie・ローカルストレージなど）を読まず、写さず、応答・診断・状態ファイルに出さない。作るのは`--login`とSetupの導入時だけで、投稿・読み取りはプロファイルが無ければChromeを起動せず`SESSION_REQUIRED`で止める。
-- 同じプロファイルの起動・接続・1回の操作・閉じる判断は`plumivox-profile.lock`で直列化する（読み取り20秒・投稿30秒で`BROWSER_BUSY`）。共有の常駐プロセスを置かない。投稿手順は1回の`with_page`の中で完結させる。デバッグポートなしで同じプロファイルが開いていたら`BROWSER_PROFILE_IN_USE`で何もせず、`--login`中のChrome（ポートなし）も同じコードで止め、閉じない。
+- プロファイルはXのユーザー名ごと（`<状態ルート>/browser/<hash>/`）で、秘密と同等に扱う。中身（Cookie・ローカルストレージなど）を読まず、写さず、応答・診断・状態ファイルに出さない。作るのは`--login`・MCPの`login_account`とSetupの導入時だけで、投稿・読み取りはプロファイルが無ければChromeを起動せず`SESSION_REQUIRED`で止める。
+- 同じプロファイルの起動・接続・1回の操作・閉じる判断は`plumivox-profile.lock`で直列化する（読み取り20秒・投稿30秒で`BROWSER_BUSY`）。共有の常駐プロセスを置かない。投稿手順は1回の`with_page`の中で完結させる。デバッグポートなしで同じプロファイルが開いていたら`BROWSER_PROFILE_IN_USE`で何もせず、`--login`・`login_account`の窓のChrome（ポートなし）も同じコードで止め、閉じない。
 - 操作ごとに自分のタブを開いて閉じ、画面なしで残りのタブが無ければChromeを終える。残すタブは`sessions.json`（`targetId`・プロセスID・期限だけ）に記録し、期限切れ・プロセス消滅は他のプロセスが閉じる。stdioが終わるときは、どの終わり方でも自分の残りタブを閉じる。
 - 通信の観測は`x.com`の`/i/api/graphql/<queryId>/<操作名>`と`upload.x.com`の応答だけで、本文は10MiBまで。要求ヘッダー・Cookie・認可の値を読まず、残さない（`cdp-trace.json`にも出さない）。
 - ページ内スクリプト（`page_script.js`）は手書きのES2020でビルド工程を持たず、候補を集めてJSONで返すだけにする（例外は`scrollPostButton`での投稿ボタンのスクロールだけ。詳細は [browser.md](../design/browser.md)）。利用者の入力値をJSの文字列に埋め込まない（引数は`Runtime.callFunctionOn`の`arguments`、文字入力は`Input.insertText`）。article内の本文テキストを持ち出さない。要素の選択は候補がちょうど1つのときだけで、中心が覆われた要素は押さない。
