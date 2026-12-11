@@ -9,7 +9,8 @@
 //
 // Collected: visible elements of the top frame that intersect the viewport and have a role or a
 // data-testid. Not collected: input[type=hidden], iframes and their content, zero-size or
-// off-screen elements, elements with visibility:hidden.
+// off-screen elements, elements with visibility:hidden. One exception: with `scrollPostButton`, the composer's
+// text box (tweetTextarea_*) is kept even when wholly off-screen, so its text can be compared (hit is false).
 // Each candidate also carries `hitTarget`: the nearest operable element at its centre point (what a
 // click there would really reach), and `containsArticle`. Probe mode ({ probe: { x, y } }) returns
 // only { v: 1, hitTarget } for one point.
@@ -378,7 +379,16 @@ function (opts) {
     var y0 = Math.max(0, rect.top);
     var x1 = Math.min(width, rect.right);
     var y1 = Math.min(height, rect.bottom);
-    if (!(x1 > x0 && y1 > y0)) return null;
+    if (!(x1 > x0 && y1 > y0)) {
+      // post_tweet's own checks (scrollPostButton) bring the post button into the window. With long text and an
+      // image preview the composer can then lie wholly outside the window, yet its text must still be compared
+      // before the click. Keep only that text box, never as a click target (hit is false, center is off-window).
+      if (!(o.scrollPostButton === true && /^tweetTextarea_/.test(testid) && inComposer(el))) return null;
+      x0 = rect.left;
+      y0 = rect.top;
+      x1 = rect.right;
+      y1 = rect.bottom;
+    }
     var style = getComputedStyle(el);
     if (style.visibility === "hidden" || style.display === "none") return null;
 

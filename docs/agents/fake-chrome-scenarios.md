@@ -14,7 +14,7 @@
 | `tests/setup_velopack_e2e.rs` / `cli-stub.rs` | Setup（Velopack）の隔離E2E（[Setup](setup-velopack.md)）。`cargo xtask test-e2e`に含まれず、`test-setup-velopack-e2e`で別に流す |
 | `src/`内の単体テスト | 純粋関数（要素選択・禁止判定・伏字・冷却の規則・cursor・加重文字数・設定の選択など）。`cargo test --locked --lib`はChromeを起動しない |
 
-任意検証`cargo test --locked --lib real_chrome_page_script -- --ignored`だけは、本物のChromeで手元のHTMLを開いて`page_script.js`を確かめる（x.comには触れず、必須の5コマンドにも含めない）。
+任意検証`cargo test --locked --lib real_chrome_ -- --ignored`（`real_chrome_page_script`と、画像のプレビューで高くなった投稿欄の`real_chrome_post_button_scroll_keeps_composer`）だけは、本物のChromeで手元のHTMLを開いて`page_script.js`を確かめる（x.comには触れず、必須の5コマンドにも含めない）。
 
 ## 偽Chromeの場面
 

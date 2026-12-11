@@ -384,6 +384,69 @@ document.getElementById("shadowWrap").attachShadow({mode:"open"}).innerHTML="<bu
     #[test]
     #[ignore = "needs a real Chrome (PLUMIVOX_BROWSER_TEST_CHROME)"]
     fn real_chrome_page_script() {
+        with_real_chrome("s9a", FIXTURE, inspect);
+    }
+
+    /// 本文と大きい画像のプレビューで投稿欄が窓より高いとき、投稿ボタンを窓へ寄せても、
+    /// 投稿欄（本文の照合に使う）が窓の外へ押し出されない
+    #[test]
+    #[ignore = "needs a real Chrome (PLUMIVOX_BROWSER_TEST_CHROME)"]
+    fn real_chrome_post_button_scroll_keeps_composer() {
+        with_real_chrome("s9b", TALL_COMPOSER_FIXTURE, inspect_tall_composer);
+    }
+
+    const TALL_COMPOSER_FIXTURE: &str = r##"<!doctype html><meta charset="utf-8">
+<style>body{margin:0}</style>
+<div style="height:120px"></div>
+<div id="root">
+<div data-testid="tweetTextarea_0" role="textbox" contenteditable="true" style="height:220px;border:1px solid #888">text</div>
+<div data-testid="attachments" style="height:900px"><div role="group" style="height:880px;background:#ccc"></div></div>
+<button data-testid="tweetButtonInline" style="height:36px">Post</button>
+</div>
+<div style="height:600px"></div>"##;
+
+    fn inspect_tall_composer(page: &CdpPage, cancel: &CancelSignal) {
+        let options = ScriptOptions {
+            scroll_post_button: true,
+            ..ScriptOptions::default()
+        };
+        let view = collect(page, &options, cancel).unwrap();
+        let composer = view
+            .candidates
+            .iter()
+            .filter(|c| c.testid == "tweetTextarea_0")
+            .count();
+        let button = view
+            .candidates
+            .iter()
+            .filter(|c| c.testid == "tweetButtonInline")
+            .count();
+        assert_eq!((composer, button), (1, 1), "{:?}", view.candidates);
+        let composer = view
+            .candidates
+            .iter()
+            .find(|c| c.testid == "tweetTextarea_0")
+            .unwrap();
+        // 本文は照合に使えるが、窓の外なので押す対象にはならない
+        assert_eq!(composer.value.as_deref(), Some("text"), "{composer:?}");
+        assert!(
+            !composer.hit && composer.rect.y + composer.rect.h <= 0.0,
+            "{composer:?}"
+        );
+        assert!(select::check_click(composer).is_err(), "{composer:?}");
+        // 寄せない収集（通常の読み取り）では、これまでどおり窓の外の要素は出ない
+        let plain = collect(page, &ScriptOptions::default(), cancel).unwrap();
+        assert!(
+            plain
+                .candidates
+                .iter()
+                .all(|c| c.testid != "tweetTextarea_0"),
+            "{:?}",
+            plain.candidates
+        );
+    }
+
+    fn with_real_chrome(dir: &str, fixture: &str, inspect: fn(&CdpPage, &CancelSignal)) {
         let chrome = std::env::var_os("PLUMIVOX_BROWSER_TEST_CHROME").expect("chrome path");
         /// 途中の失敗（panic）でも一時フォルダーを片付ける（Chrome の終了が遅れたときのために少し待って再試行する）
         struct Cleanup(std::path::PathBuf);
@@ -397,11 +460,11 @@ document.getElementById("shadowWrap").attachShadow({mode:"open"}).innerHTML="<bu
                 }
             }
         }
-        let work = std::env::temp_dir().join("s9a");
+        let work = std::env::temp_dir().join(dir);
         let _cleanup = Cleanup(work.clone());
         std::fs::create_dir_all(&work).unwrap();
         let html = work.join("fixture.html");
-        std::fs::write(&html, FIXTURE).unwrap();
+        std::fs::write(&html, fixture).unwrap();
         let url = url::Url::from_file_path(&html).unwrap().to_string();
         let cancel = CancelSignal::never();
         let mut chrome = launch_or_attach(
