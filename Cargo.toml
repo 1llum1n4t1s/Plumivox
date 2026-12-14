@@ -55,7 +55,7 @@ regex = "1"
 chrono = { version = "0.4", features = ["clock"] }
 url = "2"
 unicode-normalization = "0.1"
-twitter-text = "0.3.1"
+twitter-text = "0.4.0"
 dirs = "7"
 # CDP（Chrome DevTools Protocol）の同期 WebSocket。loopback への ws:// だけで使い、TLS・圧縮は不要。
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
