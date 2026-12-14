@@ -1048,9 +1048,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash",
  "indexmap",
@@ -1322,9 +1322,9 @@ dependencies = [
 
 [[package]]
 name = "twitter-text"
-version = "0.3.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c3ff6228013136fbe9fdcae2157979fe41bd85bbf2c67d2530b8005ab93bc85"
+checksum = "3935629c9ca40a2f16fa7ec1a4abd9c169674807e734e16f9d295b5cb686162d"
 dependencies = [
  "emojis",
  "idna",
@@ -1340,9 +1340,9 @@ dependencies = [
 
 [[package]]
 name = "twitter_text_config"
-version = "0.3.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "756a434126850a38fcfc747e8ac18841a5a67254d2cd0cd31cf79cd40930fab7"
+checksum = "974c33f14ccb9455bf0e7175d99baf80c52f65b1c7a22b0eececc2af2a6f12e7"
 dependencies = [
  "serde",
  "serde_derive",
@@ -1351,9 +1351,9 @@ dependencies = [
 
 [[package]]
 name = "twitter_text_parser"
-version = "0.3.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0368256e0e814780df1755abcc6f9cf24c1cc75192bad088f8c0f2abf4d9c7e"
+checksum = "22c36c7f546cc17b9a2a0e36542c1eed215cb737864b804040e31eaf5a026c49"
 dependencies = [
  "pest",
  "pest_derive",
