@@ -2,7 +2,8 @@
 //!
 //! AGENTS.md の「CI の手順は Rust、PowerShell スクリプトを使わない」に従い、Remnifold の
 //! `scripts/velopack/pack-windows.ps1`・`publish-r2.ps1` に相当する処理をここで行う。外部ツールは
-//! Velopack CLI（`vpk` 1.3.39-g8d2844f）、署名の Sigilune、R2 転送の curl だけを呼ぶ。
+//! Velopack CLI（`vpk`。NuGet の最新安定版で、Cargo.toml の velopack crate の版と一致するもの）、署名の
+//! Sigilune、R2 転送と版の解決の curl だけを呼ぶ。
 //!
 //! - `velopack-pack`: `vpk pack` で Setup・`releases.win.json`・full nupkg を作る。`--sign` は Sigilune の
 //!   署名テンプレートで全 PE と Setup に署名し、署名後に nupkg 内の全 PE と Setup の署名者を検証する
@@ -29,8 +30,8 @@ use std::{
 pub(crate) const PROD_PACK_ID: &str = "PlumivoxApp";
 /// 隔離E2E用の packId。本番の Run 値・Uninstall の項目・導入先と衝突しない。
 pub(crate) const TEST_PACK_ID: &str = "PlumivoxVelopackTest";
-/// 要求する Velopack CLI の版（crate の `velopack = "=1.3.39-g8d2844f"` と揃える）。
-const VPK_VERSION: &str = "1.3.39-g8d2844f";
+/// vpk の版一覧（最新安定版の解決に使う。crate の版との一致は `require_vpk` が照合する）。
+const VPK_INDEX_URL: &str = "https://api.nuget.org/v3-flatcontainer/vpk/index.json";
 /// 公開バケットの名前と、その中の配信フォルダー（アプリの FEED_URL は `https://plumivox-updates.kagayoi.com/velopack`）。
 const UPDATE_BUCKET: &str = "plumivox-updates";
 const FEED_PREFIX: &str = "velopack/";
@@ -219,20 +220,91 @@ fn require_empty_plain_directory(work: &Path) -> Result {
     Ok(())
 }
 
-/// vpk の版を確かめる（`--version` は無いため `--help` の見出しで照合する。色付けの制御文字は除く）。
+/// `Cargo.toml` の velopack crate の版（`=` の固定指定の右側）。
+pub(crate) fn velopack_crate_version(manifest: &str) -> Result<String> {
+    let pattern = regex::Regex::new(r#"(?m)^velopack\s*=\s*\{[^}]*version\s*=\s*"=?([^"]+)""#)?;
+    pattern
+        .captures(manifest)
+        .and_then(|captures| captures.get(1))
+        .map(|found| found.as_str().to_string())
+        .ok_or_else(|| "Cargo.tomlのvelopack crateの版を読めません".into())
+}
+
+/// NuGet の版一覧（`index.json`）から、プレリリースを除く最新の版を選ぶ。
+pub(crate) fn latest_stable_vpk(index_json: &str) -> Result<String> {
+    let index: serde_json::Value = serde_json::from_str(index_json)?;
+    index["versions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|version| version.as_str())
+        .rfind(|version| !version.contains('-'))
+        .map(str::to_string)
+        .ok_or_else(|| "NuGetからvpkの最新安定版を解決できません".into())
+}
+
+/// vpk を用意する。NuGet の最新安定版を解決し、Cargo.toml の velopack crate の版と一致しなければ
+/// 止める（crate と vpk の版が食い違うと nupkg・更新形式の互換が崩れる恐れがあるため）。`--version` は無いので
+/// 導入済みの vpk は `--help` の見出しで照合する（色付けの制御文字は除く）。導入済みの版が違う・未導入なら
+/// `dotnet tool install --global vpk --version <版>` で入れ直す（グローバルツールは PC で1つ）。
 fn require_vpk() -> Result {
-    let output = quiet(Command::new("vpk").arg("--help"))
+    let crate_version = velopack_crate_version(&fs::read_to_string(root().join("Cargo.toml"))?)?;
+    let index = quiet(Command::new("curl").args(["-fsSL", "--max-time", "30", VPK_INDEX_URL]))
         .output()
-        .map_err(|_| "Velopack CLI（vpk）が見つかりません。dotnet tool install --global vpk --version 1.3.39-g8d2844f で導入してください")?;
+        .map_err(|_| "curlを起動できません（NuGetからvpkの最新安定版を解決するために必要です）")?;
+    if !index.status.success() {
+        return Err("NuGetからvpkの版一覧を取得できません".into());
+    }
+    let latest = latest_stable_vpk(&String::from_utf8_lossy(&index.stdout))?;
+    if latest != crate_version {
+        return Err(format!(
+            "velopack crate（{crate_version}）とvpkの最新安定版（{latest}）が違います。crateを最新安定版へ更新して再実行してください"
+        )
+        .into());
+    }
+    if installed_vpk_matches(&crate_version)? {
+        return Ok(());
+    }
+    // 版が違う・未導入なら、グローバルツールとして入れ直す（他のリポジトリの release スクリプトと同じ方式）。
+    // 未導入での uninstall の失敗は無視する。
+    let install = format!("dotnet tool install --global vpk --version {crate_version}");
+    println!("vpk {crate_version} をグローバルツールとして導入します...");
+    let _ = quiet(Command::new("dotnet").args(["tool", "uninstall", "--global", "vpk"])).output();
+    let installed = quiet(Command::new("dotnet").args([
+        "tool",
+        "install",
+        "--global",
+        "vpk",
+        "--version",
+        &crate_version,
+    ]))
+    .output()
+    .map_err(|_| format!("dotnetを起動できません。{install} で導入してください"))?;
+    if !installed.status.success() {
+        return Err(format!("vpkの導入に失敗しました。{install} を確認してください").into());
+    }
+    if !installed_vpk_matches(&crate_version)? {
+        return Err(format!(
+            "Velopack CLI {crate_version} を起動できません。{install} と PATH（%USERPROFILE%\\.dotnet\\tools）を確認してください"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// PATH 上の `vpk --help` の見出しが `Velopack CLI <版>` と一致するか（色付けの制御文字は除く）。
+/// vpk が起動できないときは false。
+fn installed_vpk_matches(version: &str) -> Result<bool> {
+    let Ok(output) = quiet(Command::new("vpk").arg("--help")).output() else {
+        return Ok(false);
+    };
     let text = String::from_utf8_lossy(&output.stdout).into_owned()
         + &String::from_utf8_lossy(&output.stderr);
     let plain = regex::Regex::new("\u{1b}\\[[0-9;]*m")?.replace_all(&text, "");
-    if !regex::Regex::new(&format!(r"\bVelopack CLI {}\b", regex::escape(VPK_VERSION)))?
-        .is_match(&plain)
-    {
-        return Err(format!("Velopack CLI {VPK_VERSION} が必要です").into());
-    }
-    Ok(())
+    Ok(
+        regex::Regex::new(&format!(r"\bVelopack CLI {}\b", regex::escape(version)))?
+            .is_match(&plain),
+    )
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
@@ -981,6 +1053,54 @@ mod tests {
         fn the_real_cargo_toml_is_readable() {
             let manifest = fs::read_to_string(root().join("Cargo.toml")).unwrap();
             assert!(package_version(&manifest).is_ok());
+        }
+    }
+
+    mod velopack_crate_version {
+        use super::*;
+
+        #[test]
+        fn the_pinned_version_without_the_equals_sign_is_read() {
+            let manifest =
+                "[dependencies]\nvelopack = { version = \"=1.2.161\", default-features = false }\n";
+            assert_eq!(velopack_crate_version(manifest).unwrap(), "1.2.161");
+        }
+
+        #[test]
+        fn a_missing_dependency_is_refused() {
+            let error = velopack_crate_version("[dependencies]\nzip = \"9\"\n")
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, "Cargo.tomlのvelopack crateの版を読めません");
+        }
+
+        #[test]
+        fn the_real_cargo_toml_is_readable() {
+            let manifest = fs::read_to_string(root().join("Cargo.toml")).unwrap();
+            assert!(velopack_crate_version(&manifest).is_ok());
+        }
+    }
+
+    mod latest_stable_vpk {
+        use super::*;
+
+        #[test]
+        fn prereleases_are_skipped_even_when_they_are_last() {
+            let index = r#"{"versions":["1.2.158","1.2.161","1.3.39-g8d2844f"]}"#;
+            assert_eq!(latest_stable_vpk(index).unwrap(), "1.2.161");
+        }
+
+        #[test]
+        fn only_prereleases_are_refused() {
+            let error = latest_stable_vpk(r#"{"versions":["1.3.39-g8d2844f"]}"#)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, "NuGetからvpkの最新安定版を解決できません");
+        }
+
+        #[test]
+        fn text_that_is_not_json_is_refused() {
+            assert!(latest_stable_vpk("not json").is_err());
         }
     }
 
