@@ -1,4 +1,5 @@
-//! 公開バケットの旧版清掃（`velopack-publish` が、配信の全工程に成功した後にだけ呼ぶ）。
+//! 公開バケットの旧版清掃（`velopack-publish` が、配信の全工程に成功した後にだけ呼ぶ）と、清掃で旧版の成果物が
+//! 消えた後の旧版の再配信を止める版の新旧の検査（`ensure_not_older`。最初の PUT より前に呼ぶ）。
 //!
 //! 版付きの成果物（`PlumivoxApp-<x.y.z>-full.nupkg`・`PlumivoxApp-<x.y.z>-<channel>-Setup.exe`）は新規作成のみで
 //! 増え続けるため、バケットの保存量が無料枠を超えないよう、最新と直前の 1 版だけを残す。清掃は補助であり、
@@ -32,6 +33,70 @@ type Version = (u64, u64, u64);
 pub(super) struct Listed {
     pub(super) key: String,
     pub(super) modified: Option<i64>,
+}
+
+/// 公開済みの一覧の最大版が今回の版より新しければ、何も置かずに失敗させる（`--allow-older` で許す）。
+/// 旧版のタグでの再実行は、清掃で旧版の nupkg が消えていると版付きの照合で止まらず、固定名の Setup と
+/// 一覧が旧版へ置き換わるため、最初の PUT より前に止める。
+///
+/// 初回配信（公開済みの一覧が無い）と、公開済みの一覧を取得・解釈できない場合は、配信を妨げない側に倒して
+/// 警告つきで通す（一覧が壊れたままでも新しい版の配信で直せるようにするため。取得できない通信障害なら、
+/// 続く PUT と読み直しの照合が失敗して何も公開されない）。
+pub(super) fn ensure_not_older(store: &Store, options: &PublishOptions) -> Result {
+    let name = format!("releases.{}.json", options.channel);
+    let local = fs::read(options.packages.join(&name))?;
+    let remote = match store.get_object(&format!("{FEED_PREFIX}{name}"), MAX_MANIFEST) {
+        Ok(remote) => remote,
+        Err(error) => {
+            eprintln!(
+                "警告: 公開済みの一覧を取得できないため、版の新旧を確かめずに配信します: {error}"
+            );
+            None
+        }
+    };
+    check_not_older(&local, remote.as_deref(), options.allow_older)
+}
+
+/// `ensure_not_older` の判定（副作用なし）。今回の一覧が読めなければ失敗にする。
+fn check_not_older(local: &[u8], remote: Option<&[u8]>, allow_older: bool) -> Result {
+    let published = manifest_assets(local)?
+        .into_iter()
+        .map(|(_, version)| version)
+        .max()
+        .ok_or("今回の一覧が空です")?;
+    let Some(remote) = remote else {
+        return Ok(());
+    };
+    let current = match manifest_assets(remote) {
+        Ok(assets) => assets.into_iter().map(|(_, version)| version).max(),
+        Err(error) => {
+            eprintln!(
+                "警告: 公開済みの一覧を解釈できないため、版の新旧を確かめずに配信します: {error}"
+            );
+            return Ok(());
+        }
+    };
+    match current {
+        Some(current) if current > published => {
+            let text = |(major, minor, patch): Version| format!("{major}.{minor}.{patch}");
+            if allow_older {
+                println!(
+                    "公開済みの版（{}）より古い版（{}）を、--allow-olderの指定により配信します",
+                    text(current),
+                    text(published)
+                );
+                Ok(())
+            } else {
+                Err(format!(
+                    "公開済みの版（{}）が今回の版（{}）より新しいため、何も置きません（意図したロールバックだけ --allow-older で許可します）",
+                    text(current),
+                    text(published)
+                )
+                .into())
+            }
+        }
+        _ => Ok(()),
+    }
 }
 
 /// 旧版を清掃し、削除した件数を返す。
@@ -429,6 +494,66 @@ mod tests {
         }
     }
 
+    mod check_not_older {
+        use super::*;
+
+        fn check(local: &[&str], remote: Option<&[&str]>, allow_older: bool) -> Result {
+            let remote = remote.map(manifest);
+            check_not_older(&manifest(local), remote.as_deref(), allow_older)
+        }
+
+        #[test]
+        fn a_newer_published_version_is_refused() {
+            let message = check(&["1.0.2"], Some(&["1.0.3"]), false)
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains("公開済みの版（1.0.3）"), "{message}");
+            assert!(message.contains("今回の版（1.0.2）"), "{message}");
+        }
+
+        #[test]
+        fn versions_are_compared_as_numbers_here_too() {
+            assert!(check(&["1.0.9"], Some(&["1.0.10"]), false).is_err());
+            assert!(check(&["1.0.10"], Some(&["1.0.9"]), false).is_ok());
+        }
+
+        #[test]
+        fn the_same_version_passes() {
+            assert!(check(&["1.0.2"], Some(&["1.0.2"]), false).is_ok());
+        }
+
+        #[test]
+        fn a_newer_version_than_the_published_one_passes() {
+            assert!(check(&["1.0.3"], Some(&["1.0.2"]), false).is_ok());
+        }
+
+        #[test]
+        fn the_newest_published_asset_decides() {
+            assert!(check(&["1.0.2"], Some(&["1.0.1", "1.0.3"]), false).is_err());
+        }
+
+        #[test]
+        fn no_published_manifest_passes() {
+            assert!(check(&["1.0.2"], None, false).is_ok());
+        }
+
+        #[test]
+        fn the_flag_allows_an_older_version() {
+            assert!(check(&["1.0.2"], Some(&["1.0.3"]), true).is_ok());
+        }
+
+        #[test]
+        fn an_unreadable_published_manifest_passes() {
+            assert!(check_not_older(&manifest(&["1.0.2"]), Some(b"not json"), false).is_ok());
+            assert!(check_not_older(&manifest(&["1.0.2"]), Some(b"{}"), false).is_ok());
+        }
+
+        #[test]
+        fn an_unreadable_new_manifest_is_refused() {
+            assert!(check_not_older(b"not json", None, false).is_err());
+        }
+    }
+
     mod parse_listing {
         use super::*;
 
@@ -538,6 +663,15 @@ mod tests {
         }
 
         fn run(responses: Vec<(&'static str, Vec<u8>)>) -> (Result<usize>, Vec<String>) {
+            run_with(responses, false, prune)
+        }
+
+        /// 今回の一覧が 1.0.2 のフォルダーに対し、偽サーバーの応答を並べて `action` を実行する。
+        fn run_with<T>(
+            responses: Vec<(&'static str, Vec<u8>)>,
+            allow_older: bool,
+            action: impl FnOnce(&Store, &PublishOptions) -> Result<T>,
+        ) -> (Result<T>, Vec<String>) {
             let directory = std::env::temp_dir().join(format!(
                 "velopack-prune-{}-{}",
                 std::process::id(),
@@ -553,9 +687,10 @@ mod tests {
                 channel: "win".into(),
                 pack_id: PROD_PACK_ID.into(),
                 dry_run: false,
+                allow_older,
             };
             let (store, handle) = crate::r2::tests::server(responses);
-            let result = prune(&store, &options);
+            let result = action(&store, &options);
             let requests = handle.join().unwrap();
             fs::remove_dir_all(directory).unwrap();
             let text = requests
@@ -563,6 +698,44 @@ mod tests {
                 .map(|request| String::from_utf8_lossy(request).to_lowercase())
                 .collect();
             (result, text)
+        }
+
+        fn guard(
+            responses: Vec<(&'static str, Vec<u8>)>,
+            allow_older: bool,
+        ) -> (Result, Vec<String>) {
+            run_with(responses, allow_older, ensure_not_older)
+        }
+
+        #[test]
+        fn a_newer_published_version_is_refused_after_one_read() {
+            let (result, requests) = guard(vec![("200 OK", manifest(&["1.0.3"]))], false);
+            assert!(result.unwrap_err().to_string().contains("何も置きません"));
+            assert_eq!(requests.len(), 1);
+        }
+
+        #[test]
+        fn the_published_manifest_is_read_from_the_feed() {
+            let (_, requests) = guard(vec![("200 OK", manifest(&["1.0.2"]))], false);
+            assert!(requests[0].starts_with("get /velopack/releases.win.json "));
+        }
+
+        #[test]
+        fn a_newer_published_version_is_allowed_with_the_flag() {
+            let (result, _) = guard(vec![("200 OK", manifest(&["1.0.3"]))], true);
+            assert!(result.is_ok());
+        }
+
+        #[test]
+        fn a_missing_published_manifest_is_a_first_publish() {
+            let (result, _) = guard(vec![("404 Not Found", vec![])], false);
+            assert!(result.is_ok());
+        }
+
+        #[test]
+        fn an_unreadable_published_manifest_does_not_block() {
+            let (result, _) = guard(vec![("500 Internal Server Error", vec![])], false);
+            assert!(result.is_ok());
         }
 
         #[test]

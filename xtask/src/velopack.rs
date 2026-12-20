@@ -12,7 +12,8 @@
 //! - `velopack-publish`: 公開バケット `plumivox-updates` の `velopack/` へ置く。版付きの成果物は新規作成のみ
 //!   （既存なら内容を照合し、違えば失敗）、固定名（最新を指す Setup・`releases.<channel>.json` など）は
 //!   置き換え、`releases.<channel>.json` を最後に置く。全て成功した後に旧版を清掃する（`prune.rs`。
-//!   最新と直前の 1 版を残す。失敗は警告にとどめ、配信は成功のまま）。
+//!   最新と直前の 1 版を残す。失敗は警告にとどめ、配信は成功のまま）。公開済みより古い版は、`--allow-older`
+//!   が無ければ最初の PUT より前に拒否する。
 //! - `test-setup-velopack-e2e`: テスト用 packId で未署名の 9.0.0・9.0.1 を梱包し、
 //!   `tests/setup_velopack_e2e.rs` を起動する（本物の導入・登録・Run キーの値には触れない）。
 mod prune;
@@ -532,6 +533,8 @@ struct PublishOptions {
     channel: String,
     pack_id: String,
     dry_run: bool,
+    /// 公開済みより古い版の配信（ロールバック）を許す。既定では、公開済みの版より古い版は何も置かずに拒否する。
+    allow_older: bool,
 }
 
 impl PublishOptions {
@@ -539,7 +542,7 @@ impl PublishOptions {
         let options = parse_options(
             args,
             &["--packages", "--channel", "--pack-id"],
-            &["--dry-run"],
+            &["--dry-run", "--allow-older"],
         )?;
         let value = |name: &str| options.get(name).cloned().flatten();
         let parsed = Self {
@@ -550,6 +553,7 @@ impl PublishOptions {
             channel: value("--channel").unwrap_or_else(|| "win".into()),
             pack_id: value("--pack-id").unwrap_or_else(|| PROD_PACK_ID.into()),
             dry_run: options.contains_key("--dry-run"),
+            allow_older: options.contains_key("--allow-older"),
         };
         if !parsed
             .channel
@@ -676,6 +680,9 @@ fn publish(options: &PublishOptions) -> Result {
         return Err(format!("{UPDATE_ENV_PREFIX}BUCKETは{UPDATE_BUCKET}にしてください").into());
     }
     let store = Store::from_env_prefix(UPDATE_ENV_PREFIX)?;
+    // 最初の PUT より前に、公開済みより古い版の再配信（旧版の再実行）を拒否する。旧版の成果物は清掃で消えているため、
+    // 版付きの照合で止まらず、固定名の Setup と一覧が旧版へ置き換わってしまう。
+    prune::ensure_not_older(&store, options)?;
     publish_uploads(&store, &options.packages, &uploads)?;
     println!("https://{UPDATE_BUCKET}.kagayoi.com/{FEED_PREFIX} へ公開しました");
     // 旧版の清掃は配信の全工程に成功した後にだけ行う。補助の処理なので、失敗しても配信は成功のままにする。
@@ -1632,6 +1639,27 @@ mod tests {
         }
     }
 
+    mod publish_options {
+        use super::*;
+
+        fn parse(extra: &[&str]) -> PublishOptions {
+            let packages = work_text();
+            let mut args = vec!["--packages", packages.as_str()];
+            args.extend(extra);
+            PublishOptions::parse(&strings(&args)).unwrap()
+        }
+
+        #[test]
+        fn an_older_version_is_refused_by_default() {
+            assert!(!parse(&[]).allow_older);
+        }
+
+        #[test]
+        fn the_flag_allows_an_older_version() {
+            assert!(parse(&["--allow-older"]).allow_older);
+        }
+    }
+
     mod publish {
         use super::*;
 
@@ -1642,6 +1670,7 @@ mod tests {
                 channel: "win".into(),
                 pack_id: PROD_PACK_ID.into(),
                 dry_run: true,
+                allow_older: false,
             });
             fs::remove_dir_all(directory).unwrap();
             result

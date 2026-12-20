@@ -100,7 +100,7 @@ WindowsのSetupは、上記の非公開成果物とは別の公開バケット`p
 
 ### CIで梱包・公開する
 
-`v<版>`タグ（Cargo.tomlの版と一致する、`main`の祖先の軽量タグ）のpushで、「Distribution」の`velopack` jobが起動します。`windows` jobの成功後に実行されるため、`windows`が失敗すると配信されません（`workflow_run`は既定ブランチのrefで動き、版タグ限定のEnvironmentに拒否されるため使いません）。公開済みの版を同じ`v<版>`で再実行すると、版付きの成果物の照合で失敗して公開バケットは何も変わりません。ジョブは次を順に行います。
+`v<版>`タグ（Cargo.tomlの版と一致する、`main`の祖先の軽量タグ）のpushで、「Distribution」の`velopack` jobが起動します。`windows` jobの成功後に実行されるため、`windows`が失敗すると配信されません（`workflow_run`は既定ブランチのrefで動き、版タグ限定のEnvironmentに拒否されるため使いません）。公開済みの版を同じ`v<版>`で再実行すると、再梱包で内容が変わるため版付きの成果物の照合で失敗し、固定名と`releases.win.json`は変わりません。公開済みより**古い**版のタグでの再実行（古いrunのRe-runを含む）は、旧版の成果物が[旧版の清掃](#旧版の清掃)で消えていると版付きの照合で止まらないため、`velopack-publish`が最初のPUTより前に公開済みの`releases.win.json`の最大版と比べて拒否し、何も置きません。意図したロールバックだけ、版タグからの手動起動（`gh workflow run distribution.yml --ref v<版> -f allow_older=true`）で許可します（`velopack-publish --allow-older`）。公開済みの一覧が無い（初回配信）か取得・解釈できないときは、配信を妨げないよう警告つきで通します。ジョブは次を順に行います。
 
 1. 固定Git URLから対象commitを取得・照合し、Rust 1.100.1とVelopack CLI（NuGetの最新安定版を解決して`dotnet tool install --global vpk --version <版>`で導入する。Cargo.tomlのvelopack crateの版と違えば`cargo xtask`が止まる。ローカルでも`cargo xtask`が同じ方法で入れ直す）を用意する。
 2. `cargo xtask ci-velopack-tag`でタグ（`GITHUB_REF_TYPE=tag`）名`v<版>`とCargo.tomlの版の一致、`cargo xtask check`、`cargo xtask test-setup-velopack-e2e`（未署名のテスト用packIdで隔離E2E）。

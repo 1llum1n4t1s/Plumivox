@@ -450,7 +450,7 @@ fn main() -> Result {
 }
 
 /// 引数なし・不明なコマンドで示す一覧。main の分岐と r2・ci の入口を合わせて載せる。
-const USAGE: &str = "cargo xtask build | build-unsigned | check | licenses | test-e2e | test-setup-e2e | test-setup-velopack-e2e | velopack-pack --work <dir> [--sign] [--binary <exe>] [--pack-id <id> --version <x.y.z>] | velopack-publish --packages <dir> [--channel win] [--dry-run] | artifact-upload | artifact-download | ci-<command>";
+const USAGE: &str = "cargo xtask build | build-unsigned | check | licenses | test-e2e | test-setup-e2e | test-setup-velopack-e2e | velopack-pack --work <dir> [--sign] [--binary <exe>] [--pack-id <id> --version <x.y.z>] | velopack-publish --packages <dir> [--channel win] [--dry-run] [--allow-older] | artifact-upload | artifact-download | ci-<command>";
 
 #[cfg(test)]
 mod artifact_tests {
