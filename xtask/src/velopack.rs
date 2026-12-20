@@ -11,9 +11,12 @@
 //!   （CI では署名用 Secrets を渡す step で cargo・build script を動かさないため、先の step のビルド物を渡す）。
 //! - `velopack-publish`: 公開バケット `plumivox-updates` の `velopack/` へ置く。版付きの成果物は新規作成のみ
 //!   （既存なら内容を照合し、違えば失敗）、固定名（最新を指す Setup・`releases.<channel>.json` など）は
-//!   置き換え、`releases.<channel>.json` を最後に置く。
+//!   置き換え、`releases.<channel>.json` を最後に置く。全て成功した後に旧版を清掃する（`prune.rs`。
+//!   最新と直前の 1 版を残す。失敗は警告にとどめ、配信は成功のまま）。
 //! - `test-setup-velopack-e2e`: テスト用 packId で未署名の 9.0.0・9.0.1 を梱包し、
 //!   `tests/setup_velopack_e2e.rs` を起動する（本物の導入・登録・Run キーの値には触れない）。
+mod prune;
+
 use crate::{
     Result, cargo_build, cargo_build_package, quiet,
     r2::{MAX_FILE, PutMode, Store},
@@ -675,6 +678,14 @@ fn publish(options: &PublishOptions) -> Result {
     let store = Store::from_env_prefix(UPDATE_ENV_PREFIX)?;
     publish_uploads(&store, &options.packages, &uploads)?;
     println!("https://{UPDATE_BUCKET}.kagayoi.com/{FEED_PREFIX} へ公開しました");
+    // 旧版の清掃は配信の全工程に成功した後にだけ行う。補助の処理なので、失敗しても配信は成功のままにする。
+    match prune::prune(&store, options) {
+        Ok(0) => println!("旧版の清掃: 削除する対象はありません"),
+        Ok(count) => println!("旧版の清掃: {count}件を削除しました"),
+        Err(error) => {
+            eprintln!("警告: 旧版の清掃を行いませんでした（配信は成功しています）: {error}")
+        }
+    }
     Ok(())
 }
 

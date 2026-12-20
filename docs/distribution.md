@@ -76,7 +76,7 @@ cargo xtask artifact-download --commit <commit> --run <run> --attempt <attempt> 
 
 ## 保持と検証範囲
 
-CIはlatestを更新せず、古い成果物を自動削除しません。管理者が必要なcommit・run・attemptを確認して保持し、不要と判断したprefixだけを手動で削除します。失敗したattemptの不完全なprefixも対象を照合してから清掃します。バケットのライフサイクルルールを追加する場合は、必要な配布候補を消さない保持期間を別途決めてください。
+非公開バケット`plumivox-artifacts`の成果物について、CIはlatestを更新せず、古い成果物を自動削除しません（公開バケット`plumivox-updates`の旧版は[旧版の清掃](#旧版の清掃)で自動的に削除します）。管理者が必要なcommit・run・attemptを確認して保持し、不要と判断したprefixだけを手動で削除します。失敗したattemptの不完全なprefixも対象を照合してから清掃します。バケットのライフサイクルルールを追加する場合は、必要な配布候補を消さない保持期間を別途決めてください。
 
 ローカルでは`cargo test --locked --package xtask`で入力・manifest・サイズ・ハッシュと、偽HTTPサーバーを使うcurl転送の条件を確認できます。実R2への認証・保存・取得とGitHub Actionsの全工程は実行結果で確認する必要があります。この構成の追加だけでは実クラウド・CIの実行確認は完了していません。
 
@@ -107,6 +107,19 @@ WindowsのSetupは、上記の非公開成果物とは別の公開バケット`p
 3. 既定の機能だけで`plumivox.exe`をreleaseビルドし、`cargo xtask licenses`とxtask自体のビルドも済ませる。
 4. 署名用Secretsを渡すstepでは**cargoを動かさず**、先にビルドしたxtaskを直接実行して`velopack-pack --sign --binary <plumivox.exe>`を行う（Sigiluneの署名テンプレートで全PEとSetupに署名し、Setupとnupkg内の全PEの署名者・Certumの発行者・タイムスタンプを検証する）。
 5. Sigiluneからサインアウトし、R2のSecretsだけを渡すstepで`velopack-publish`を実行する。版付きの成果物（nupkg・版付きSetup）は`If-None-Match: *`の新規作成のみで、既存なら内容を照合して違えば失敗する。固定名（`PlumivoxApp-win-Setup.exe`・`assets.win.json`・`RELEASES`）は置き換え、`releases.win.json`を最後に置く。置いた全オブジェクトを読み直してSHA256を照合する。
+6. 配信の全工程に成功した後にだけ、旧版を清掃する（[旧版の清掃](#旧版の清掃)）。
+
+### 旧版の清掃
+
+`plumivox-updates`の保存量を無料枠に収めるため、`velopack-publish`は配信後に、版付きの成果物（`velopack/PlumivoxApp-<x.y.z>-full.nupkg`・`velopack/PlumivoxApp-<x.y.z>-win-Setup.exe`）のうち**最新と直前の1版**だけを残して古い版を削除します。更新確認が読む`releases.win.json`・`RELEASES`・`assets.win.json`と固定名の`PlumivoxApp-win-Setup.exe`、既知の形式でないキーは消しません。
+
+- 清掃は補助です。失敗（一覧・`releases.win.json`の取得、形式不正、一覧の切り詰め、参照先がバケットに無い、削除の失敗、List・Delete権限の不足）は何も消さないか途中で止め、警告を出すだけで配信は成功のままにします。資格情報は配信と同じ`PLUMIVOX_UPDATES_R2_*`で、増やしません。
+- 削除の前に、公開済みの`releases.win.json`が今回の版を指し、その参照先が全てバケットにあることと、今回の版がバケットの最新の版であることを確かめます。古い版の再配信（ロールバック）のときは何も消しません。
+- 版は数値で比べます（`1.0.10`は`1.0.9`より新しい）。
+- 直近24時間以内に書かれたオブジェクトと、書込み時刻を読めないオブジェクトは消しません（別の版の配信と並行しても、一覧に未配置の新しい成果物を消さないため）。
+- 選別は副作用のない関数（`xtask/src/velopack/prune.rs`の`plan_prune`）で行い、単体テストで保持・削除・数値比較・直近保護・ロールバック時の中止を確かめます。実R2へのDELETEを使うテストはありません。実R2でのList・Deleteの認証は、次の配信のログ（`旧版の清掃:`の行）で確かめます。
+
+手動で清掃したい場合も、この方針（最新と直前の1版、一覧が指すファイルと固定名は残す）に従います。
 
 ### 手元で確認する
 
