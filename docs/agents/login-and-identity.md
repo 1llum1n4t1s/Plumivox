@@ -27,7 +27,7 @@
 
 `x/account_check.rs`が、どのツールでも最初にログイン状態と本人を確かめる。
 
-- ログイン前の画面（`/login`・`/i/flow/login`・入口）なら`SESSION_REQUIRED`。左のタブの`a[data-testid=AppTabBar_Profile_Link]`のhrefが設定のユーザー名と（大文字小文字を無視して）違えば`ACCOUNT_MISMATCH`。どちらも何も送らない。`data-testid`の無い画面では、`page_script.js`が主メニューから本人のリンクを1つに決められたときだけ同じtestidを付けて返し、照合の規則は変えない（決め方は [browser.md](../design/browser.md#data-testidの無い画面)）。決められなければ判定保留のまま`BROWSER_UNEXPECTED_SCREEN`で止まる。
+- ログイン前の画面（`/login`・`/i/flow/login`・入口）なら`SESSION_REQUIRED`。左のタブの`a[data-testid=AppTabBar_Profile_Link]`のhrefが設定のユーザー名と（大文字小文字を無視して）違えば`ACCOUNT_MISMATCH`。どちらも何も送らない。人間チェックの画面（`/account/access`）なら、待たずに`HUMAN_CHECK_REQUIRED`（`login_account`で窓を開き、本人が解く案内つき）。`data-testid`の無い画面では、`page_script.js`が主メニューから本人のリンクを1つに決められたときだけ同じtestidを付けて返し、照合の規則は変えない（決め方は [browser.md](../design/browser.md#data-testidの無い画面)）。決められなければ判定保留のまま`BROWSER_UNEXPECTED_SCREEN`で止まる。
 - 描画が遅れるので、判定できるまで最大20秒、0.5秒おきに見る。
 - `nextStep`は英語の固定文で、(1) 呼ぶMCPツール`login_account`（設定名が分かれば`account`の引数つき。設定名以外の値は載せない）、(2) 利用者が窓で手でサインインして窓を閉じる（macOSはCmd+Q）こと、(3) 資格情報を入力・要求せず、利用者が終わったと言うまで`check_session`・`login_account`を呼ばず、その後にもう一度そのツールを呼ぶこと、(4) AIはサインインできないので黙って諦めず、呼べないとき（サブエージェントなど）は親へ報告すること、を含む。設定名は`stamp_account`が`account_check::name_login_account`で入れる。`check_session`の`nextStep`も同じ文。`BROWSER_PROFILE_IN_USE`にも（`nextStep`が無いときだけ）「窓を閉じてもらい、終わったと言うまで待ち、`login_account`を呼び直さず`check_session`で確かめ、投稿・読み取り中だったなら通ってからそのツールを呼び直す」の固定文（どのツールの失敗にも付くので、再試行の指示は呼んだツールによらない書き方にする）を付ける。CLIのコマンド名（`plumivox --login`）は`nextStep`に書かない。
 - `check_session`は同じ確認を読み取り専用で行い、`{signedIn, userMatches}`を返す（未ログインはエラーではない）。

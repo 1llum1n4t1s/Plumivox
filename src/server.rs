@@ -15,7 +15,7 @@ use crate::{
             self, ActionKind, ActionRequest, Closing, NewSession, PostBinding, SessionStore,
         },
         outcome,
-        post::{self, PostRequest, PostRun, RejectionSink},
+        post::{self, PostDeadline, PostRequest, PostRun, RejectionSink},
         read, urls,
     },
 };
@@ -116,6 +116,10 @@ fn validate_with_patterns<'schema>(
             {
                 return Err(());
             }
+            // `20.0` のような整数は整数にして渡す（後段の `as_u64` は小数の形を受け付けない）
+            if schema["type"] == "integer" && input.is_f64() {
+                return Ok(json!(number as i64));
+            }
             Ok(input.clone())
         }
         Some("array") => {
@@ -184,6 +188,7 @@ impl Server {
         selected: &XAccount,
         input: &Value,
         cancel: CancellationToken,
+        deadline: PostDeadline,
     ) -> Result<Value> {
         let post = {
             let input = input.clone();
@@ -290,6 +295,7 @@ impl Server {
         let joined = tokio::task::spawn_blocking(move || -> Result<Option<PostRun>> {
             let staging_root = host.profile_dir(&user_name)?.join("uploads");
             let request = PostRequest {
+                deadline,
                 rejection: task_sink.as_ref(),
                 user_name: &user_name,
                 post: &post,
@@ -335,6 +341,7 @@ impl Server {
             record,
             kept,
             kept_path,
+            tab_closed,
         } = run;
         // 止まったタブの扱い: 続きでまた止まったら同じセッションを更新し、そうでなければ終える。
         match (&claimed, kept) {
@@ -356,7 +363,10 @@ impl Server {
                         "BROWSER_BUSY" | "BROWSER_PROFILE_IN_USE"
                     )
                 );
-                if retryable {
+                if tab_closed {
+                    // タブはもう無い。プロファイルのロックを待って閉じ直さない
+                    self.sessions.remove(&claimed.id);
+                } else if retryable {
                     self.sessions.release_busy(&claimed.id);
                 } else {
                     self.discard_session(claimed).await;
@@ -582,7 +592,7 @@ impl Server {
             }
             // タブが無くなっていた（閉じられた・期限切れ・別プロセスが片付けた）。
             Ok(Ok(None)) => {
-                self.sessions.remove(&claimed.id);
+                self.discard_session(&claimed).await;
                 Err(interactive::session_invalid())
             }
             Ok(Err(error)) => {
@@ -708,6 +718,8 @@ impl Server {
 
     async fn call(&self, name: &str, input: &Value, cancel: CancellationToken) -> Result<Value> {
         let account = input["account"].as_str();
+        // 投稿の期限は、掃除やロックの待ちより前の呼び出し開始から数える
+        let deadline = PostDeadline::start(std::time::Instant::now());
         self.sweep().await;
         match name {
             "browser_snapshot" | "browser_action" | "post_tweet" | "check_session"
@@ -724,7 +736,9 @@ impl Server {
                         return Err(error);
                     }
                 };
-                let result = self.account_tool(name, &selected, input, cancel).await;
+                let result = self
+                    .account_tool(name, &selected, input, cancel, deadline)
+                    .await;
                 stamp_account(result, &selected)
             }
             "list_accounts" => self.list_accounts().await,
@@ -739,12 +753,13 @@ impl Server {
         selected: &XAccount,
         input: &Value,
         cancel: CancellationToken,
+        deadline: PostDeadline,
     ) -> Result<Value> {
         match name {
             "browser_snapshot" | "browser_action" => {
                 self.browser_step(name, selected, input, cancel).await
             }
-            "post_tweet" => self.post_tweet(selected, input, cancel).await,
+            "post_tweet" => self.post_tweet(selected, input, cancel, deadline).await,
             "check_session" => self.check_session(selected, cancel).await,
             "login_account" => self.login_account(selected, cancel).await,
             _ => self.read_tool(name, selected, input, cancel).await,
@@ -1373,6 +1388,12 @@ mod tests {
             #[test]
             fn an_integer_schema_refuses_a_fraction() {
                 assert_eq!(check(json!(1.5), json!({"type":"integer"})), Err(()));
+            }
+
+            #[test]
+            fn an_integer_written_as_a_float_is_passed_on_as_an_integer() {
+                let value = check(json!(20.0), json!({"type":"integer"})).unwrap();
+                assert_eq!(value.as_u64(), Some(20));
             }
 
             #[test]

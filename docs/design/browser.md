@@ -59,4 +59,6 @@ Xは一部のアカウントに、`data-testid`がほとんど無い新しい画
 
 ## 投稿欄で止まったときの追加欄
 
-投稿欄のクリック後・入力後に`SETTLE_BEFORE_CLICK`（8秒）待っても投稿欄が整わないと、段階`composerStep`（`afterClick`・`afterTyping`）と画面の区分`pageArea`（`urls::page_area`の固定語）を付ける。生のパス・本文は出さない。`pageArea`が`humanCheck`（`/account/access`）なら`HUMAN_CHECK_REQUIRED`にし、記録・冷却・タブ保持をせず、AIが`login_account`で窓を開き、本人が解く案内を返す。検知を避ける偽装はしない。
+投稿欄のクリック後・入力後に`SETTLE_BEFORE_CLICK`（8秒）待っても投稿欄が整わないと、段階`composerStep`（`afterClick`・`afterTyping`）と画面の区分`pageArea`（`urls::page_area`の固定語）を付ける。生のパス・本文は出さない。画面が人間チェック（`/account/access`。`pageArea`の`humanCheck`）なら、投稿欄の段階に限らず、本人確認（投稿・読み取り4ツール・`check_session`の`observe_session`・`require_ready`）でも待たずに`HUMAN_CHECK_REQUIRED`にし、記録・冷却・タブ保持をせず、AIが`login_account`で窓を開き、本人が解く案内を返す。画像を送った後は、`stage`・`uploadAttempts`・記録を保つ。検知を避ける偽装はしない。
+
+投稿欄と投稿ボタンは、押す直前に押す点の当たり判定を確かめる。投稿欄は窓の中の部分から選んだ点が外れていれば中心を使い、その中心も確かめ直して、外れていれば止める。どちらも、移動と待ちの間にずれていれば押さない（移動もクリックも繰り返さず、`BROWSER_UNEXPECTED_SCREEN`）。欄の中の子要素に当たる点は、`hitTargetAt`が操作できる祖先（欄そのもの）の情報を返すので、同じ対象とみなす。

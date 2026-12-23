@@ -1,6 +1,6 @@
 //! 続き取得の cursor（v3）。
 //!
-//! 形は `{v:3, tool, account, userName, conditions, boundary:{oldestId, time}}` を base64url にしたもので、
+//! 形は `{v:3, tool, account, userName, conditions, boundary:{oldestId, time, order?}}` を base64url にしたもので、
 //! 署名はない（改変検知ではなく、別ツール・別アカウント・別条件への流用と形式違いの拒否が目的）。
 //! 復号では全欄を厳密に検証し、旧 v2（`plumivox-feed.`・`plumivox-search.`）は形式違いとして拒否する。
 
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, Result};
-use crate::x::timeline::is_post_id;
+use crate::x::timeline::{compare_ids, is_post_id};
 
 const PREFIX: &str = "plumivox-cursor.v3.";
 /// cursor 全体の長さの上限
@@ -25,6 +25,21 @@ pub struct Boundary {
     pub oldest_id: String,
     /// その投稿の時刻（エポック秒）
     pub time: i64,
+    /// その投稿がいた項目（会話の組）の並び順の ID。応答から読めたときだけ付く（無い cursor も受け付ける）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<String>,
+}
+
+impl Boundary {
+    /// ID は数字、時刻は 0 以上、並び順は投稿の ID 以上（組の中の最大の ID なので）
+    fn is_valid(&self) -> bool {
+        is_post_id(&self.oldest_id)
+            && self.time >= 0
+            && self
+                .order
+                .as_deref()
+                .is_none_or(|o| is_post_id(o) && compare_ids(o, &self.oldest_id).is_ge())
+    }
 }
 
 /// cursor を結び付ける対象（復号で全て一致を確かめる）
@@ -69,9 +84,9 @@ fn invalid() -> AppError {
     )
 }
 
-/// cursor を作る。境界の ID が数字でない・時刻が負のときは `None`
+/// cursor を作る。境界の形が正しくないときは `None`
 pub fn encode(binding: &Binding, boundary: &Boundary) -> Option<String> {
-    if !is_post_id(&boundary.oldest_id) || boundary.time < 0 {
+    if !boundary.is_valid() {
         return None;
     }
     let wire = Wire {
@@ -105,8 +120,7 @@ pub fn decode(cursor: &str, binding: &Binding) -> Result<Boundary> {
         && wire.account == binding.account
         && wire.user_name == binding.user_name.to_ascii_lowercase()
         && wire.conditions == binding.conditions
-        && is_post_id(&wire.boundary.oldest_id)
-        && wire.boundary.time >= 0;
+        && wire.boundary.is_valid();
     if matches {
         Ok(wire.boundary)
     } else {
@@ -131,6 +145,7 @@ mod tests {
         Boundary {
             oldest_id: "1002".into(),
             time: 1_539_202_764,
+            order: Some("1005".into()),
         }
     }
 
@@ -176,6 +191,8 @@ mod tests {
             ok.replace(r#""oldestId":"1""#, r#""oldestId":"x1""#),
             ok.replace(r#""time":1"#, r#""time":-1"#),
             ok.replace(r#""time":1}"#, r#""time":1,"extra":1}"#),
+            ok.replace(r#""time":1}"#, r#""time":1,"order":"x1"}"#),
+            ok.replace(r#""time":1}"#, r#""time":1,"order":"0"}"#),
             ok.replace(r#""conditions":"h","#, ""),
         ] {
             assert_eq!(
@@ -189,7 +206,8 @@ mod tests {
                 &b,
                 &Boundary {
                     oldest_id: "x".into(),
-                    time: 1
+                    time: 1,
+                    order: None,
                 }
             )
             .is_none()

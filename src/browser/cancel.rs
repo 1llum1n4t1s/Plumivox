@@ -12,22 +12,28 @@ use super::BrowserError;
 
 /// 同期処理から確かめる取消合図（複製しても同じ取消を指す）
 #[derive(Debug, Clone, Default)]
-pub struct CancelSignal(Option<CancellationToken>);
+pub struct CancelSignal(Option<CancellationToken>, Option<Instant>);
 
 impl CancelSignal {
     /// tokio の取消トークンに結び付ける
     pub fn new(token: CancellationToken) -> CancelSignal {
-        CancelSignal(Some(token))
+        CancelSignal(Some(token), None)
     }
 
     /// 取消されない合図
     pub fn never() -> CancelSignal {
-        CancelSignal(None)
+        CancelSignal(None, None)
+    }
+
+    /// 同じ取消に加えて、`at` を過ぎても取消された扱いにする合図（期限で待ちを打ち切る）
+    pub fn until(&self, at: Instant) -> CancelSignal {
+        CancelSignal(self.0.clone(), Some(at))
     }
 
     /// 取消が要求されたか
     pub fn is_cancelled(&self) -> bool {
         self.0.as_ref().is_some_and(CancellationToken::is_cancelled)
+            || self.1.is_some_and(|at| Instant::now() >= at)
     }
 
     /// 取消が要求されていたら `Err(Cancelled)`

@@ -188,6 +188,38 @@ fn cancelling_stops_waiting_for_a_response() {
 }
 
 #[test]
+fn a_bounded_navigation_counts_the_command_reply_within_its_limit() {
+    let (url, server) = fake_server(move |mut ws| {
+        while let Some(cmd) = read_command(&mut ws) {
+            // Page.navigate の応答は遅れ、load は来ない
+            if cmd["method"] == "Page.navigate" {
+                std::thread::sleep(Duration::from_millis(1000));
+            }
+            send_json(
+                &mut ws,
+                json!({ "id": cmd["id"], "result": { "loaderId": "L" } }),
+            );
+        }
+    });
+
+    let client = CdpClient::connect(&url).unwrap();
+    let page = CdpPage::new(client.clone(), "S1".to_string(), "T1".to_string());
+    let (begun, mut loader) = (Instant::now(), None);
+    let r = page.navigate_within(
+        "https://example.com/",
+        Duration::from_millis(1500),
+        &CancelSignal::never(),
+        &mut loader,
+    );
+    let elapsed = begun.elapsed();
+    assert!(matches!(r, Err(BrowserError::Timeout(_))), "{r:?}");
+    assert_eq!(loader.as_deref(), Some("L"));
+    assert!(elapsed < Duration::from_millis(2200), "{elapsed:?}");
+    client.close();
+    server.join().unwrap();
+}
+
+#[test]
 fn navigation_stays_on_the_page_when_beforeunload_opens() {
     let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
     let seen_server = seen.clone();

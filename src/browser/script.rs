@@ -380,7 +380,7 @@ document.getElementById("shadowWrap").attachShadow({mode:"open"}).innerHTML="<bu
 
     /// 本物の Chrome で、手元の HTML だけを開いて当たり判定・名前・拒否を確かめる（x.com へは接続しない）。
     /// `PLUMIVOX_BROWSER_TEST_CHROME` に chrome.exe のパスを入れて、
-    /// `cargo test --locked --lib real_chrome_page_script -- --ignored --nocapture` で実行する
+    /// `cargo test --locked --lib real_chrome_ -- --ignored --nocapture`（3件）で実行する
     #[test]
     #[ignore = "needs a real Chrome (PLUMIVOX_BROWSER_TEST_CHROME)"]
     fn real_chrome_page_script() {
@@ -470,7 +470,11 @@ document.getElementById("shadowWrap").attachShadow({mode:"open"}).innerHTML="<bu
 <a href="/mallory/status/11">1h</a><article><a href="/carol"><span dir="ltr">@carol</span></a><a href="/carol/status/10">3h</a>
 <div dir="auto" lang="en">quoted text</div></article></article>
 <article><a href="/dave"><span dir="ltr">@dave</span></a><a href="/dave/status/12">2h</a>
-<div dir="auto" lang="en">own text</div></article></main>
+<div dir="auto" lang="en">own text</div></article>
+<article><a href="/frank"><span dir="ltr">@frank</span></a><a href="/frank/status/14">4h</a>
+<div role="link"><div dir="auto" lang="en">quoted only</div></div></article>
+<article style="position:absolute;top:5000px"><a href="/erin"><span dir="ltr">@erin</span></a><a href="/erin/status/13">1h</a>
+<div dir="auto" lang="en">off screen text</div></article></main>
 <aside><a href="/bob" aria-label="Profile">bob</a></aside>"##;
 
     fn inspect_untagged(page: &CdpPage, cancel: &CancelSignal) {
@@ -530,15 +534,34 @@ document.getElementById("shadowWrap").attachShadow({mode:"open"}).innerHTML="<bu
             .filter(|c| c.tag == "article")
             .map(|c| c.author.as_deref())
             .collect();
-        assert_eq!(authors, [Some("@mallory"), Some("@carol"), Some("@dave")]);
-        let texts = crate::x::dom_timeline::read_texts(page, cancel).unwrap();
+        assert_eq!(
+            authors,
+            [
+                Some("@mallory"),
+                Some("@carol"),
+                Some("@dave"),
+                Some("@frank")
+            ]
+        );
+        // 本文は画面の外の article も返るので、候補とは順番でなく status の ID で突き合わせる
+        let contents = crate::x::dom_timeline::read_texts(page, cancel).unwrap();
+        let texts: Vec<_> = contents.iter().map(|c| &c.text).collect();
         assert_eq!(
             texts,
             [
-                ArticleText::Missing,
-                ArticleText::Nested,
-                ArticleText::Text("own text".into())
+                &ArticleText::Missing,
+                &ArticleText::Nested,
+                &ArticleText::Text("own text".into()),
+                // 引用の枠の中の文は、この投稿の本文にしない
+                &ArticleText::Missing,
+                &ArticleText::Text("off screen text".into())
             ]
+        );
+        let found = crate::x::dom_timeline::articles(&view.candidates);
+        let posts = crate::x::dom_timeline::build_posts(&found, &contents);
+        assert!(
+            posts.iter().any(|p| p.id == "12" && p.text == "own text"),
+            "{posts:?}"
         );
 
         // 主メニューにユーザー名の形のリンクが2つ・0個なら、本人のリンクを決めない（メニューの外からも選ばない）

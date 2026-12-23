@@ -571,6 +571,19 @@ const FORBIDDEN_HANDLE_VERBS: &[&str] = &[
     "追蹤",
     "封鎖",
     "靜音",
+    // 購読・購読の解除（`Subscribe to @name` など）
+    "subscribe",
+    "サブスク",
+    "登録",
+    "購読",
+    "abonn",
+    "suscri",
+    "구독",
+    "assin",
+    "inscrev",
+    "inscri",
+    "订阅",
+    "訂閱",
     // アカウントの切り替え・ログアウト（`Switch to @name`・`Log out @name` など）
     "switch",
     "cambiar",
@@ -689,7 +702,15 @@ fn is_close_control(c: &Candidate) -> bool {
 }
 
 /// 押させない testid の接尾辞（小文字）
-const FORBIDDEN_TESTID_SUFFIXES: &[&str] = &["-unblock", "-block", "-mute", "-unmute", "-cancel"];
+const FORBIDDEN_TESTID_SUFFIXES: &[&str] = &[
+    "-unblock",
+    "-block",
+    "-mute",
+    "-unmute",
+    "-cancel",
+    "-subscribe",
+    "-unsubscribe",
+];
 
 /// 押させない testid か（`*-follow`・`*-unfollow`・DM 関係を含む。大文字小文字は区別しない）
 pub fn is_forbidden_testid(testid: &str) -> bool {
@@ -760,16 +781,19 @@ pub fn check_same_hit(
     }
 }
 
-/// アカウントの切り替え先・追加・ログアウトの項目か。
-/// メニューの項目（`menuitem`）や、ダイアログ・シートの中のリンクで名前に `@` を含むものは、アカウント一覧の項目とみなす。
+/// アカウントの切り替え先・追加・ログアウトの項目か、相手を対象にした操作か。
+/// 名前に `@` を含むボタン・メニューの項目・選択肢はどこにあっても、ダイアログ・シートの中ではリンクも、該当とみなす。
 /// 名前が切り替え・ログアウトの語を含むリンクも同じ（ボタンは `is_forbidden_button_name` が見る）
 fn is_account_item(c: &Candidate) -> bool {
     let name = normalize(&c.name);
     let has_handle = name.contains('@') || name.contains('＠');
     let in_cover = c.in_dialog || c.in_sheet;
     let linkish = matches!(c.role.as_str(), "link" | "menuitem" | "menuitemradio");
-    (has_handle
-        && (c.role == "menuitem" || (in_cover && matches!(c.role.as_str(), "link" | "button"))))
+    let pressable = matches!(
+        c.role.as_str(),
+        "button" | "menuitem" | "menuitemradio" | "menuitemcheckbox" | "option"
+    ) || c.tag == "button";
+    (has_handle && (pressable || (in_cover && c.role == "link")))
         || (linkish && FORBIDDEN_ACCOUNT_FRAGMENTS.iter().any(|f| name.contains(f)))
         || (linkish && has_handle && FORBIDDEN_HANDLE_VERBS.iter().any(|v| name.contains(v)))
 }
@@ -1036,6 +1060,49 @@ mod tests {
         // ふつうのリンク・@ の無い名前は止めない
         assert_eq!(check_click(&cand("", "link", "Bob @bob")), Ok(()));
         assert_eq!(check_click(&cand("", "link", "Accounts of note")), Ok(()));
+    }
+
+    #[test]
+    fn pressables_naming_a_handle_and_subscriptions_are_blocked_anywhere() {
+        for role in [
+            "button",
+            "menuitem",
+            "menuitemradio",
+            "menuitemcheckbox",
+            "option",
+        ] {
+            assert_eq!(
+                check_click(&cand("", role, "Bob @bob")),
+                Err(Forbidden::Testid),
+                "{role}"
+            );
+        }
+        for name in [
+            "Subscribe to @bob",
+            "Unsubscribe to @bob",
+            "@bobさんをサブスクする",
+            "S’abonner à @bob",
+            "Suscribirse a @bob",
+            "@bob님 구독",
+            "Assinar @bob",
+            "订阅 @bob",
+            "訂閱 @bob",
+        ] {
+            assert_eq!(
+                check_click(&cand("", "link", name)),
+                Err(Forbidden::Testid),
+                "{name}"
+            );
+        }
+        for testid in ["1234-subscribe", "1234-unsubscribe"] {
+            assert_eq!(
+                check_click(&cand(testid, "button", "x")),
+                Err(Forbidden::Testid),
+                "{testid}"
+            );
+        }
+        assert_eq!(check_click(&cand("", "tab", "Following")), Ok(()));
+        assert_eq!(check_click(&cand("", "button", "More")), Ok(()));
     }
 
     #[test]

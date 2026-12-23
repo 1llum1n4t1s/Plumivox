@@ -805,6 +805,24 @@ fn a_kept_tab_is_closed_once_it_is_older_than_the_lifetime_cap_even_if_it_was_ex
 }
 
 #[test]
+fn a_kept_tab_closed_after_reuse_leaves_no_chrome_even_while_it_is_still_listed() {
+    let state = TempState::new();
+    let host = BrowserHost::new(Some(state.path()));
+    let dir = host.profile_dir("alice").unwrap();
+    std::fs::write(dir.join("fake-scenario.txt"), "close-lingers").unwrap();
+    let kept = host
+        .with_page_kept("alice", Purpose::Read, &never(), |page| {
+            Ok((page.target_id().to_string(), Some(Duration::from_secs(600))))
+        })
+        .unwrap();
+    host.with_existing_page("alice", Purpose::Read, &kept, &never(), |_| Ok(((), None)))
+        .unwrap()
+        .expect("the kept tab exists");
+    assert!(sessions_tabs(&dir).is_empty());
+    assert_eq!(calls(&read_trace(&dir), "Browser.close").len(), 1);
+}
+
+#[test]
 fn extending_a_kept_tab_keeps_its_first_kept_time() {
     let state = TempState::new();
     let host = BrowserHost::new(Some(state.path()));

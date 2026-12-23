@@ -3,8 +3,8 @@
 //! CDP の Network イベントから集める。読み取りは `watch_documents` で、x.com の HTML に埋め込まれた
 //! GraphQL の結果（`embedded`）も、同じ観測として受け取る。
 //!
-//! - 読むのは URL・種類・メソッド・状態コード・応答本文だけ。要求ヘッダー・Cookie・要求本文（postData）は
-//!   イベントに含まれていても読まず、保存もしない
+//! - 読むのは URL・種類・メソッド・状態コード・loaderId（要求を出した文書の識別子）・応答本文だけ。
+//!   要求ヘッダー・Cookie・要求本文（postData）はイベントに含まれていても読まず、保存もしない
 //! - GraphQL は操作名（URL パスの最後の要素。queryId は見ない）が許可リストにあるものだけ
 //! - 応答本文は `loadingFinished` の後に `Network.getResponseBody` で取る（10MiB まで）
 //! - 同じ要求 ID の追跡と判定は `Tracker`（純粋。CDP を使わない）、購読と本文取得は `NetworkObserver`
@@ -253,6 +253,10 @@ pub struct Tracker {
     upload_requests: usize,
     /// x.com のページの HTML も追跡する
     documents: bool,
+    /// 観測する文書の loaderId。先頭は直近の遷移先。空なら絞らない
+    loaders: Vec<String>,
+    /// 遷移先の文書の要求を見た
+    loader_arrived: bool,
 }
 
 fn request_id(params: &Value) -> Option<&str> {
@@ -271,7 +275,44 @@ impl Tracker {
             requested: Vec::new(),
             upload_requests: 0,
             documents: false,
+            loaders: Vec::new(),
+            loader_arrived: false,
         }
+    }
+
+    /// 遷移先の文書の loaderId（`Page.navigate` が返す値）を指定し、以降に処理するイベントから、
+    /// 遷移前の文書が出した要求を除く。`None` なら絞らない
+    pub fn expect_loader(&mut self, loader: Option<String>) {
+        self.loaders = loader.into_iter().collect();
+        self.loader_arrived = false;
+    }
+
+    /// 今回の観測に含める文書の要求か。遷移先より後に読み込まれた文書の loaderId は、含める側へ足す
+    fn accepts_document(&mut self, params: &Value) -> bool {
+        let loader = params.get("loaderId").and_then(Value::as_str);
+        let Some(loader) = loader.filter(|l| !l.is_empty()) else {
+            return true;
+        };
+        if self.loaders.is_empty() {
+            return true;
+        }
+        if self.loaders.iter().any(|l| l == loader) {
+            self.loader_arrived = true;
+            return true;
+        }
+        let later =
+            self.loader_arrived && params.get("type").and_then(Value::as_str) == Some("Document");
+        if later {
+            self.loaders.push(loader.to_string());
+        }
+        later
+    }
+
+    /// `since` より後に出た `operations` の要求で、まだ終わっていないものがあるか
+    pub fn awaiting(&self, operations: &[&str], since: Instant) -> bool {
+        self.pending
+            .values()
+            .any(|p| p.requested_at >= since && operations.contains(&p.operation.as_str()))
     }
 
     /// upload.x.com への要求（OPTIONS を除く）を見た数
@@ -298,7 +339,7 @@ impl Tracker {
         ok.then_some((kind, operation))
     }
 
-    /// CDP の Network イベント 1 件を処理する。`params` からは要求 ID・URL・種類・メソッド・状態コード・壁時計だけを読む
+    /// CDP の Network イベント 1 件を処理する。`params` からは要求 ID・loaderId・URL・種類・メソッド・状態コード・壁時計だけを読む
     pub fn on_event(&mut self, method: &str, params: &Value, now: Instant) -> Step {
         let Some(id) = request_id(params) else {
             return Step::Ignored;
@@ -312,7 +353,7 @@ impl Tracker {
                 let verb = request
                     .and_then(|r| r.get("method"))
                     .and_then(Value::as_str);
-                if verb == Some("OPTIONS") {
+                if verb == Some("OPTIONS") || !self.accepts_document(params) {
                     return Step::Ignored;
                 }
                 if url.and_then(classify_url).map(|(kind, _)| kind) == Some(RequestKind::Upload) {
@@ -407,6 +448,16 @@ impl NetworkObserver {
     /// これから開く x.com のページの HTML からも、埋め込まれた GraphQL の結果を受け取る（本人確認の後に呼ぶ）
     pub fn watch_documents(&mut self) {
         self.tracker.documents = true;
+    }
+
+    /// 遷移の直後、イベントを処理する前に呼ぶ（`Tracker::expect_loader`）
+    pub fn expect_loader(&mut self, loader: Option<String>) {
+        self.tracker.expect_loader(loader);
+    }
+
+    /// `since` より後に出た `operations` の要求が通信中か
+    pub fn awaiting(&self, operations: &[&str], since: Instant) -> bool {
+        self.tracker.awaiting(operations, since)
     }
 
     /// `since` より後に開いた、HTML を読めなかったページの観測（本文は無く、理由だけ）
@@ -1209,6 +1260,31 @@ mod tests {
             let limited = page_results(429, None).unwrap();
             assert_eq!((limited.len(), limited[0].status), (1, Some(429)));
             assert!(page_results(500, None).unwrap().is_empty());
+        }
+
+        #[test]
+        fn requests_of_the_document_before_the_navigation_are_left_out() {
+            let mut tracker = Tracker::new(&["SearchTimeline"]);
+            tracker.expect_loader(Some("new".into()));
+            let mut in_flight = |id: &str, loader: Option<&str>, kind: &str| {
+                let url = format!("{GRAPHQL}/Q/SearchTimeline");
+                let mut event = will_be_sent(id, &url, "GET");
+                event["type"] = json!(kind);
+                if let Some(loader) = loader {
+                    event["loaderId"] = json!(loader);
+                }
+                tracker.on_event("Network.requestWillBeSent", &event, Instant::now());
+                tracker.in_flight().len()
+            };
+            // 遷移先の文書より前は、古い文書の要求（Document を含む）を除く
+            assert_eq!(in_flight("1", Some("old"), "Fetch"), 0);
+            assert_eq!(in_flight("2", Some("frame"), "Document"), 0);
+            assert_eq!(in_flight("3", Some("new"), "Fetch"), 1);
+            assert_eq!(in_flight("4", Some("old"), "Fetch"), 1);
+            // loaderId の無い要求と、遷移先の後に読み込み直した文書の要求は含める
+            assert_eq!(in_flight("5", None, "Fetch"), 2);
+            assert_eq!(in_flight("6", Some("next"), "Document"), 3);
+            assert_eq!(in_flight("7", Some("next"), "Fetch"), 4);
         }
 
         #[test]

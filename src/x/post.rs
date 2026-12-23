@@ -26,7 +26,9 @@ use crate::browser::network::{
 };
 use crate::browser::page::CdpPage;
 use crate::browser::script::{self, Candidate, PageView, Point, ScriptOptions};
-use crate::browser::select::{Query, SelectError, clickable_point, find, select_one};
+use crate::browser::select::{
+    Query, SelectError, check_same_hit, clickable_point, find, select_one,
+};
 use crate::error::AppError;
 use crate::storage::{new_private_file, private_directory};
 use crate::x::account_check::{self, SETTLE_WAIT};
@@ -84,6 +86,11 @@ const TOAST_WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(400);
 /// クリック前の確認（本文の一致・投稿ボタンが押せる）が整うまで待つ上限
 const SETTLE_BEFORE_CLICK: Duration = Duration::from_secs(8);
+/// 呼び出しの開始から、投稿ボタンを押してよい最後の時刻まで（クリックの後の応答待ち 30 秒と後始末の余裕を残す。
+/// 呼び出し全体は 120 秒未満に収める）
+const CLICK_LIMIT: Duration = Duration::from_secs(75);
+/// 呼び出しの開始から、トーストを探し終えるまで（残りは後始末に使う）
+const TOTAL_LIMIT: Duration = Duration::from_secs(110);
 /// 画面の候補の上限（スクリプト側の最大）。超えたら覆いを見落とすので止める
 const CANDIDATE_LIMIT: u32 = 1500;
 /// 投稿欄の値を読む上限（文字数）
@@ -161,9 +168,64 @@ impl std::fmt::Debug for RejectionSink {
     }
 }
 
+/// 投稿のツール呼び出し 1 回の期限（起点はロック待ちより前の呼び出し開始）。投稿全体を MCP の呼び出しの
+/// 上限 120 秒未満に収める
+#[derive(Debug, Clone, Copy)]
+pub struct PostDeadline {
+    /// これ以降は投稿ボタンを押さない
+    click_by: Instant,
+    /// クリックの後のトーストの待ちはここまで
+    end: Instant,
+}
+
+impl PostDeadline {
+    pub fn start(started: Instant) -> Self {
+        Self {
+            click_by: started + click_limit(),
+            end: started + TOTAL_LIMIT,
+        }
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        now >= self.click_by
+    }
+
+    /// クリック前の待ちの終わり（`wait` と、押してよい最終時刻の早い方）
+    fn before_click(&self, now: Instant, wait: Duration) -> Instant {
+        (now + wait).min(self.click_by)
+    }
+
+    /// クリックの後のトーストを探す時間
+    fn toast_wait(&self, now: Instant) -> Duration {
+        TOAST_WAIT.min(self.end.saturating_duration_since(now))
+    }
+
+    /// 期限を過ぎて打ち切った待ちの失敗は、時間内に終わらなかった失敗にする（利用者の取消はそのまま）
+    fn explain(&self, error: AppError, cancel: &CancelSignal, now: Instant) -> AppError {
+        let cut = matches!(
+            error.code.as_str(),
+            "BROWSER_CANCELLED" | "BROWSER_TIMEOUT" | "BROWSER_BUSY" | "BROWSER_UNEXPECTED_SCREEN"
+        );
+        if cut && self.expired(now) && !cancel.is_cancelled() {
+            out_of_time()
+        } else {
+            error
+        }
+    }
+}
+
+fn out_of_time() -> AppError {
+    AppError::new(
+        "BROWSER_TIMEOUT",
+        "The post could not be prepared within the time limit, so nothing was posted.",
+    )
+}
+
 /// 投稿の依頼
 #[derive(Debug, Clone, Copy)]
 pub struct PostRequest<'a> {
+    /// この呼び出しの期限
+    pub deadline: PostDeadline,
     /// 拒否文面の記録用の入れ物（記録が有効なときだけ）
     pub rejection: Option<&'a RejectionSink>,
     /// 設定の X ユーザー名（プロファイルと本人確認に使う）
@@ -185,6 +247,8 @@ pub struct PostRun {
     pub kept: Option<KeptTab>,
     /// 残したタブが止まった時点のページのパス（再開時に、今のパスと照合する。`kept` があるときだけ）
     pub kept_path: Option<String>,
+    /// [`resume`] で、ホストが借りたタブを閉じ終えた（呼び出し側は、ロックを取り直して閉じない）
+    pub tab_closed: bool,
 }
 
 /// 準備が終わった投稿（クリック前。同じ `with_page` の中で [`submit`] へ渡す）
@@ -194,6 +258,7 @@ pub struct PreparedPost {
     uploads: usize,
     observer: NetworkObserver,
     rejection: Option<RejectionSink>,
+    deadline: PostDeadline,
     // 送信が終わるまで画像の一時フォルダーを保つ（手放すと消す）
     _staged: Option<StagedFiles>,
 }
@@ -207,6 +272,15 @@ impl Drop for StagedFiles {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// 呼び出しの開始から、投稿ボタンを押してよい最後の時刻まで。試験用ビルドだけが環境変数で短くできる
+fn click_limit() -> Duration {
+    #[cfg(feature = "test-fixture")]
+    if let Some(limit) = crate::test_support::env_ms("PLUMIVOX_POST_CLICK_LIMIT_MS") {
+        return limit;
+    }
+    CLICK_LIMIT
 }
 
 /// クリックの後に応答を待つ時間。試験用ビルドだけが環境変数で短くできる（応答なしの場面を待たせないため）
@@ -240,19 +314,25 @@ fn upload_grace() -> Duration {
 
 /// 準備から送信までを、1回のブラウザ操作の中で行う
 pub fn publish(host: &BrowserHost, request: &PostRequest, cancel: &CancelSignal) -> PostRun {
-    let launched = host.with_page_kept(request.user_name, Purpose::Post, cancel, |page| {
+    let bounded = cancel.until(request.deadline.click_by);
+    let launched = host.with_page_kept(request.user_name, Purpose::Post, &bounded, |page| {
         Ok(keep_if_stuck(page, run(page, request, cancel), cancel))
     });
-    launched.unwrap_or_else(before_page)
+    launched.unwrap_or_else(|e| before_page(e, &request.deadline, cancel))
 }
 
 /// ページの操作を始める前の失敗（起動・ロック待ち・接続）。何も送っていない
-fn before_page(e: BrowserError) -> PostRun {
+fn before_page(e: BrowserError, deadline: &PostDeadline, cancel: &CancelSignal) -> PostRun {
     PostRun {
-        result: Err(tag_prepare(e.into(), STAGE_PREPARE, 0)),
+        result: Err(tag_prepare(
+            deadline.explain(e.into(), cancel, Instant::now()),
+            STAGE_PREPARE,
+            0,
+        )),
         record: false,
         kept: None,
         kept_path: None,
+        tab_closed: false,
     }
 }
 
@@ -297,6 +377,7 @@ fn finished(result: Result<Value, AppError>) -> PostRun {
         result,
         kept: None,
         kept_path: None,
+        tab_closed: false,
     }
 }
 
@@ -319,19 +400,24 @@ pub fn resume(
     stopped_path: &str,
     cancel: &CancelSignal,
 ) -> Option<PostRun> {
+    let bounded = cancel.until(request.deadline.click_by);
     let launched = host.with_existing_page(
         request.user_name,
         Purpose::Post,
         &claimed.target_id,
-        cancel,
+        &bounded,
         |page| {
             let result = resume_steps(page, request, claimed, submit_ref, stopped_path, cancel);
             Ok(keep_if_stuck(page, finished(result), cancel))
         },
     );
     match launched {
-        Ok(run) => run,
-        Err(e) => Some(before_page(e)),
+        // ページで手順を終えて、残さないタブは、ホストが閉じ終えている
+        Ok(run) => run.map(|run| PostRun {
+            tab_closed: run.kept.is_none(),
+            ..run
+        }),
+        Err(e) => Some(before_page(e, &request.deadline, cancel)),
     }
 }
 
@@ -357,7 +443,13 @@ fn resume_steps(
         &mut stage,
         &mut sent,
     )
-    .map_err(|e| tag_prepare(e, stage, sent))?;
+    .map_err(|e| {
+        tag_prepare(
+            request.deadline.explain(e, cancel, Instant::now()),
+            stage,
+            sent,
+        )
+    })?;
     submit(page, prepared, cancel)
 }
 
@@ -389,6 +481,9 @@ fn resume_prepare(
         submit_ref,
         stopped_path,
     } = *resume;
+    // 画像の添付の待ちは、時間切れの診断を返せるように利用者の取消だけを見て、期限は待ちの終わりで切る
+    let user_cancel = cancel;
+    let cancel = &user_cancel.until(request.deadline.click_by);
     cancel.check()?;
     page.enable(cancel)?;
     let mut observer = NetworkObserver::start(page, outcome::POST_OPERATIONS, cancel)?;
@@ -441,7 +536,13 @@ fn resume_prepare(
     if attached == 0 && expected > 0 {
         // 画像の段階。X へ送れた枚数は `sent` に入る（1枚でも送ったら、以後の失敗は記録し、タブも残さない）
         *stage = STAGE_IMAGE;
-        staged = Some(attach_images(page, &mut observer, request, cancel, sent)?);
+        staged = Some(attach_images(
+            page,
+            &mut observer,
+            request,
+            user_cancel,
+            sent,
+        )?);
     }
     close_typeahead(page, cancel)?;
     poll_view_scrolled(page, cancel, SETTLE_BEFORE_CLICK, |view| {
@@ -463,6 +564,7 @@ fn resume_prepare(
         uploads: request.post.images.len(),
         observer,
         rejection: request.rejection.cloned(),
+        deadline: request.deadline,
         _staged: staged,
     })
 }
@@ -495,8 +597,13 @@ pub fn prepare(
     let mut stage = STAGE_PREPARE;
     // X へ実際に送れた画像の枚数（ローカルの失敗は 0 のまま）
     let mut sent = 0usize;
-    prepare_steps(page, request, cancel, &mut stage, &mut sent)
-        .map_err(|e| tag_prepare(e, stage, sent))
+    prepare_steps(page, request, cancel, &mut stage, &mut sent).map_err(|e| {
+        tag_prepare(
+            request.deadline.explain(e, cancel, Instant::now()),
+            stage,
+            sent,
+        )
+    })
 }
 
 fn prepare_steps(
@@ -506,6 +613,8 @@ fn prepare_steps(
     stage: &mut &'static str,
     sent: &mut usize,
 ) -> Result<PreparedPost, AppError> {
+    let user_cancel = cancel;
+    let cancel = &user_cancel.until(request.deadline.click_by);
     cancel.check()?;
     page.enable(cancel)?;
     let mut observer = NetworkObserver::start(page, outcome::POST_OPERATIONS, cancel)?;
@@ -521,7 +630,13 @@ fn prepare_steps(
     if !request.post.images.is_empty() {
         // 画像の段階。X へ送れた枚数は `sent` に入る（1枚でも送ったら、以後の失敗は記録し、タブも残さない）
         *stage = STAGE_IMAGE;
-        staged = Some(attach_images(page, &mut observer, request, cancel, sent)?);
+        staged = Some(attach_images(
+            page,
+            &mut observer,
+            request,
+            user_cancel,
+            sent,
+        )?);
     }
 
     // クリック前の最終確認: 覆い・投稿欄の文字・添付の枚数・投稿ボタン
@@ -540,6 +655,7 @@ fn prepare_steps(
         uploads: request.post.images.len(),
         observer,
         rejection: request.rejection.cloned(),
+        deadline: request.deadline,
         _staged: staged,
     })
 }
@@ -558,8 +674,17 @@ pub fn submit(
     } else {
         STAGE_PREPARE
     };
-    let before_click = |e: AppError| tag_prepare(e, stage, uploads);
+    let deadline = prepared.deadline;
+    let user_cancel = cancel;
+    let before_click = |e: AppError| {
+        tag_prepare(
+            deadline.explain(e, user_cancel, Instant::now()),
+            stage,
+            uploads,
+        )
+    };
     let point = (|| -> Result<Point, AppError> {
+        let cancel = &user_cancel.until(deadline.click_by);
         cancel.check()?;
         // 入力や添付の直後に押さない。少し待ってから画面を確かめる
         human::pause(cancel, 500, 1500)?;
@@ -572,10 +697,20 @@ pub fn submit(
             select_post_button(view).map(|_| ())
         })?;
         let point = select_post_button(&view)?;
+        let (_, button) = post_button(&view)?;
         page.prepare_for_input(cancel)?;
         // 投稿ボタンまでマウスを複数段で動かし、少し置く。押す点は、中心で押せると確かめた点のまま
         human::move_to(page, point, cancel)?;
         human::pause(cancel, 150, 450)?;
+        // 移動と待ちの間に画面がずれていたら押さない（移動もクリックも繰り返さない）
+        let now = script::probe_hit_target(page, point, cancel)?;
+        if check_same_hit(button, now.as_ref()).is_err() {
+            return Err(moved_before_click(
+                page,
+                "The post button moved or was covered just before the click. Nothing was sent.",
+                cancel,
+            ));
+        }
         cancel.check()?;
         Ok(point)
     })()
@@ -587,6 +722,14 @@ pub fn submit(
         return Err(outcome::uncertain(prepared.uploads));
     }
     finish_after_click(page, &mut prepared, clicked_at, cancel)
+}
+
+/// 押す直前に当たり判定がずれたときの失敗。人間チェックへ移されたのなら、その失敗にする
+fn moved_before_click(page: &CdpPage, message: &str, cancel: &CancelSignal) -> AppError {
+    script::collect(page, &ScriptOptions::default(), cancel)
+        .ok()
+        .and_then(|view| account_check::reject_human_check(&view).err())
+        .unwrap_or_else(|| unexpected(message))
 }
 
 /// `postAttempted` の印を立てて、押して離す（取消では途中で止めない）
@@ -637,7 +780,10 @@ fn finish_after_click(
         .filter(|o| {
             !o.failed && o.body.is_none() && o.status.is_some_and(|s| (200..300).contains(&s))
         })
-        .and_then(|_| find_toast_id(page, &prepared.user_name, cancel));
+        .and_then(|_| {
+            let wait = prepared.deadline.toast_wait(Instant::now());
+            find_toast_id(page, &prepared.user_name, wait, cancel)
+        });
     let verdict = outcome::judge(
         requested,
         observation.as_ref(),
@@ -655,8 +801,13 @@ fn finish_after_click(
 }
 
 /// 自分の `/status/<数字>` へのリンクを持つトースト（アラート。投稿一覧の外）の ID
-fn find_toast_id(page: &CdpPage, user_name: &str, cancel: &CancelSignal) -> Option<String> {
-    let deadline = Instant::now() + TOAST_WAIT;
+fn find_toast_id(
+    page: &CdpPage,
+    user_name: &str,
+    wait: Duration,
+    cancel: &CancelSignal,
+) -> Option<String> {
+    let deadline = Instant::now() + wait;
     loop {
         if let Ok(view) = collect(page, cancel)
             && let Some(id) = toast_status_id(&view, user_name)
@@ -742,7 +893,10 @@ fn poll_view_with(
         reject_overlay(&view)?;
         match check(&view) {
             Ok(()) => return Ok(view),
-            Err(e) if Instant::now() >= deadline => return Err(e),
+            // 人間チェックは待っても消えないので、待たずに返す
+            Err(e) if e.code == "HUMAN_CHECK_REQUIRED" || Instant::now() >= deadline => {
+                return Err(e);
+            }
             Err(_) => cancel.sleep(POLL)?,
         }
     }
@@ -793,6 +947,10 @@ fn wait_for_composer(page: &CdpPage, cancel: &CancelSignal) -> Result<PageView, 
     let mut settled = false;
     loop {
         let view = collect(page, cancel)?;
+        // 本人確認の後で人間チェックへ移されたら、投稿欄を待たない
+        if urls::page_area(&view.page.host, &view.page.path) == "humanCheck" {
+            return Err(account_check::human_check_required());
+        }
         reject_overlay(&view)?;
         if !find(&view.candidates, &composer_query()).is_empty() {
             if settled {
@@ -831,10 +989,35 @@ fn type_text(
     }
     // 押せることは中心点で確かめる。実際に押すのは、欄の中のランダムな点（人の操作に近づける）
     let center = clickable_point(composer)?;
-    let point = human::random_point(&composer.rect, center);
+    let mut point = human::random_point(&composer.rect, center, view.page.width, view.page.height);
     human::pause(cancel, 300, 900)?;
     page.prepare_for_input(cancel)?;
-    human::click(page, point, cancel)?;
+    // 選んだ点に投稿欄が当たらなければ、確かめ済みの中心を押す
+    // 欄の子要素に当たった点は、page_script.js の `hitTargetAt` が欄そのものの情報へ寄せるので一致する
+    let on_composer = |point: Point| -> Result<bool, AppError> {
+        let hit = script::probe_hit_target(page, point, cancel)?;
+        Ok(check_same_hit(composer, hit.as_ref()).is_ok())
+    };
+    let moved = || {
+        moved_before_click(
+            page,
+            "The post composer moved or was covered just before the click. Nothing was sent.",
+            cancel,
+        )
+    };
+    if !on_composer(point)? {
+        point = center;
+        if !on_composer(point)? {
+            return Err(moved());
+        }
+    }
+    // マウスを運んで少し置き、押す直前にもう一度確かめる（移動もクリックも繰り返さない）
+    human::move_to(page, point, cancel)?;
+    human::pause(cancel, 60, 180)?;
+    if !on_composer(point)? {
+        return Err(moved());
+    }
+    page.click_at(point.x, point.y, cancel)?;
     // クリック直後は画面が一瞬乱れることがある。投稿欄が1つあり focused になるまで待つ（覆いは待たずに止める）
     poll_view(page, cancel, SETTLE_BEFORE_CLICK, |view| {
         composer_step_check(view, COMPOSER_STEP_AFTER_CLICK, |composer| {
@@ -891,7 +1074,7 @@ fn composer_step_check(
     result.map_err(|error| {
         // X が人間チェックの画面へ移したときは、汎用の想定外の画面ではなく固有の失敗にする（タブは残さない）
         let mut error = if area == "humanCheck" {
-            human_check_required()
+            account_check::human_check_required()
         } else {
             error
         };
@@ -904,21 +1087,12 @@ fn composer_step_check(
     })
 }
 
-/// X が人間チェック（`/account/access`）を求めている。何も送っていない（準備段階の失敗なので記録も冷却もしない）。
-/// 解くのは本人だけで、自動操作で通さない
-fn human_check_required() -> AppError {
-    AppError::new(
-        "HUMAN_CHECK_REQUIRED",
-        "X is asking for a human check on this account. Nothing was sent.",
-    )
-    .with_details(json!({ "nextStep": account_check::human_check_next_step(None) }))
-}
-
 /// 照合用に正規化する（NFC・改行コード・前後の空白）
 fn normalize_text(text: &str) -> String {
     text.nfc()
         .collect::<String>()
         .replace("\r\n", "\n")
+        .replace('\r', "\n")
         .replace('\u{00A0}', " ")
         .trim()
         .to_string()
@@ -1136,6 +1310,7 @@ fn attach_images(
         observer,
         expected,
         request.rejection,
+        request.deadline,
         cancel,
         &mut seen,
     );
@@ -1186,10 +1361,11 @@ fn wait_for_uploads(
     observer: &mut NetworkObserver,
     expected: usize,
     rejection: Option<&RejectionSink>,
+    post_deadline: PostDeadline,
     cancel: &CancelSignal,
     seen: &mut usize,
 ) -> Result<(), AppError> {
-    let deadline = Instant::now() + upload_wait();
+    let deadline = post_deadline.before_click(Instant::now(), upload_wait());
     // 成功で終わった FINALIZE の数（画像 1 枚につき 1 つ）
     let mut finalized = 0usize;
     let grace = upload_grace();
@@ -1219,6 +1395,8 @@ fn wait_for_uploads(
         }
         // 投稿ボタンが押せるかを見る前に窓の中へ寄せる（画像のプレビューで欄が伸びると窓の外へ出る）
         let view = collect_with(page, cancel, true)?;
+        // 添付中に人間チェックへ移されたら、時間切れまで待たない
+        account_check::reject_human_check(&view)?;
         reject_overlay(&view)?;
         let attached = attachment_count(&view);
         if attached > expected {
@@ -1260,7 +1438,7 @@ fn wait_for_uploads(
         }
         if Instant::now() >= deadline {
             let pending = observer.in_flight().len();
-            return Err(upload_wait_error(
+            let mut error = upload_wait_error(
                 &view,
                 UploadWaitCounts {
                     expected,
@@ -1269,7 +1447,13 @@ fn wait_for_uploads(
                     requests,
                 },
                 UploadWaitFailure::TimedOut,
-            ));
+            );
+            if post_deadline.expired(Instant::now()) {
+                error.message =
+                    "The image upload did not complete within the time limit of the post. The post was not sent."
+                        .to_string();
+            }
+            return Err(error);
         }
     }
 }
@@ -1402,7 +1586,32 @@ fn tag_prepare(mut error: AppError, stage: &str, uploads: usize) -> AppError {
     }
     error.details["postAttempted"] = json!(false);
     error.details["uploadAttempts"] = json!(uploads);
+    // 画像は既に送ったので、「何も送っていない」とは言わない
+    if uploads > 0 {
+        error.message = error
+            .message
+            .replace("Nothing was sent.", "The post was not sent.")
+            .replace("Nothing was done.", "The post was not sent.");
+    }
     error
+}
+
+#[cfg(test)]
+mod tag_prepare_tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_after_the_images_were_sent_does_not_say_that_nothing_was_done() {
+        for error in [
+            account_check::account_mismatch(),
+            account_check::human_check_required(),
+        ] {
+            let before = tag_prepare(error.clone(), STAGE_IMAGE, 0).message;
+            assert!(before.contains("Nothing was"), "{before}");
+            let after = tag_prepare(error, STAGE_IMAGE, 1).message;
+            assert!(after.ends_with("The post was not sent."), "{after}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1447,6 +1656,42 @@ mod composer_match_tests {
     }
 
     const BODY: &str = "Title!\n\nLine two.\n\nLearn more 👇\nhttps://example.com/x\n\n#A #B";
+
+    #[test]
+    fn a_lone_carriage_return_is_a_line_break() {
+        assert!(composer_matches(&composer("a\nb\n\nc"), "a\rb\r\n\rc"));
+    }
+
+    #[test]
+    fn the_post_deadline_cuts_each_wait_and_the_toast_wait() {
+        let start = Instant::now();
+        let deadline = PostDeadline::start(start);
+        let at = |secs| start + Duration::from_secs(secs);
+        assert!(!deadline.expired(at(74)));
+        assert!(deadline.expired(at(75)));
+        assert_eq!(
+            deadline.before_click(at(10), Duration::from_secs(60)),
+            at(70)
+        );
+        assert_eq!(
+            deadline.before_click(at(70), Duration::from_secs(60)),
+            at(75)
+        );
+        assert_eq!(deadline.toast_wait(at(100)), TOAST_WAIT);
+        assert_eq!(deadline.toast_wait(at(108)), Duration::from_secs(2));
+        assert_eq!(deadline.toast_wait(at(130)), Duration::ZERO);
+
+        let never = CancelSignal::never();
+        let cut = || AppError::new("BROWSER_CANCELLED", "cancelled");
+        assert_eq!(
+            deadline.explain(cut(), &never, at(75)).code,
+            "BROWSER_TIMEOUT"
+        );
+        assert_eq!(
+            deadline.explain(cut(), &never, at(74)).code,
+            "BROWSER_CANCELLED"
+        );
+    }
 
     #[test]
     fn same_blank_lines_match_and_nbsp_is_a_space() {

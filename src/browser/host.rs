@@ -572,7 +572,7 @@ fn is_own_live_tab(dir: &Path, target_id: &str) -> bool {
     let pid = std::process::id();
     read_tabs(dir)
         .iter()
-        .any(|t| t.target_id == target_id && t.pid == pid && t.expires_at > now)
+        .any(|t| t.target_id == target_id && t.pid == pid && !is_stale(t, now))
 }
 
 fn text_field(value: &Value, key: &str) -> Result<String> {
@@ -615,7 +615,11 @@ fn settle(
                 });
                 kept_id = Some(target_id.as_str());
             }
-            None => close_target(client, target_id, &never),
+            None => {
+                close_target(client, target_id, &never);
+                // 閉じる要求の直後は一覧にまだ載っていることがある。記録に残すと、誰も片付けない Chrome が動き続ける
+                tabs.retain(|t| &t.target_id != target_id);
+            }
         }
     }
     let existing = page_target_ids(client, &never);
@@ -827,4 +831,36 @@ fn open_lock_file(path: &Path) -> Result<File> {
         options.mode(0o600);
     }
     Ok(options.open(path)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tab_past_its_total_lifetime_is_not_live_even_before_its_expiry() {
+        let dir = std::env::temp_dir().join(format!(
+            "plumivox-host-test-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let tab = |target_id: &str, created_at| TabRecord {
+            target_id: target_id.to_string(),
+            pid: std::process::id(),
+            expires_at: now_unix() + 60,
+            created_at,
+        };
+        write_tabs(
+            &dir,
+            &[
+                tab("old", now_unix() - MAX_KEPT_LIFETIME.as_secs() - 5),
+                tab("recent", now_unix()),
+                tab("unknown", 0),
+            ],
+        )
+        .unwrap();
+        let live = ["old", "recent", "unknown"].map(|id| is_own_live_tab(&dir, id));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(live, [false, true, true]);
+    }
 }

@@ -126,6 +126,8 @@ pub struct Opts {
     pub account_arg: Option<&'static str>,
     /// `PLUMIVOX_READ_WAIT_MS`（読み取りの応答待ちの上限。既定 800）
     pub read_wait_ms: Option<&'static str>,
+    /// `PLUMIVOX_DETAILS_BUDGET_MS`（`get_tweets` 全体の時間。指定がなければ既定の 90 秒）
+    pub details_budget_ms: Option<&'static str>,
     /// `PLUMIVOX_BROWSER_SESSION_TTL_MS`（残したタブの無操作の期限。既定 10 分）
     pub session_ttl_ms: Option<&'static str>,
     /// `PLUMIVOX_BROWSER_LOCK_WAIT_MS`（プロファイルのロックを待つ上限）
@@ -137,6 +139,8 @@ pub struct Opts {
     /// `PLUMIVOX_FAKE_CHROME_MAX_SECONDS`（偽 Chrome が自分から終わるまでの秒数。既定 90）。プロファイルがまだ無く、
     /// 場面を書けないときに、普通の Chrome のふりを短く終わらせる
     pub fake_chrome_seconds: Option<&'static str>,
+    /// `PLUMIVOX_POST_CLICK_LIMIT_MS`（投稿ボタンを押してよい時刻までの上限。指定がなければ既定の 75 秒）
+    pub click_limit_ms: Option<&'static str>,
 }
 
 /// 1ケースの作業場所
@@ -206,8 +210,14 @@ impl Env {
             ),
             ("PLUMIVOX_LANGUAGE".into(), "en".into()),
         ];
+        if let Some(ms) = opts.details_budget_ms {
+            env.push(("PLUMIVOX_DETAILS_BUDGET_MS".into(), ms.into()));
+        }
         if let Some(ms) = opts.session_ttl_ms {
             env.push(("PLUMIVOX_BROWSER_SESSION_TTL_MS".into(), ms.into()));
+        }
+        if let Some(ms) = opts.click_limit_ms {
+            env.push(("PLUMIVOX_POST_CLICK_LIMIT_MS".into(), ms.into()));
         }
         if let Some(ms) = opts.upload_wait_ms {
             env.push(("PLUMIVOX_POST_UPLOAD_WAIT_MS".into(), ms.into()));

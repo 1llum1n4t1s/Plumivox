@@ -47,14 +47,25 @@ pub fn pause(cancel: &CancelSignal, min_ms: u64, max_ms: u64) -> Result<()> {
     cancel.sleep(scaled(Duration::from_millis(ms)))
 }
 
-/// 要素の中のランダムな点。中央寄り（幅・高さの 20〜80%）に取る。小さすぎる要素は `fallback`（中心）のまま
-pub fn random_point(rect: &Rect, fallback: Point) -> Point {
-    if rect.w < 8.0 || rect.h < 8.0 {
+/// 要素の窓（`width`×`height`。0 は不明で切らない）の中の部分のランダムな点。中央寄り（幅・高さの 20〜80%）に取る。
+/// 小さすぎる要素は `fallback`（中心）のまま
+pub fn random_point(rect: &Rect, fallback: Point, width: u32, height: u32) -> Point {
+    let limit = |size: u32| {
+        if size == 0 {
+            f64::INFINITY
+        } else {
+            f64::from(size)
+        }
+    };
+    let (left, top) = (rect.x.max(0.0), rect.y.max(0.0));
+    let w = (rect.x + rect.w).min(limit(width)) - left;
+    let h = (rect.y + rect.h).min(limit(height)) - top;
+    if w < 8.0 || h < 8.0 {
         return fallback;
     }
     Point {
-        x: rect.x + rect.w * rand::random_range(0.2..0.8),
-        y: rect.y + rect.h * rand::random_range(0.2..0.8),
+        x: left + w * rand::random_range(0.2..0.8),
+        y: top + h * rand::random_range(0.2..0.8),
     }
 }
 
@@ -90,13 +101,6 @@ fn curve_point(start: Point, end: Point, bend: f64, t: f64) -> Point {
         x: u * u * start.x + 2.0 * u * t * control.x + t * t * end.x,
         y: u * u * start.y + 2.0 * u * t * control.y + t * t * end.y,
     }
-}
-
-/// マウスを `point` まで動かして、少し置いてから左クリックする
-pub fn click(page: &CdpPage, point: Point, cancel: &CancelSignal) -> Result<()> {
-    move_to(page, point, cancel)?;
-    pause(cancel, 60, 180)?;
-    page.click_at(point.x, point.y, cancel)
 }
 
 /// 本文を 1 文字（絵文字・結合文字の並びは 1 つ）ずつ入れる。文字ごとにランダムな間隔を置き、
@@ -189,7 +193,25 @@ fn is_extender(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{chunks, is_newline};
+    use super::{Point, Rect, chunks, is_newline, random_point};
+
+    #[test]
+    fn the_random_point_stays_inside_the_window_part_of_the_element() {
+        // 下半分が窓（高さ 800）の外、左側が窓の外の欄
+        let rect = Rect {
+            x: -100.0,
+            y: 700.0,
+            w: 200.0,
+            h: 400.0,
+        };
+        let fallback = Point { x: 1.0, y: 2.0 };
+        for _ in 0..200 {
+            let p = random_point(&rect, fallback, 1280, 800);
+            assert!((0.0..100.0).contains(&p.x), "{p:?}");
+            assert!((700.0..800.0).contains(&p.y), "{p:?}");
+        }
+        assert_eq!(random_point(&rect, fallback, 1280, 705), fallback);
+    }
 
     #[test]
     fn only_line_breaks_are_sent_as_enter() {

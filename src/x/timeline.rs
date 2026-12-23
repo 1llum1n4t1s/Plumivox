@@ -44,6 +44,20 @@ pub struct Post {
     pub is_reply: bool,
     pub is_retweet: bool,
     pub is_quote: bool,
+    /// 続きの読み飛ばしだけに使う（出力しない）
+    pub order: Order,
+}
+
+/// 一覧の中の並び順の手がかり
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Order {
+    /// 自分の ID の順
+    #[default]
+    Own,
+    /// 同じ項目（会話の組）の中の最大の ID の順。項目の中では古い親が新しい返信より先に並ぶ
+    Group(String),
+    /// 順を決められない（DOM 方式のリポストなど）
+    Unknown,
 }
 
 impl Post {
@@ -96,7 +110,7 @@ pub struct Extracted {
 /// 応答の JSON から投稿・広告数・ボトムの cursor を抜き出す
 pub fn extract(root: &Value) -> Extracted {
     let mut out = Extracted::default();
-    walk(root, &mut out, 0);
+    walk(root, &mut out, 0, false);
     let has_errors = root["errors"].as_array().is_some_and(|e| !e.is_empty());
     out.shape = if out.has_instructions || !out.posts.is_empty() || out.skipped_promoted > 0 {
         Shape::Timeline
@@ -125,12 +139,28 @@ pub fn parse_created_at(s: &str) -> Option<i64> {
         .map(|t| t.timestamp())
 }
 
-fn walk(v: &Value, out: &mut Extracted, depth: usize) {
+/// 項目（組）の中の投稿へ、組の最大の ID を並び順として付ける
+fn set_group_order(posts: &mut [Post]) {
+    let Some(key) = posts
+        .iter()
+        .map(|p| &p.id)
+        .max_by(|a, b| compare_ids(a, b))
+        .cloned()
+    else {
+        return;
+    };
+    for post in posts {
+        post.order = Order::Group(key.clone());
+    }
+}
+
+/// `in_entry` は、一番外側の `entryId` を持つ項目の中にいるか
+fn walk(v: &Value, out: &mut Extracted, depth: usize, in_entry: bool) {
     if depth > MAX_DEPTH {
         return;
     }
     match v {
-        Value::Array(items) => items.iter().for_each(|i| walk(i, out, depth + 1)),
+        Value::Array(items) => items.iter().for_each(|i| walk(i, out, depth + 1, in_entry)),
         Value::Object(map) => {
             if is_promoted(v) {
                 if contains_tweet(v, 0) {
@@ -148,7 +178,16 @@ fn walk(v: &Value, out: &mut Extracted, depth: usize) {
             if out.bottom_cursor.is_none() {
                 out.bottom_cursor = bottom_cursor(v);
             }
-            map.values().for_each(|c| walk(c, out, depth + 1));
+            let entry = !in_entry
+                && ["entryId", "entry_id"]
+                    .iter()
+                    .any(|key| map.get(*key).is_some_and(Value::is_string));
+            let start = out.posts.len();
+            map.values()
+                .for_each(|c| walk(c, out, depth + 1, in_entry || entry));
+            if entry {
+                set_group_order(&mut out.posts[start..]);
+            }
         }
         _ => {}
     }
@@ -235,6 +274,7 @@ fn tweet_from(v: &Value) -> Option<Post> {
         is_quote: legacy["is_quote_status"] == true
             || v["quoted_status_result"].is_object()
             || v["quoted_tweet_results"].is_object(),
+        order: Order::Own,
     })
 }
 
@@ -483,8 +523,23 @@ mod tests {
                 is_reply: false,
                 is_retweet: false,
                 is_quote: true,
+                order: Order::Own,
             };
             assert_eq!(extract(&json!([quoting])).posts, [expected]);
+        }
+
+        #[test]
+        fn posts_of_a_conversation_entry_share_the_newest_id_as_the_order() {
+            let item = |id: &str| json!({"entryId": format!("item-{id}"), "item": tweet(id)});
+            let root = json!([
+                {"entryId": "conversation-1", "content": {"items": [item("50"), item("200")]}},
+                {"entry_id": "tweet-180", "content": tweet("180")},
+            ]);
+            let posts = extract(&root).posts;
+            let orders: Vec<&Order> = posts.iter().map(|p| &p.order).collect();
+            let group = |id: &str| Order::Group(id.into());
+            assert_eq!(orders, [&group("200"), &group("200"), &group("180")]);
+            assert_eq!(posts[0].to_json().get("order"), None);
         }
 
         #[test]

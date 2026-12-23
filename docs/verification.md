@@ -2,7 +2,7 @@
 
 実装前に想定する失敗を以下に定義する。利用者経路はMCPクライアントから独立したネイティブサーバープロセスを呼び出すE2Eで検証する。署名・文字数・OSの保存・CDPの通信・画面構造の判定などの境界はRustテストでも確認し、両方の結果を区別する。
 
-Chromeは、E2Eではすべて偽Chrome（`tests/fake-chrome.rs`、バイナリ`plumivox-fake-chrome`）に置き換える。偽Chromeは`--user-data-dir`に`DevToolsActivePort`を書き、`/json/version`とCDPのWebSocketを提供して、場面（投稿成功・投稿拒否・ログイン壁・別アカウント・想定外のダイアログなど）を再現し、受けたCDPのメソッドを`cdp-trace.json`へ記録する。本物のChrome・本物のプロファイル・x.comには触れない。`cargo test --locked --lib`はChromeを起動せず、純粋な関数だけを確認する。本物のChromeで手元のHTMLだけを開いてページ内スクリプトを確かめる任意の系統（`cargo test --locked --lib real_chrome_page_script -- --ignored --nocapture`）はあるが、x.comに触れず、必須の5コマンドには含めない。実際のXへの投稿・ログインは、どの検証にも含めない。
+Chromeは、E2Eではすべて偽Chrome（`tests/fake-chrome.rs`、バイナリ`plumivox-fake-chrome`）に置き換える。偽Chromeは`--user-data-dir`に`DevToolsActivePort`を書き、`/json/version`とCDPのWebSocketを提供して、場面（投稿成功・投稿拒否・ログイン壁・別アカウント・想定外のダイアログなど）を再現し、受けたCDPのメソッドを`cdp-trace.json`へ記録する。本物のChrome・本物のプロファイル・x.comには触れない。`cargo test --locked --lib`はChromeを起動せず、純粋な関数だけを確認する。本物のChromeで手元のHTMLだけを開いてページ内スクリプトなどを確かめる任意の系統（`cargo test --locked --lib real_chrome_ -- --ignored --nocapture`、3件）はあるが、x.comに触れず、必須の5コマンドには含めない。実際のXへの投稿・ログインは、どの検証にも含めない。
 
 macOSの対話セットアップE2EはRustで`libc::openpty`により制御TTYを作り、入力が端末から行われることを確認する。PythonやNode.jsは使わない。Windowsの対話セットアップE2Eは、テストが`AllocConsole`で見えるコンソールを作らず、`CREATE_NO_WINDOW`で起動した子の窓を持たない専用コンソールで入力・コードページ・Ctrl+Cを検証する。`xtask`・`tests`が起動する子プロセスは、Windowsでコンソール窓を出さない。
 
@@ -153,6 +153,10 @@ PCセットアップはWindows・macOSともネイティブの`--setup`を対象
 | (10) アンインストール | 自分を指す登録とRun値だけを外し、別の場所を指す登録とデータフォルダー・Chromeのプロファイルは残る |
 | (11) stdio | 導入した実行ファイルのMCPがinitializeに成功し、標準出力はJSON-RPCだけ |
 | (12) 後片付け | テスト用のRun値・Uninstallの項目が残らず、本番（`PlumivoxApp`・`Plumivox`）のRun値・Uninstallの項目と、本物のClaude Code・Codexの`plumivox`登録が前後で同じ |
+| (13) Toolport提供中 | 直接登録を省いて状態に理由を残し、ゲートウェイが消えたら直接登録する |
+| (14) 未署名の新版の取得 | 取得の直後に拒否し、`Update.exe`は変わらず、取得物を残さない |
+| (15) 引数なしの起動 | 遅い登録の完了を待たずにMCPが応答し、標準入力がすぐEOFでも登録を終えてから終了する |
+| (16) `--uninstall-setup --apply`の失敗 | フックより長く待ち、`remove`や`get`の失敗が残れば`incomplete`・終了コード1、再実行で`removed` |
 
 このE2Eの合格は、署名済みパッケージの適用、R2からの実取得、実際のClaude Code・Codex CLIでの登録、macOSでの動作を確かめたことにはなりません。署名者の照合は`cargo test --locked --lib`の未署名拒否と、`PLUMIVOX_TEST_SIGNED_FILE`・`PLUMIVOX_TEST_SIGNED_CN`を指定したときだけ走る照合テストで確認します。Run値の単体テストは非公開のapp hive（`RegLoadAppKeyW`）を使い、本物のRunキーに触れません。
 
