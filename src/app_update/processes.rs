@@ -36,14 +36,18 @@ pub fn others_in(root: &Path, own_pid: u32) -> std::io::Result<Vec<u32>> {
     {
         // プロセスの実行ファイルのパスは、リンク（ジャンクション、macOS の /var → /private/var など）を解決した
         // 実体で返ることがある。導入先のパスのままだと前方一致が外れ、「誰も動いていない」と誤って適用して
-        // しまうため、元のパスと実体の両方で照合する（解決できなければ元のパスだけ）。
+        // しまうため、元のパスと実体の両方で照合する（解決できなければ元のパスだけ）。逆に、短い名前
+        // （C:\Users\RUNNER~1 など）で起動したプロセスは短い名前のまま返るので、プロセスの側も実体に直して照合する。
         let canonical = std::fs::canonicalize(root).ok();
         Ok(list_processes()?
             .into_iter()
             .filter(|(pid, image)| {
                 *pid != own_pid
                     && (is_under(root, image)
-                        || canonical.as_deref().is_some_and(|c| is_under(c, image)))
+                        || canonical.as_deref().is_some_and(|c| {
+                            is_under(c, image)
+                                || std::fs::canonicalize(image).is_ok_and(|real| is_under(c, &real))
+                        }))
             })
             .map(|(pid, _)| pid)
             .collect())
@@ -197,7 +201,25 @@ mod tests {
         );
     }
 
-    /// 導入先がジャンクション経由でも、実体から動いているプロセスを見落とさない。
+    /// 短い名前（8.3 形式）のパス。短い名前を作らないドライブでは元のまま
+    #[cfg(windows)]
+    fn short_path(path: &Path) -> PathBuf {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut buffer = vec![0u16; 32 * 1024];
+        // SAFETY: wide は 0 終端で、buffer は渡した長さだけ書き込める。
+        let length = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(
+                wide.as_ptr(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+            )
+        } as usize;
+        assert!(length > 0 && length < buffer.len());
+        PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]))
+    }
+
+    /// 導入先がジャンクション経由で、プロセスが短い名前で起動していても見落とさない。
     #[cfg(windows)]
     #[test]
     fn a_process_is_found_through_a_junction_root() {
@@ -211,7 +233,7 @@ mod tests {
         let copy = real.join("current").join("ping.exe");
         std::fs::copy(&ping, &copy).unwrap();
         use std::os::windows::process::CommandExt;
-        let mut child = std::process::Command::new(&copy)
+        let mut child = std::process::Command::new(short_path(&copy))
             .creation_flags(0x0800_0000)
             .args(["-n", "30", "127.0.0.1"])
             .stdin(std::process::Stdio::null())
