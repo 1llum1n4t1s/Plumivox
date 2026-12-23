@@ -39,19 +39,26 @@ pub(super) struct Listed {
 /// 旧版のタグでの再実行は、清掃で旧版の nupkg が消えていると版付きの照合で止まらず、固定名の Setup と
 /// 一覧が旧版へ置き換わるため、最初の PUT より前に止める。
 ///
-/// 初回配信（公開済みの一覧が無い）と、公開済みの一覧を取得・解釈できない場合は、配信を妨げない側に倒して
-/// 警告つきで通す（一覧が壊れたままでも新しい版の配信で直せるようにするため。取得できない通信障害なら、
-/// 続く PUT と読み直しの照合が失敗して何も公開されない）。
+/// 公開済みの一覧の取得に失敗した（通信障害・認証・権限など）場合は、新旧が分からないまま固定名を
+/// 置き換えないよう、何も置かずに失敗させる（GET だけが失敗し、続く PUT は成功することがある）。
+/// `--allow-older` の指定時は、古い版の配信を許しているので警告つきで通す。
+/// 初回配信（404）は通す。取得できたが解釈できない一覧は警告つきで通す（壊れた一覧を新しい版の配信で
+/// 直せるようにするため）。
 pub(super) fn ensure_not_older(store: &Store, options: &PublishOptions) -> Result {
     let name = format!("releases.{}.json", options.channel);
     let local = fs::read(options.packages.join(&name))?;
     let remote = match store.get_object(&format!("{FEED_PREFIX}{name}"), MAX_MANIFEST) {
         Ok(remote) => remote,
-        Err(error) => {
+        Err(error) if options.allow_older => {
             eprintln!(
                 "警告: 公開済みの一覧を取得できないため、版の新旧を確かめずに配信します: {error}"
             );
             None
+        }
+        Err(error) => {
+            return Err(
+                format!("公開済みの一覧を取得できないため、何も置きません: {error}").into(),
+            );
         }
     };
     check_not_older(&local, remote.as_deref(), options.allow_older)
@@ -733,8 +740,20 @@ mod tests {
         }
 
         #[test]
-        fn an_unreadable_published_manifest_does_not_block() {
-            let (result, _) = guard(vec![("500 Internal Server Error", vec![])], false);
+        fn a_failed_read_of_the_published_manifest_aborts_before_any_write() {
+            for status in ["500 Internal Server Error", "403 Forbidden"] {
+                for allow_older in [false, true] {
+                    let (result, requests) = guard(vec![(status, vec![])], allow_older);
+                    // --allow-older 指定時は、従来どおり警告して進む。
+                    assert_eq!(result.is_err(), !allow_older, "{status} {allow_older}");
+                    assert_eq!(requests.len(), 1);
+                }
+            }
+        }
+
+        #[test]
+        fn an_uninterpretable_published_manifest_does_not_block() {
+            let (result, _) = guard(vec![("200 OK", b"not json".to_vec())], false);
             assert!(result.is_ok());
         }
 

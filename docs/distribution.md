@@ -96,11 +96,11 @@ WindowsのSetupは、上記の非公開成果物とは別の公開バケット`p
 | `r2-velopack`のVariables | `PLUMIVOX_UPDATES_R2_ACCOUNT_ID`（32桁）、`PLUMIVOX_UPDATES_R2_BUCKET`（`plumivox-updates`） |
 | `r2-velopack`のSecrets | `PLUMIVOX_UPDATES_R2_ACCESS_KEY_ID`、`PLUMIVOX_UPDATES_R2_SECRET_ACCESS_KEY`、`SIGILUNE_EMAIL`、`SIGILUNE_TOTP_URI` |
 
-署名はWindows配布物と同じSigilune（本人のCertum証明書`Open Source Developer Yuichiro Shinozaki`）です。アプリは適用前にnupkg内の全PEの署名者をこのCNで照合するため、未署名・別の署名者の一式を配信すると、利用者の更新は適用前に拒否されます。
+署名はWindows配布物と同じSigilune（本人のCertum証明書`Open Source Developer Yuichiro Shinozaki`）です。アプリは取得の直後と適用前の2回、nupkg内の全PEの署名者をこのCNで照合するため、未署名・別の署名者の一式を配信すると、利用者の更新は取得の時点で拒否されます。
 
 ### CIで梱包・公開する
 
-`v<版>`タグ（Cargo.tomlの版と一致する、`main`の祖先の軽量タグ）のpushで、「Distribution」の`velopack` jobが起動します。`windows` jobの成功後に実行されるため、`windows`が失敗すると配信されません（`workflow_run`は既定ブランチのrefで動き、版タグ限定のEnvironmentに拒否されるため使いません）。公開済みの版を同じ`v<版>`で再実行すると、再梱包で内容が変わるため版付きの成果物の照合で失敗し、固定名と`releases.win.json`は変わりません。公開済みより**古い**版のタグでの再実行（古いrunのRe-runを含む）は、旧版の成果物が[旧版の清掃](#旧版の清掃)で消えていると版付きの照合で止まらないため、`velopack-publish`が最初のPUTより前に公開済みの`releases.win.json`の最大版と比べて拒否し、何も置きません。意図したロールバックだけ、版タグからの手動起動（`gh workflow run distribution.yml --ref v<版> -f allow_older=true`）で許可します（`velopack-publish --allow-older`）。公開済みの一覧が無い（初回配信）か取得・解釈できないときは、配信を妨げないよう警告つきで通します。ジョブは次を順に行います。
+`v<版>`タグ（Cargo.tomlの版と一致する、`main`の祖先の軽量タグ）のpushで、「Distribution」の`velopack` jobが起動します。`windows` jobの成功後に実行されるため、`windows`が失敗すると配信されません（`workflow_run`は既定ブランチのrefで動き、版タグ限定のEnvironmentに拒否されるため使いません）。公開済みの版を同じ`v<版>`で再実行すると、再梱包で内容が変わるため版付きの成果物の照合で失敗し、固定名と`releases.win.json`は変わりません。公開済みより**古い**版のタグでの再実行（古いrunのRe-runを含む）は、旧版の成果物が[旧版の清掃](#旧版の清掃)で消えていると版付きの照合で止まらないため、`velopack-publish`が最初のPUTより前に公開済みの`releases.win.json`の最大版と比べて拒否し、何も置きません。意図したロールバックだけ、版タグからの手動起動（`gh workflow run distribution.yml --ref v<版> -f allow_older=true`）で許可します（`velopack-publish --allow-older`）。公開済みの一覧が無い（初回配信、404）ときは通し、一覧を解釈できないときは新版での修復を妨げないよう警告つきで通します。一覧の取得が通信エラーなどで失敗したときは、古い版でないことを確かめられないため最初のPUTより前に中止します（`--allow-older`指定時は警告つきで進みます）。ジョブは次を順に行います。
 
 1. 固定Git URLから対象commitを取得・照合し、Rust 1.100.1とVelopack CLI（NuGetの最新安定版を解決して`dotnet tool install --global vpk --version <版>`で導入する。Cargo.tomlのvelopack crateの版と違えば`cargo xtask`が止まる。ローカルでも`cargo xtask`が同じ方法で入れ直す）を用意する。
 2. `cargo xtask ci-velopack-tag`でタグ（`GITHUB_REF_TYPE=tag`）名`v<版>`とCargo.tomlの版の一致、`cargo xtask check`、`cargo xtask test-setup-velopack-e2e`（未署名のテスト用packIdで隔離E2E）。

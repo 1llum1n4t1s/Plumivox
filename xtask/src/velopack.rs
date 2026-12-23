@@ -318,28 +318,58 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// nupkg の中の名前を確かめ、署名を検査すべき PE（.exe・.dll）の名前を返す。アプリの
-/// `src/app_update/trust.rs` と同じ条件（曖昧な名前の拒否、主実行ファイルと Squirrel.exe がちょうど1つずつ）。
+/// `src/app_update/trust.rs` と同じ条件（曖昧な名前と Velopack の展開で別の意味になる名前の拒否、
+/// 主実行ファイル・Squirrel.exe・ルートの nuspec がちょうど1つずつ）。
 pub(crate) fn package_pe_names(names: &[String]) -> Result<Vec<String>> {
-    let (mut main, mut updater) = (0, 0);
+    let (mut main, mut updater, mut nuspec) = (0, 0, 0);
     let mut pes = Vec::new();
     for name in names {
-        if name.contains(['\\', ':'])
-            || name.starts_with('/')
-            || name.split('/').any(|part| part == "..")
+        let lower = name.to_ascii_lowercase();
+        let last = name.split('/').count() - 1;
+        let ambiguous = name.contains(['\\', ':', '~'])
+            || !name.is_ascii()
+            || name.split('/').enumerate().any(|(index, part)| {
+                (part.is_empty() && (index != last || last == 0))
+                    || part.ends_with(['.', ' '])
+                    || part.chars().any(char::is_control)
+            });
+        // Velopack は固定されていない `lib[\\/][^\\/]*[\\/]` の最初の一致を取り除いて書き出す。
+        let misplaced_lib = name.match_indices("lib/").any(|(index, found)| {
+            name[index + found.len()..].contains('/')
+                && !(index == 0 && name.starts_with("lib/app/"))
+        });
+        let is_updater = lower.ends_with("squirrel.exe");
+        let is_nuspec = lower.ends_with(".nuspec");
+        if ambiguous
+            || misplaced_lib
+            || lower.ends_with("__symlink")
+            || (is_updater && name != "lib/app/Squirrel.exe")
+            // stub は vpk が題名から名付ける（`pack` の本番とテスト用の題名）。
+            || (lower.ends_with("_executionstub.exe")
+                && ![
+                    "lib/app/Plumivox_ExecutionStub.exe",
+                    "lib/app/Plumivox Velopack Test_ExecutionStub.exe",
+                ]
+                .iter()
+                .any(|stub| name.eq_ignore_ascii_case(stub)))
+            || (is_nuspec && (name.contains('/') || !name.ends_with(".nuspec")))
         {
             return Err(format!("nupkgに許可されない名前があります: {name}").into());
         }
-        let lower = name.to_ascii_lowercase();
         if lower.ends_with(".exe") || lower.ends_with(".dll") {
             pes.push(name.clone());
         }
         main += usize::from(name.eq_ignore_ascii_case("lib/app/plumivox.exe"));
-        updater += usize::from(name.eq_ignore_ascii_case("lib/app/Squirrel.exe"));
+        updater += usize::from(is_updater);
+        nuspec += usize::from(is_nuspec);
     }
     if main != 1 || updater != 1 {
         return Err(
             "nupkgにはlib/app/plumivox.exeとlib/app/Squirrel.exeがちょうど1つずつ必要です".into(),
         );
+    }
+    if nuspec != 1 {
+        return Err("nupkgにはルートの.nuspecがちょうど1つ必要です".into());
     }
     Ok(pes)
 }
@@ -1152,6 +1182,65 @@ mod tests {
                     "lib/app/native.DLL"
                 ]
             );
+        }
+
+        #[test]
+        fn names_with_unsafe_elements_are_refused() {
+            // src/app_update/trust.rs と同じ例の表。
+            for bad in [
+                "lib/app/..\\x.exe",
+                "lib/../plumivox.exe",
+                "C:/x.exe",
+                "/abs.exe",
+                "lib\\app\\plumivox.exe",
+                "lib/app//x.exe",
+                "lib//app/x",
+                "lib/app/./x",
+                "lib/app/.",
+                "lib/app/..",
+                "lib/app/x.exe.",
+                "lib/app/x.exe ",
+                "lib/app. /x",
+                "lib/app /x",
+                "lib/app/x\n",
+                "lib/app/x\0y",
+                "",
+                "lib/app/dir//",
+                "lib/app/link.__symlink",
+                "lib/app/link.__SYMLINK",
+                "lib/app/dir__symlink",
+                "lib/app/SQ8B64~1.VER",
+                "lib/app/\u{e9}.txt",
+                "lib/app/dir/__symlink",
+                "x.exlib/a/e",
+                "notes/lib/app/x",
+                "lib/app/x.exlib/a/e",
+                "lib/app/lib/x/y",
+                "lib/other/plumivox.exe",
+                "xlib/app/x",
+                "Squirrel.exe",
+                "lib/app/aSquirrel.exe",
+                "tools/SQUIRREL.EXE",
+                "lib/app/b.nuspec",
+                "B.NUSPEC",
+                "lib/app/Update_ExecutionStub.exe",
+                "Update_ExecutionStub.exe",
+            ] {
+                let mut names = base();
+                names.push(bad.into());
+                assert!(package_pe_names(&names).is_err(), "{bad:?}");
+            }
+            let mut names = base();
+            names.push("lib/app/dir/".into());
+            package_pe_names(&names).unwrap();
+        }
+
+        #[test]
+        fn the_manifest_must_appear_exactly_once() {
+            assert!(package_pe_names(&base()[1..]).is_err());
+            let mut names = base();
+            names.push("Other.nuspec".into());
+            assert!(package_pe_names(&names).is_err());
         }
 
         #[test]

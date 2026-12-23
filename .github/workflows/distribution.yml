@@ -46,6 +46,7 @@ permissions:
 concurrency:
   group: plumivox-release
   cancel-in-progress: false
+  queue: max
 
 jobs:
   guard:
