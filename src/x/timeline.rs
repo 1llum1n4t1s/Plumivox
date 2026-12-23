@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 use serde_json::{Value, json};
 
 /// 検索（`search_tweets`）
-pub const SEARCH_OPERATIONS: &[&str] = &["SearchTimeline"];
+pub const SEARCH_OPERATIONS: &[&str] = &["SearchTimeline", "SearchByRawQuery"];
 /// プロフィール（`get_my_posts`）
 pub const PROFILE_OPERATIONS: &[&str] = &[
     "UserTweets",
@@ -19,7 +19,7 @@ pub const PROFILE_OPERATIONS: &[&str] = &[
 /// 投稿の詳細（`get_tweets`）
 pub const DETAIL_OPERATIONS: &[&str] = &["TweetDetail", "TweetResultByRestId"];
 /// ホームの「フォロー中」（`get_following_feed`）
-pub const FOLLOWING_OPERATIONS: &[&str] = &["HomeLatestTimeline"];
+pub const FOLLOWING_OPERATIONS: &[&str] = &["HomeLatestTimeline", "HomeLatestTimelineQuery"];
 
 /// 走査の深さの上限（壊れた・悪意のある入れ子で溢れないように）
 const MAX_DEPTH: usize = 96;
@@ -155,10 +155,14 @@ fn walk(v: &Value, out: &mut Extracted, depth: usize) {
 }
 
 fn is_promoted(v: &Value) -> bool {
-    v.get("promotedMetadata").is_some_and(|m| !m.is_null())
-        || v.get("entryId")
-            .and_then(Value::as_str)
-            .is_some_and(|id| id.starts_with("promoted"))
+    ["promotedMetadata", "promoted_metadata"]
+        .iter()
+        .any(|key| v.get(key).is_some_and(|m| !m.is_null()))
+        || ["entryId", "entry_id"].iter().any(|key| {
+            v.get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.starts_with("promoted"))
+        })
 }
 
 fn contains_tweet(v: &Value, depth: usize) -> bool {
@@ -175,7 +179,7 @@ fn contains_tweet(v: &Value, depth: usize) -> bool {
 }
 
 fn bottom_cursor(v: &Value) -> Option<String> {
-    if v["cursorType"] != "Bottom" {
+    if v["cursorType"] != "Bottom" && v["cursor_type"] != "Bottom" {
         return None;
     }
     v["value"]
@@ -201,25 +205,43 @@ fn tweet_from(v: &Value) -> Option<Post> {
     let id = v["rest_id"].as_str().filter(|s| is_post_id(s))?;
     let legacy = v.get("legacy").filter(|l| l.is_object())?;
     let author = author_of(v);
-    let retweeted = legacy
-        .get("retweeted_status_result")
-        .and_then(|r| r.get("result"))
-        .and_then(inner_tweet);
+    let retweeted = ["retweeted_status_result", "retweeted_status_results"]
+        .iter()
+        .filter_map(|key| legacy.get(key)?.get("result"))
+        .find_map(inner_tweet);
     let text = match retweeted {
         Some(inner) => retweet_text(inner, v),
         None => text_of(v),
     };
+    // 新しい画面の応答（`details` を持つ）は、会話の先頭の ID が自分と違えば返信（リポストは元の投稿の会話の ID を持ちうるので除く）
+    let in_other_conversation = retweeted.is_none()
+        && v["details"].is_object()
+        && legacy["conversation_id_str"]
+            .as_str()
+            .is_some_and(|c| is_post_id(c) && c != id);
     Some(Post {
         id: id.to_string(),
         text,
-        created_at: legacy["created_at"].as_str().map(str::to_string),
-        author,
-        is_reply: legacy["in_reply_to_status_id_str"]
+        created_at: legacy["created_at"]
             .as_str()
-            .is_some_and(|s| !s.is_empty()),
+            .map(str::to_string)
+            .or_else(|| created_at_from_ms(&v["details"]["created_at_ms"])),
+        author,
+        is_reply: in_other_conversation
+            || legacy["in_reply_to_status_id_str"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
         is_retweet: retweeted.is_some(),
-        is_quote: legacy["is_quote_status"] == true || v["quoted_status_result"].is_object(),
+        is_quote: legacy["is_quote_status"] == true
+            || v["quoted_status_result"].is_object()
+            || v["quoted_tweet_results"].is_object(),
     })
+}
+
+/// 新しい画面の応答の `created_at_ms`（ミリ秒）を、従来の応答と同じ日時の書き方にする
+fn created_at_from_ms(ms: &Value) -> Option<String> {
+    let time = chrono::DateTime::from_timestamp_millis(ms.as_i64()?)?;
+    Some(time.format("%a %b %d %H:%M:%S %z %Y").to_string())
 }
 
 /// リポストは、省略された `RT @user: …` ではなく元の投稿の全文を使う
@@ -230,11 +252,12 @@ fn retweet_text(inner: &Value, outer: &Value) -> String {
     }
 }
 
-/// 長文（note_tweet）があればその全文、無ければ `legacy.full_text`
+/// 長文（note_tweet）があればその全文、無ければ `legacy.full_text`、新しい画面の応答なら `details.full_text`
 fn text_of(tweet: &Value) -> String {
     tweet["note_tweet"]["note_tweet_results"]["result"]["text"]
         .as_str()
         .or_else(|| tweet["legacy"]["full_text"].as_str())
+        .or_else(|| tweet["details"]["full_text"].as_str())
         .unwrap_or("")
         .to_string()
 }
@@ -430,6 +453,71 @@ mod tests {
             let mut outer = tweet("10");
             outer["quoted_status_result"] = json!({"result": tweet("9")});
             assert_eq!(ids(&json!([outer])), ["10"]);
+        }
+
+        /// `data-testid` の無い画面の応答の形（2026-12-23 に UserOriginalsTimeline で確かめた欄だけ）
+        fn relay_tweet(id: &str, conversation: &str) -> Value {
+            json!({
+                "__typename": "Tweet",
+                "rest_id": id,
+                "core": {"user_results": {"result": {"rest_id": "501",
+                    "core": {"name": "Alice", "screen_name": "alice"}}}},
+                "details": {"created_at_ms": 1_539_202_764_000_i64, "full_text": "relay text"},
+                "legacy": {"conversation_id_str": conversation},
+            })
+        }
+
+        #[test]
+        fn a_post_in_the_relay_layout() {
+            let mut quoting = relay_tweet("10", "10");
+            quoting["quoted_tweet_results"] = json!({"result": relay_tweet("9", "9")});
+            let expected = Post {
+                id: "10".into(),
+                text: "relay text".into(),
+                created_at: Some("Wed Oct 10 20:19:24 +0000 2018".into()),
+                author: Some(Author {
+                    id: Some("501".into()),
+                    user_name: Some("alice".into()),
+                    name: Some("Alice".into()),
+                }),
+                is_reply: false,
+                is_retweet: false,
+                is_quote: true,
+            };
+            assert_eq!(extract(&json!([quoting])).posts, [expected]);
+        }
+
+        #[test]
+        fn a_relay_repost_takes_the_original_text() {
+            let mut repost = relay_tweet("10", "9");
+            repost["legacy"]["retweeted_status_results"] = json!({"result": relay_tweet("9", "9")});
+            repost["details"]["full_text"] = json!("RT @alice: relay…");
+            let post = &extract(&repost).posts[0];
+            assert!(post.is_retweet && !post.is_reply);
+            assert_eq!(post.text, "RT @alice: relay text");
+        }
+
+        #[test]
+        fn a_relay_post_in_another_conversation_is_a_reply() {
+            assert!(extract(&relay_tweet("10", "7")).posts[0].is_reply);
+        }
+
+        #[test]
+        fn relay_ads_and_the_bottom_cursor_use_snake_case_names() {
+            let root = json!([
+                {"entry_id": "promoted-tweet-1", "content": relay_tweet("8", "8")},
+                {"promoted_metadata": {"x": 1}, "content": relay_tweet("7", "7")},
+                {"cursor_type": "Bottom", "value": "next"},
+            ]);
+            let e = extract(&root);
+            assert_eq!(
+                (
+                    e.posts.len(),
+                    e.skipped_promoted,
+                    e.bottom_cursor.as_deref()
+                ),
+                (0, 2, Some("next"))
+            );
         }
 
         #[test]

@@ -17,8 +17,8 @@
 
 ## 通信
 
-- Plumivoxは外部のAPIへ接続しない。通信はChromeがx.comと`upload.x.com`へ行うものだけで、PlumivoxはCDPのloopback接続（`ws://127.0.0.1`）でその応答を観測する。
-- 観測は`/i/api/graphql/<queryId>/<操作名>`とuploadの応答に限り、本文は10MiBで打ち切る。Xの生エラーは外へ返さず、固定の欄と分類だけで返す。
+- Plumivoxは外部のAPIへ接続しない。通信はChromeがx.com・`api.x.com`・`upload.x.com`へ行うものだけで、PlumivoxはCDPのloopback接続（`ws://127.0.0.1`）でその応答を観測する。
+- 観測はGraphQL（`x.com`の`/i/api/graphql/<queryId>/<操作名>`と`api.x.com`の`/graphql/<queryId>/<操作名>`）とuploadの応答、読み取りで開く`x.com`のページのHTMLに限り、本文は10MiBで打ち切る。HTMLからは許可した操作名の結果だけを取り出し、アカウントの設定などほかの中身は残さず、出さない。Xの生エラーは外へ返さず、固定の欄と分類だけで返す。
 
 ## 生の文面を出す例外
 

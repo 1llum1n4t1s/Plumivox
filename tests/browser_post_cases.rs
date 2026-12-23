@@ -1056,6 +1056,19 @@ async fn image_upload(h: &mut Harness) -> Result<()> {
     );
     case!(
         h,
+        "On the screen without test IDs a long post is confirmed by its own operation",
+        {
+            let env = one_account(h)?;
+            env.scene("alice", "post-ok,untagged-ui,post-note")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(&c, "post_tweet", json!({"text": "long post"})).await?;
+            ensure!(v["tweetId"] == "1234567890", "No post ID: {v}");
+            ensure!(post_clicks(&env.trace("alice")) == 1);
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
         "The screen without test IDs stops before the click on images, stray previews and a second post button",
         {
             let env = one_account(h)?;

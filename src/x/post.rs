@@ -391,7 +391,7 @@ fn resume_prepare(
     } = *resume;
     cancel.check()?;
     page.enable(cancel)?;
-    let mut observer = NetworkObserver::start(page, &["CreateTweet"], cancel)?;
+    let mut observer = NetworkObserver::start(page, outcome::POST_OPERATIONS, cancel)?;
     // 最初の確認は1回で決める（待たない）。違えば、何も送らずに止まる
     let view = poll_view(page, cancel, Duration::ZERO, |view| {
         account_check::require_ready(view, request.user_name)?;
@@ -508,7 +508,7 @@ fn prepare_steps(
 ) -> Result<PreparedPost, AppError> {
     cancel.check()?;
     page.enable(cancel)?;
-    let mut observer = NetworkObserver::start(page, &["CreateTweet"], cancel)?;
+    let mut observer = NetworkObserver::start(page, outcome::POST_OPERATIONS, cancel)?;
     page.navigate(&urls::home_url(), cancel)?;
     account_check::ensure_signed_in(page, request.user_name, SETTLE_WAIT, cancel)?;
 
@@ -617,15 +617,20 @@ fn finish_after_click(
     clicked_at: Instant,
     cancel: &CancelSignal,
 ) -> Result<Value, AppError> {
-    let waited =
-        prepared
-            .observer
-            .wait_for(page, &["CreateTweet"], clicked_at, response_wait(), cancel);
+    let waited = prepared.observer.wait_for(
+        page,
+        outcome::POST_OPERATIONS,
+        clicked_at,
+        response_wait(),
+        cancel,
+    );
     let observation = match waited {
         Ok(observation) => observation,
         Err(_) => return Err(outcome::uncertain(prepared.uploads)),
     };
-    let requested = prepared.observer.has_requested("CreateTweet");
+    let requested = outcome::POST_OPERATIONS
+        .iter()
+        .any(|operation| prepared.observer.has_requested(operation));
     // 本文が読めない 2xx のときだけ、トーストの ID で予備確認する
     let toast = observation
         .as_ref()

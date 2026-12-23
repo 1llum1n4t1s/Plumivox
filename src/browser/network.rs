@@ -1,12 +1,15 @@
-//! ネットワーク観測。x.com の GraphQL 応答（`/i/api/graphql/<queryId>/<操作名>`）と upload.x.com の応答だけを、
-//! CDP の Network イベントから集める。
+//! ネットワーク観測。x.com の GraphQL 応答（`/i/api/graphql/<queryId>/<操作名>`）、新しい画面が使う api.x.com の
+//! GraphQL 応答（`/graphql/<queryId>/<操作名>`）、upload.x.com の応答だけを、
+//! CDP の Network イベントから集める。読み取りは `watch_documents` で、x.com の HTML に埋め込まれた
+//! GraphQL の結果（`embedded`）も、同じ観測として受け取る。
 //!
-//! - 読むのは URL・メソッド・状態コード・応答本文だけ。要求ヘッダー・Cookie・要求本文（postData）は
+//! - 読むのは URL・種類・メソッド・状態コード・応答本文だけ。要求ヘッダー・Cookie・要求本文（postData）は
 //!   イベントに含まれていても読まず、保存もしない
 //! - GraphQL は操作名（URL パスの最後の要素。queryId は見ない）が許可リストにあるものだけ
 //! - 応答本文は `loadingFinished` の後に `Network.getResponseBody` で取る（10MiB まで）
 //! - 同じ要求 ID の追跡と判定は `Tracker`（純粋。CDP を使わない）、購読と本文取得は `NetworkObserver`
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -17,12 +20,15 @@ use url::Url;
 use super::BrowserError;
 use super::cancel::CancelSignal;
 use super::cdp::Subscription;
+use super::embedded;
 use super::page::{CdpPage, ResponseBody};
 
 type Result<T> = std::result::Result<T, BrowserError>;
 
 /// GraphQL を出すホスト
 pub const GRAPHQL_HOST: &str = "x.com";
+/// `data-testid` の無い新しい画面が GraphQL を出すホスト（パスは `/graphql/<queryId>/<操作名>`）
+pub const GRAPHQL_API_HOST: &str = "api.x.com";
 /// 画像などのアップロード先ホスト
 pub const UPLOAD_HOST: &str = "upload.x.com";
 /// アップロードの操作名（画像 1 枚あたり、この順に 1 回ずつ出る）
@@ -42,10 +48,12 @@ const EVENTS: [&str; 4] = [
 /// 観測する要求の種類
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestKind {
-    /// `https://x.com/i/api/graphql/<queryId>/<操作名>`
+    /// `https://x.com/i/api/graphql/<queryId>/<操作名>` か `https://api.x.com/graphql/<queryId>/<操作名>`
     Graphql,
     /// `https://upload.x.com/...`
     Upload,
+    /// `https://x.com/...` のページの HTML。追跡の間だけの種類で、観測には埋め込まれた結果を `Graphql` として出す
+    Document,
 }
 
 /// 本文を使えなかった理由
@@ -90,15 +98,16 @@ pub fn classify_url(raw: &str) -> Option<(RequestKind, String)> {
     if segments.last() == Some(&"") {
         segments.pop();
     }
-    if host == GRAPHQL_HOST {
-        return match segments.as_slice() {
-            ["i", "api", "graphql", query_id, operation]
-                if !query_id.is_empty() && !operation.is_empty() =>
-            {
-                Some((RequestKind::Graphql, (*operation).to_string()))
+    if host == GRAPHQL_HOST || host == GRAPHQL_API_HOST {
+        let (query_id, operation) = match segments.as_slice() {
+            ["i", "api", "graphql", query_id, operation] if host == GRAPHQL_HOST => {
+                (query_id, operation)
             }
-            _ => None,
+            ["graphql", query_id, operation] if host == GRAPHQL_API_HOST => (query_id, operation),
+            _ => return None,
         };
+        return (!query_id.is_empty() && !operation.is_empty())
+            .then(|| (RequestKind::Graphql, (*operation).to_string()));
     }
     if host == UPLOAD_HOST {
         // 操作名は `command` の値（INIT・APPEND・FINALIZE・STATUS の固定語だけ。クエリの他の値は読まない）。
@@ -118,31 +127,86 @@ pub fn classify_url(raw: &str) -> Option<(RequestKind, String)> {
     None
 }
 
+/// `Network.getResponseBody` の結果の中身（10MiB 超・base64 の不正は理由を返す）
+fn body_bytes(response: &ResponseBody) -> std::result::Result<Cow<'_, [u8]>, BodyIssue> {
+    if !response.base64_encoded {
+        let bytes = response.body.as_bytes();
+        return if bytes.len() > MAX_BODY_BYTES {
+            Err(BodyIssue::TooLarge)
+        } else {
+            Ok(Cow::Borrowed(bytes))
+        };
+    }
+    // base64 は元の 4/3 倍。デコード前に大きさだけ見る
+    if response.body.len() / 4 * 3 > MAX_BODY_BYTES + 3 {
+        return Err(BodyIssue::TooLarge);
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(response.body.as_bytes())
+        .map_err(|_| BodyIssue::NotJson)?;
+    if bytes.len() > MAX_BODY_BYTES {
+        return Err(BodyIssue::TooLarge);
+    }
+    Ok(Cow::Owned(bytes))
+}
+
 /// `Network.getResponseBody` の結果を JSON に読む（10MiB 超・base64 の不正・JSON でないものは理由つきで `None`）
 pub fn parse_body(response: &ResponseBody) -> (Option<Value>, Option<BodyIssue>) {
-    let parsed = if response.base64_encoded {
-        // base64 は元の 4/3 倍。デコード前に大きさだけ見る
-        if response.body.len() / 4 * 3 > MAX_BODY_BYTES + 3 {
-            return (None, Some(BodyIssue::TooLarge));
-        }
-        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(response.body.as_bytes())
-        else {
-            return (None, Some(BodyIssue::NotJson));
-        };
-        if bytes.len() > MAX_BODY_BYTES {
-            return (None, Some(BodyIssue::TooLarge));
-        }
-        serde_json::from_slice::<Value>(&bytes)
-    } else {
-        if response.body.len() > MAX_BODY_BYTES {
-            return (None, Some(BodyIssue::TooLarge));
-        }
-        serde_json::from_str::<Value>(&response.body)
-    };
-    match parsed {
-        Ok(v) => (Some(v), None),
-        Err(_) => (None, Some(BodyIssue::NotJson)),
+    match body_bytes(response) {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(v) => (Some(v), None),
+            Err(_) => (None, Some(BodyIssue::NotJson)),
+        },
+        Err(issue) => (None, Some(issue)),
     }
+}
+
+/// 終わったページの HTML（`page`）から、許可した操作の結果を観測にする。
+/// HTML 自体が 429 なら、最初の操作の 429 として返す（他の失敗は、ページが自分で取り直す応答を待つ）。
+/// 2xx の HTML を読めなければ、その理由を返す
+fn document_observations(
+    page: &Observation,
+    html: Option<&ResponseBody>,
+    allowed: &[String],
+) -> std::result::Result<Vec<Observation>, BodyIssue> {
+    let observation = |operation: String, body: Option<Value>, body_issue| Observation {
+        kind: RequestKind::Graphql,
+        operation,
+        body,
+        body_issue,
+        ..page.clone()
+    };
+    if page.status == Some(429) {
+        return Ok(allowed
+            .first()
+            .map(|operation| observation(operation.clone(), None, None))
+            .into_iter()
+            .collect());
+    }
+    if !page.status.is_some_and(|s| (200..300).contains(&s)) {
+        return Ok(Vec::new());
+    }
+    let bytes = body_bytes(html.ok_or(BodyIssue::Unavailable)?)?;
+    let html = std::str::from_utf8(&bytes).map_err(|_| BodyIssue::NotJson)?;
+    Ok(embedded::results(html, allowed)
+        .into_iter()
+        .map(|(operation, json)| {
+            let body = json.and_then(|json| serde_json::from_str(&json).ok());
+            let issue = body.is_none().then_some(BodyIssue::NotJson);
+            observation(operation, body, issue)
+        })
+        .collect())
+}
+
+/// `https://x.com/` のページの URL か（API のパスは含めない）
+fn is_page_url(raw: &str) -> bool {
+    Url::parse(raw).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.host_str() == Some(GRAPHQL_HOST)
+            && !url.path().starts_with("/i/api/")
+    })
 }
 
 struct Pending {
@@ -187,6 +251,8 @@ pub struct Tracker {
     requested: Vec<String>,
     /// upload.x.com への要求を見た数（OPTIONS を除く）
     upload_requests: usize,
+    /// x.com のページの HTML も追跡する
+    documents: bool,
 }
 
 fn request_id(params: &Value) -> Option<&str> {
@@ -204,6 +270,7 @@ impl Tracker {
             pending: HashMap::new(),
             requested: Vec::new(),
             upload_requests: 0,
+            documents: false,
         }
     }
 
@@ -231,7 +298,7 @@ impl Tracker {
         ok.then_some((kind, operation))
     }
 
-    /// CDP の Network イベント 1 件を処理する。`params` からは要求 ID・URL・メソッド・状態コード・壁時計だけを読む
+    /// CDP の Network イベント 1 件を処理する。`params` からは要求 ID・URL・種類・メソッド・状態コード・壁時計だけを読む
     pub fn on_event(&mut self, method: &str, params: &Value, now: Instant) -> Step {
         let Some(id) = request_id(params) else {
             return Step::Ignored;
@@ -251,8 +318,18 @@ impl Tracker {
                 if url.and_then(classify_url).map(|(kind, _)| kind) == Some(RequestKind::Upload) {
                     self.upload_requests += 1;
                 }
-                if let Some((kind, operation)) = url.and_then(|u| self.watched(u)) {
-                    self.requested.push(operation.clone());
+                let document = self.documents
+                    && params.get("type").and_then(Value::as_str) == Some("Document")
+                    && url.is_some_and(is_page_url);
+                let watched = if document {
+                    Some((RequestKind::Document, String::new()))
+                } else {
+                    url.and_then(|u| self.watched(u))
+                };
+                if let Some((kind, operation)) = watched {
+                    if kind != RequestKind::Document {
+                        self.requested.push(operation.clone());
+                    }
                     self.pending.insert(
                         id.to_string(),
                         Pending {
@@ -303,6 +380,8 @@ pub struct NetworkObserver {
     sub: Subscription,
     tracker: Tracker,
     done: VecDeque<Observation>,
+    /// 中身を読めなかった 2xx のページ（操作名は空、本文は理由だけ）
+    unread_page: Option<Observation>,
 }
 
 impl NetworkObserver {
@@ -321,7 +400,18 @@ impl NetworkObserver {
             sub,
             tracker: Tracker::new(allowed_operations),
             done: VecDeque::new(),
+            unread_page: None,
         })
+    }
+
+    /// これから開く x.com のページの HTML からも、埋め込まれた GraphQL の結果を受け取る（本人確認の後に呼ぶ）
+    pub fn watch_documents(&mut self) {
+        self.tracker.documents = true;
+    }
+
+    /// `since` より後に開いた、HTML を読めなかったページの観測（本文は無く、理由だけ）
+    pub fn take_unread_page(&mut self, since: Instant) -> Option<Observation> {
+        self.unread_page.take().filter(|o| o.requested_at >= since)
     }
 
     /// 要求が出たのを見た操作名か（応答が来ていなくてもよい）
@@ -387,6 +477,23 @@ impl NetworkObserver {
             .on_event(&event.method, &event.params, Instant::now())
         {
             Step::Ignored => {}
+            Step::Failed(obs) if obs.kind == RequestKind::Document => {}
+            Step::Finished(obs) if obs.kind == RequestKind::Document => {
+                let html = match page.get_response_body(&obs.request_id, cancel) {
+                    Ok(body) => Some(body),
+                    Err(BrowserError::Cancelled) => return Err(BrowserError::Cancelled),
+                    Err(_) => None,
+                };
+                match document_observations(&obs, html.as_ref(), &self.tracker.allowed) {
+                    Ok(found) => self.done.extend(found),
+                    Err(issue) => {
+                        self.unread_page = Some(Observation {
+                            body_issue: Some(issue),
+                            ..obs
+                        });
+                    }
+                }
+            }
             Step::Failed(obs) => self.done.push_back(obs),
             Step::Finished(mut obs) => {
                 match page.get_response_body(&obs.request_id, cancel) {
@@ -504,6 +611,24 @@ mod tests {
                 classify_url(&format!("{GRAPHQL}/AbC123/CreateTweet")),
                 graphql("CreateTweet")
             );
+        }
+
+        #[test]
+        fn a_graphql_operation_on_the_api_host() {
+            assert_eq!(
+                classify_url("https://api.x.com/graphql/Q1/UserOriginalsTimeline?variables=x"),
+                graphql("UserOriginalsTimeline")
+            );
+        }
+
+        #[test]
+        fn a_graphql_path_of_the_other_host() {
+            for url in [
+                "https://api.x.com/i/api/graphql/Q1/CreateTweet",
+                "https://x.com/graphql/Q1/CreateTweet",
+            ] {
+                assert_eq!(classify_url(url), None, "{url}");
+            }
         }
 
         #[test]
@@ -994,6 +1119,96 @@ mod tests {
             );
             let step = tracker.on_event("Network.loadingFinished", &id_only("r"), now);
             assert_eq!(step, Step::Ignored);
+        }
+
+        #[test]
+        fn a_page_is_tracked_only_after_documents_are_watched() {
+            let mut tracker = Tracker::new(&["SearchByRawQuery"]);
+            let mut in_flight = |documents: bool, kind: &str, url: &str| {
+                tracker.documents = documents;
+                let mut event = will_be_sent("d", url, "GET");
+                event["type"] = json!(kind);
+                tracker.on_event("Network.requestWillBeSent", &event, Instant::now());
+                tracker.in_flight().len()
+            };
+            assert_eq!(in_flight(true, "Document", "https://x.com/search?q=a"), 1);
+            for (documents, kind, url) in [
+                (false, "Document", "https://x.com/search?q=a"),
+                (true, "Fetch", "https://x.com/search?q=a"),
+                (true, "Document", "https://evil.test/search"),
+                (true, "Document", "http://x.com/search"),
+                (true, "Document", "https://x.com/i/api/2/x.json"),
+            ] {
+                assert_eq!(
+                    in_flight(documents, kind, url),
+                    0,
+                    "{documents} {kind} {url}"
+                );
+            }
+        }
+
+        fn page_results(
+            status: u16,
+            html: Option<&str>,
+        ) -> std::result::Result<Vec<Observation>, BodyIssue> {
+            let mut page = Tracker::new(&[]);
+            page.documents = true;
+            let mut sent = will_be_sent("d", "https://x.com/search", "GET");
+            sent["type"] = json!("Document");
+            page.on_event("Network.requestWillBeSent", &sent, Instant::now());
+            let Step::Finished(mut page) =
+                page.on_event("Network.loadingFinished", &id_only("d"), Instant::now())
+            else {
+                panic!("the page was not tracked");
+            };
+            page.status = Some(status);
+            let html = html.map(|body| ResponseBody {
+                body: body.to_string(),
+                base64_encoded: false,
+            });
+            document_observations(&page, html.as_ref(), &["SearchByRawQuery".to_string()])
+        }
+
+        fn embedded_page(value: &str) -> String {
+            format!(
+                r#"<script>[{{kind:0,requestId:1,key:"k",name:"SearchByRawQuery"}},{{kind:1,requestId:1,key:"k",result:$R[1]={{kind:0,value:"{value}"}}}}]</script>"#
+            )
+        }
+
+        #[test]
+        fn an_embedded_result_becomes_a_graphql_observation() {
+            let found = page_results(200, Some(&embedded_page("{}"))).unwrap();
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].kind, RequestKind::Graphql);
+            assert_eq!(found[0].operation, "SearchByRawQuery");
+            assert_eq!(found[0].body, Some(json!({})));
+        }
+
+        #[test]
+        fn an_embedded_result_that_is_not_json_keeps_only_the_reason() {
+            let found = page_results(200, Some(&embedded_page("oops"))).unwrap();
+            assert_eq!(found.len(), 1);
+            assert_eq!(
+                (&found[0].body, found[0].body_issue),
+                (&None, Some(BodyIssue::NotJson))
+            );
+        }
+
+        #[test]
+        fn a_page_that_cannot_be_read() {
+            assert_eq!(page_results(200, None).unwrap_err(), BodyIssue::Unavailable);
+            let large = " ".repeat(MAX_BODY_BYTES + 1);
+            assert_eq!(
+                page_results(200, Some(&large)).unwrap_err(),
+                BodyIssue::TooLarge
+            );
+        }
+
+        #[test]
+        fn a_failed_page_is_reported_only_when_it_is_a_rate_limit() {
+            let limited = page_results(429, None).unwrap();
+            assert_eq!((limited.len(), limited[0].status), (1, Some(429)));
+            assert!(page_results(500, None).unwrap().is_empty());
         }
 
         #[test]

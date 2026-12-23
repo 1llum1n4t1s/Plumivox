@@ -1,9 +1,11 @@
 //! タイムラインの DOM 方式の予備経路。ネットワークの応答本文が取れなかったときだけ使う。
 //!
 //! `page_script.js` の候補（article・投稿者・`/<user>/status/<数字>` へのリンク）から投稿 ID と投稿者を拾い、
-//! 本文だけを定数の小さな評価（`article` ごとの `tweetText`）で読む。利用者の入力は JS に埋め込まない。
+//! 本文だけを定数の小さな評価（`article` ごとの `tweetText`。testid の無い画面では `lang` つきの本文の欄）で読む。利用者の入力は JS に埋め込まない。
 //! 日時・投稿者 ID・表示名・返信/リポスト/引用の別は取れないので欠けたまま返す（`coverage.source` は `dom`）。
 //! 広告も見分けられない。X の画面は表示範囲だけを DOM に残す（仮想化）ため、スクロールのたびに呼ぶ。
+
+use serde_json::Value;
 
 use crate::browser::BrowserError;
 use crate::browser::cancel::CancelSignal;
@@ -14,12 +16,17 @@ use crate::x::timeline::{Author, Post, is_post_id};
 /// 投稿本文の最大文字数（これを超える分は落とす）
 const MAX_TEXT_CHARS: usize = 25_000;
 
-/// article ごとに本文を返す定数の式（`article` の順に、本文か `null`）
+/// article ごとに本文を返す定数の式（`article` の順に、本文か `null`。引用など、別の article の中にあるものは `false`）
 const READ_TEXTS: &str = r#"(function () {
   var out = [];
   var articles = document.querySelectorAll("article");
   for (var i = 0; i < articles.length; i++) {
+    if (articles[i].parentElement.closest("article")) { out.push(false); continue; }
     var t = articles[i].querySelector('[data-testid="tweetText"]');
+    if (!t) {
+      var found = articles[i].querySelectorAll('div[dir="auto"][lang]');
+      for (var k = 0; k < found.length && !t; k++) if (found[k].closest("article") === articles[i]) t = found[k];
+    }
     out.push(t ? String(t.innerText || "").slice(0, 25000) : null);
   }
   return out;
@@ -66,18 +73,28 @@ fn own_status_id(c: &Candidate, author: Option<&str>) -> Option<String> {
     (c.href_host.is_none() && user.eq_ignore_ascii_case(author)).then(|| id.to_string())
 }
 
+/// article 1 つ分の本文の読み取り
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArticleText {
+    Text(String),
+    Missing,
+    /// 別の article の中にある（引用元など。一覧の 1 件には数えない）
+    Nested,
+}
+
 /// article と本文の対応から投稿を組む。本文の個数が合わなければ本文は付けない
-pub fn build_posts(articles: &[DomArticle], texts: Option<&[Option<String>]>) -> Vec<Post> {
+pub fn build_posts(articles: &[DomArticle], texts: Option<&[ArticleText]>) -> Vec<Post> {
     let texts = texts.filter(|t| t.len() == articles.len());
     articles
         .iter()
         .enumerate()
         .filter_map(|(i, a)| {
             let id = a.id.clone()?;
-            let text = texts
-                .and_then(|t| t[i].as_deref())
-                .map(|t| t.chars().take(MAX_TEXT_CHARS).collect::<String>())
-                .unwrap_or_default();
+            let text = match texts.map(|t| &t[i]) {
+                Some(ArticleText::Nested) => return None,
+                Some(ArticleText::Text(t)) => t.chars().take(MAX_TEXT_CHARS).collect(),
+                Some(ArticleText::Missing) | None => String::new(),
+            };
             Some(Post {
                 id,
                 text,
@@ -99,17 +116,21 @@ pub fn collect(page: &CdpPage, cancel: &CancelSignal) -> Result<Vec<Post>, Brows
     Ok(build_posts(&found, Some(&texts)))
 }
 
-fn read_texts(page: &CdpPage, cancel: &CancelSignal) -> Result<Vec<Option<String>>, BrowserError> {
+/// article ごとの本文（画面の `article` の順）
+pub(crate) fn read_texts(
+    page: &CdpPage,
+    cancel: &CancelSignal,
+) -> Result<Vec<ArticleText>, BrowserError> {
     let value = page.evaluate(READ_TEXTS, cancel)?;
-    Ok(value
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .map(|v| v.as_str().map(str::to_string))
-                .collect()
+    let items = value.as_array().map(Vec::as_slice).unwrap_or_default();
+    Ok(items
+        .iter()
+        .map(|item| match item {
+            Value::String(text) => ArticleText::Text(text.clone()),
+            Value::Bool(false) => ArticleText::Nested,
+            _ => ArticleText::Missing,
         })
-        .unwrap_or_default())
+        .collect())
 }
 
 #[cfg(test)]
@@ -176,7 +197,7 @@ mod tests {
                 id: None,
             },
         ];
-        let texts = vec![Some("hello".to_string()), None];
+        let texts = vec![ArticleText::Text("hello".into()), ArticleText::Missing];
         let posts = build_posts(&found, Some(&texts));
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].text, "hello");
@@ -188,5 +209,9 @@ mod tests {
         assert_eq!(posts[0].author.as_ref().unwrap().id, None);
         assert_eq!(build_posts(&found, Some(&texts[..1]))[0].text, "");
         assert_eq!(build_posts(&found, None)[0].text, "");
+        assert_eq!(
+            build_posts(&found, Some(&[ArticleText::Nested, ArticleText::Missing])),
+            []
+        );
     }
 }

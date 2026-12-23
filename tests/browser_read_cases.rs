@@ -250,6 +250,62 @@ async fn reading(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
+    case!(
+        h,
+        "On the new screen the first page is read from the HTML and the rest from api.x.com",
+        {
+            let env = one_account(h, "read-relay,read-promoted")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            for (tool, args) in [
+                ("get_my_posts", json!({})),
+                ("search_tweets", json!({"keyword":"fake phrase"})),
+                ("get_following_feed", json!({})),
+            ] {
+                let v = call_ok(&c, tool, args).await.context(tool)?;
+                ids_are(&v, &ALL)?;
+                let first = &v["tweets"][0];
+                ensure!(
+                    v["coverage"]["source"] == "network"
+                        && v["coverage"]["stoppedBy"] == "end"
+                        && v["coverage"]["skippedPromoted"] == 1
+                        && first["text"] == "page text 900"
+                        && first["author"]["userName"] == "carol"
+                        && first["createdAt"] == "Wed Oct 10 20:19:24 +0000 2018"
+                        && first["isReply"] == false,
+                    "Unexpected result of {tool}: {v}"
+                );
+            }
+            let v = call_ok(&c, "get_tweets", json!({"tweetIds":["502","503"]})).await?;
+            ids_are(&v, &["502", "503"])?;
+            ensure!(v["coverage"]["source"] == "network", "{v}");
+            close(&mut c).await?;
+            // 「フォロー中」が最初から選ばれていれば、押さずにホームの HTML の最初のページから読む
+            env.scene("alice", "read-relay,following-selected")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(&c, "get_following_feed", json!({})).await?;
+            ids_are(&v, &ALL)?;
+            close(&mut c).await?;
+            // 前の投稿のページに遅れて出た errors だけの詳細を、次の投稿の結果と取り違えない
+            env.scene("alice", "read-relay,detail-late")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(&c, "get_tweets", json!({"tweetIds":["502","503"]})).await?;
+            ids_are(&v, &["502", "503"])?;
+            close(&mut c).await?;
+            // HTML 自体が 429 なら、時間切れまで待たずレート制限として止める
+            env.scene("alice", "read-relay,read-429")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            for (tool, args) in [
+                ("get_my_posts", json!({})),
+                ("get_tweets", json!({"tweetIds":["502"]})),
+            ] {
+                expect_code(&c, tool, args, "RATE_LIMITED").await?;
+            }
+            read_only(&env.trace("alice"))?;
+            no_guard(&env)?;
+            scan_state(&env, &[])?;
+            close(&mut c).await?;
+        }
+    );
     case!(h, "search_tweets opens the search page with the period", {
         let env = one_account(h, "")?;
         let mut c = env.spawn(&Opts::default()).await?;

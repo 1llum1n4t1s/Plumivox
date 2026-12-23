@@ -42,7 +42,10 @@
 //   `read-errors-only`（200 で errors だけの本文）・`read-data-empty`（200 で `{"data":{}}`）・
 //   `read-empty-first`（先頭が空で Bottom cursor あり、次のページに投稿）・`read-empty-late`（同じだが、最初のスクロールでは応答が無く、次のスクロールで届く）・`read-empty-stuck`（同じだが、次のページは来ない）・`read-429`（HTTP 429・コード 88）・`read-silent`（応答なし）・`read-rate-screen`（応答なしで「Rate limit exceeded」の画面）・
 //   `detail-missing`（詳細に目的の投稿が無い）・`following-stale`（本人確認のホームの読み込みで、古い HomeLatestTimeline が先に出る）・
-//   `following-stale-broken`（同じく先に出るが、タブを押しても切り替わらない）。応答の本文は `fake-cookie` などを含まない
+//   `following-stale-broken`（同じく先に出るが、タブを押しても切り替わらない）・`read-relay`（testid の無い新しい画面の形。
+//   一覧と詳細の最初の 1 ページは HTML に埋め込まれ、続きと「フォロー中」は api.x.com の新しい操作名・新しい形の応答で届く）・
+//   `following-selected`（`read-relay` と併せる。ホームで「フォロー中」が最初から選ばれ、最初の 1 ページが HTML に入る）・
+//   `detail-late`（`read-relay` と併せる。詳細の HTML の後に、無関係な要求 60 件と errors だけの TweetDetail が続く）。応答の本文は `fake-cookie` などを含まない
 // - S9 の場面: `unexpected-dialog`（どのページにも、閉じるまで覆い（ダイアログ）が出る。「Not now」の座標のクリックか
 //   Escape で閉じる。覆いの中に、名前が Post のボタン・設定へのリンク・外部リンク・メールアドレスと password の値を持つ欄が
 //   ある）、`dialog-once`（同じ覆いを、最初の `/home` の読み込みの間だけ出す）、`back-offsite`（履歴の1つ前が外部サイト）。`Page.getNavigationHistory` は履歴を2件返す
@@ -55,7 +58,8 @@
 //   イベントを 5000 要求×3 件出す）、`upload-unobserved`（添付の枠だけが増え、upload.x.com のイベントは出ない）
 // - 投稿欄が消える場面（クリック後に投稿欄と投稿ボタンが画面から消える）: `composer-vanish`（`/home` のまま）、
 //   `composer-to-compose`（`/compose/post` へ移る）、`composer-to-account`（`/account/access` へ移る）
-// - testid の無い画面の場面: `untagged-ui`（投稿欄が `textarea`）、
+// - testid の無い画面の場面: `untagged-ui`（投稿欄が `textarea` で、CreateTweet は api.x.com へ出る）、
+//   `post-note`（`untagged-ui` と併せる。長文の投稿の操作名と応答の欄になる）、
 //   `two-post-buttons`（投稿ボタンの候補は1つだが、ページ全体では窓の外にもう1つある）、`untagged-preview`（投稿欄に、頼んでいない画像のプレビューが付いている）
 // - アカウントの取り違えの場面: `account-menu`（ホームに、アカウントの切り替えのボタン・切り替え先のメニュー項目・
 //   `/account/switch` と `/logout` へのリンクを足す）、`switch-after-typing`（投稿欄に文字が入った後、プロフィールのリンクが
@@ -1010,7 +1014,11 @@ fn page_view(state: &State) -> Value {
         }
         if page.path == "/home" {
             // ホームのタブ（1 番目が選ばれている「おすすめ」、2 番目が「フォロー中」）
-            for (rect, selected) in [(FOR_YOU_TAB_RECT, true), (FOLLOWING_TAB_RECT, false)] {
+            let following = state.has("following-selected");
+            for (rect, selected) in [
+                (FOR_YOU_TAB_RECT, !following),
+                (FOLLOWING_TAB_RECT, following),
+            ] {
                 let mut tab = element(candidates.len(), "div", "", "tab", rect);
                 tab["selected"] = json!(selected);
                 candidates.push(tab);
@@ -1443,6 +1451,54 @@ fn timeline_body(ids: &[u64]) -> Value {
     ] } } })
 }
 
+/// 一覧の応答の本文を、新しい画面の形（snake_case の欄・`details`）に書き換える
+fn relay_body(old: &Value) -> Value {
+    match old {
+        Value::Array(items) => items.iter().map(relay_body).collect(),
+        Value::Object(map) if map.contains_key("rest_id") && map.contains_key("legacy") => json!({
+            "__typename": "Tweet",
+            "rest_id": map["rest_id"],
+            "core": map.get("core"),
+            "details": { "created_at_ms": 1_539_202_764_000_i64, "full_text": map["legacy"]["full_text"] },
+            "legacy": { "conversation_id_str": map["rest_id"] },
+        }),
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, value)| {
+                let key = match key.as_str() {
+                    "entryId" => "entry_id",
+                    "cursorType" => "cursor_type",
+                    "promotedMetadata" => "promoted_metadata",
+                    other => other,
+                };
+                (key.to_string(), relay_body(value))
+            })
+            .collect(),
+        other => other.clone(),
+    }
+}
+
+/// `read-relay`: ページの HTML（一覧の最初の応答が、開始と完了の組で埋め込まれている）の Network イベント
+fn relay_document(state: &mut State, url: &str, operation: &str, body: &Value) -> Vec<Value> {
+    // JS の文字列リテラル（JSON の文字列の書き方に、`<` の書き換えを足したもの）
+    let literal = |text: &str| json!(text).to_string().replace('<', "\\x3C");
+    let key = literal("fakeQuery{\"count\":20}");
+    let value = literal(&relay_body(body).to_string());
+    let html = format!(
+        "<!DOCTYPE html><html><body><p>page</p>\
+         <script>$_TSR.router=[$R[1]={{kind:0,requestId:0,key:\"v\",name:\"viewerQuery\"}},\
+         $R[2]={{kind:0,requestId:3,key:{key},name:\"{operation}\"}}]</script>\
+         <script>($R=>$R[3].next($R[4]={{kind:1,requestId:3,key:{key},\
+         result:$R[5]={{kind:0,value:{value}}}}}))($R[\"tsr\"])</script></body></html>"
+    );
+    let id = next_request_id(state);
+    let status = if state.has("read-429") { 429 } else { 200 };
+    state.page.bodies.insert(id.clone(), html);
+    let mut events = network_events(&id, url, "GET", Some(status));
+    events[0]["params"]["type"] = json!("Document");
+    events
+}
+
 /// 場面ごとの一覧のページ（スクロールで 1 ページずつ出る）
 fn read_pages(state: &State) -> Vec<Vec<u64>> {
     if state.has("read-zero") || state.has("read-errors-only") || state.has("read-data-empty") {
@@ -1466,7 +1522,13 @@ fn read_pages(state: &State) -> Vec<Vec<u64>> {
 /// 一覧の応答 1 つ分の Network イベント（`read-429` なら HTTP 429）。要求ヘッダーに Cookie を持たせてある
 fn read_response(state: &mut State, operation: &str, body: Value) -> Vec<Value> {
     let id = next_request_id(state);
-    let url = format!("https://x.com/i/api/graphql/fakeQuery/{operation}");
+    let relay = state.has("read-relay");
+    let url = if relay {
+        format!("https://api.x.com/graphql/fakeQuery/{operation}")
+    } else {
+        format!("https://x.com/i/api/graphql/fakeQuery/{operation}")
+    };
+    let body = if relay { relay_body(&body) } else { body };
     let (status, body) = if state.has("read-429") {
         (
             429,
@@ -1498,13 +1560,20 @@ fn open_read_page(state: &mut State, url: &str) -> Vec<Value> {
             // 本人確認のホームの読み込みで、「フォロー中」の応答が先に出ていた（切り替えとは無関係）
             return read_response(state, "HomeLatestTimeline", timeline_body(&[111]));
         }
-        return Vec::new();
+        if !state.has("following-selected") {
+            return Vec::new();
+        }
     }
     if state.has("read-silent") || state.has("read-rate-screen") {
         return Vec::new();
     }
     let single = path.strip_prefix('/').filter(|rest| !rest.contains('/'));
-    let operation = if path == "/search" {
+    let relay = state.has("read-relay");
+    let operation = if path == "/home" {
+        "HomeLatestTimelineQuery"
+    } else if path == "/search" && relay {
+        "SearchByRawQuery"
+    } else if path == "/search" {
         "SearchTimeline"
     } else if path.starts_with("/i/status/") {
         "TweetDetail"
@@ -1519,6 +1588,22 @@ fn open_read_page(state: &mut State, url: &str) -> Vec<Value> {
         // 詳細は 1 回の応答に、開いた投稿（`detail-missing` なら別の投稿）を載せる
         let id: u64 = path.trim_start_matches("/i/status/").parse().unwrap_or(2);
         let shown = if state.has("detail-missing") { 2 } else { id };
+        if relay {
+            let mut events = relay_document(state, url, operation, &timeline_body(&[shown]));
+            if state.has("detail-late") {
+                for _ in 0..60 {
+                    let noise = next_request_id(state);
+                    let url = "https://pbs.twimg.com/media/noise.jpg";
+                    events.extend(network_events(&noise, url, "GET", Some(200)));
+                }
+                events.extend(read_response(
+                    state,
+                    operation,
+                    json!({"errors": [{"code": 34}]}),
+                ));
+            }
+            return events;
+        }
         return read_response(state, operation, timeline_body(&[shown]));
     }
     state.page.read = ReadModel {
@@ -1526,6 +1611,11 @@ fn open_read_page(state: &mut State, url: &str) -> Vec<Value> {
         pages: read_pages(state),
         next: 0,
     };
+    if relay {
+        let first = timeline_body(&state.page.read.pages[0]);
+        state.page.read.next = 1;
+        return relay_document(state, url, operation, &first);
+    }
     next_read_page(state)
 }
 
@@ -1535,7 +1625,11 @@ fn open_following(state: &mut State) -> Vec<Value> {
         return Vec::new();
     }
     state.page.read = ReadModel {
-        operation: "HomeLatestTimeline",
+        operation: if state.has("read-relay") {
+            "HomeLatestTimelineQuery"
+        } else {
+            "HomeLatestTimeline"
+        },
         pages: read_pages(state),
         next: 0,
     };
@@ -1634,9 +1728,20 @@ fn click_post_button(state: &mut State) -> Vec<Value> {
         return Vec::new();
     }
     let id = next_request_id(state);
-    let url = "https://x.com/i/api/graphql/fakeQuery/CreateTweet";
-    let created =
-        json!({"data":{"create_tweet":{"tweet_results":{"result":{"rest_id":"1234567890"}}}}});
+    let note = state.has("post-note");
+    let url = if note {
+        "https://api.x.com/graphql/fakeQuery/createTweetNoteTweetMutation"
+    } else if state.has("untagged-ui") {
+        "https://api.x.com/graphql/fakeQuery/CreateTweet"
+    } else {
+        "https://x.com/i/api/graphql/fakeQuery/CreateTweet"
+    };
+    let field = if note {
+        "notetweet_create"
+    } else {
+        "create_tweet"
+    };
+    let created = json!({"data":{field:{"tweet_results":{"result":{"rest_id":"1234567890"}}}}});
     let (status, body): (Option<u16>, Option<Value>) = if state.has("post-noresponse") {
         (None, None)
     } else if state.has("post-226") {

@@ -1,7 +1,8 @@
 //! 読み取り手順（検索・プロフィール・フォロー中・投稿 ID 指定）。
 //!
 //! 1 回の呼び出しは `BrowserHost::with_page(.., Purpose::Read, ..)` の中で完結する。
-//! ページ自身が出した GraphQL 要求の応答（`NetworkObserver`）を読み、スクロールで続きを出させる。
+//! ページ自身が出した GraphQL 要求の応答と、ページの HTML に埋め込まれた最初の結果（`NetworkObserver`）を読み、
+//! スクロールで続きを出させる。
 //! 製品が X の内部 API を直接呼ぶことはなく、要求ヘッダー・Cookie も読まない。
 //! 応答本文が取れないときだけ DOM 方式（`dom_timeline`）で補う。返す本文は信頼できない外部データ。
 //!
@@ -48,6 +49,8 @@ const MAX_SCROLLS: usize = 8;
 const FIRST_RESPONSE_WAIT: Duration = Duration::from_secs(15);
 /// 「フォロー中」へ切り替えた要求が出るのを待つ時間
 const TAB_SWITCH_WAIT: Duration = Duration::from_secs(10);
+/// 前のページの溜まったイベントを空にする上限
+const DRAIN_BUDGET: Duration = Duration::from_secs(5);
 /// `get_tweets` 全体の時間
 const DETAILS_BUDGET: Duration = Duration::from_secs(90);
 /// `get_tweets` で 1 件の最初の応答を待つ時間
@@ -622,16 +625,18 @@ fn prepare(
     Ok(observer)
 }
 
-/// 溜まっている観測を捨てる（前のページの要求を今回のものと混ぜない）
+/// 溜まっているイベントを全部処理して観測を捨てる（前のページの要求を今回のものと混ぜない）。空にできなければ失敗
 fn drain(
     observer: &mut NetworkObserver,
     page: &CdpPage,
     cancel: &CancelSignal,
 ) -> std::result::Result<(), BrowserError> {
-    for _ in 0..50 {
-        if !observer.pump(page, Duration::from_millis(100), cancel)? {
-            break;
-        }
+    if observer.pump(page, Duration::from_millis(100), cancel)?
+        && !observer.pump_queued(page, DRAIN_BUDGET, cancel)?.complete
+    {
+        return Err(BrowserError::Timeout(
+            "the page kept sending network events".into(),
+        ));
     }
     observer.take_done();
     Ok(())
@@ -665,6 +670,27 @@ fn no_response(page: &CdpPage, cancel: &CancelSignal) -> Fail {
         Ok(_) => Fail::App(unexpected_screen(
             "The expected timeline response did not arrive.",
         )),
+    }
+}
+
+/// 最初の応答を待つ。来なくても、ページの HTML を読めなかったのなら、本文の無い観測を返して DOM 方式へ進ませる
+fn first_observation(
+    observer: &mut NetworkObserver,
+    page: &CdpPage,
+    operations: &[&str],
+    started: Instant,
+    timeout: Duration,
+    cancel: &CancelSignal,
+) -> std::result::Result<Observation, Fail> {
+    if let Some(found) = wait_observation(observer, page, operations, started, timeout, cancel)? {
+        return Ok(found);
+    }
+    match (
+        no_response(page, cancel),
+        observer.take_unread_page(started),
+    ) {
+        (Fail::App(e), Some(unread)) if e.code == "BROWSER_UNEXPECTED_SCREEN" => Ok(unread),
+        (fail, _) => Err(fail),
     }
 }
 
@@ -762,15 +788,14 @@ fn collect_timeline(
     let cancel = ctx.cancel;
     let first = match first {
         Some(first) => first,
-        None => wait_observation(
+        None => first_observation(
             observer,
             page,
             operations,
             started,
             wait_limit(FIRST_RESPONSE_WAIT),
             cancel,
-        )?
-        .ok_or_else(|| no_response(page, cancel))?,
+        )?,
     };
     let mut run = Run {
         collector,
@@ -819,6 +844,7 @@ fn read_url(
     run(ctx, |page| {
         let mut observer = prepare(page, ctx, operations)?;
         drain(&mut observer, page, ctx.cancel)?;
+        observer.watch_documents();
         let started = Instant::now();
         page.navigate(url, ctx.cancel)?;
         collect_timeline(
@@ -853,6 +879,8 @@ fn open_following_tab(
     if second.selected != Some(true) {
         let point = select::clickable_point(second)?;
         page.prepare_for_input(cancel)?;
+        // 押す前に届いていたもの（ホームの HTML を含む）を、切り替え後の応答と取り違えない
+        drain(observer, page, cancel)?;
         since = Instant::now();
         page.click_at(point.x, point.y, cancel)?;
     }
@@ -877,6 +905,7 @@ fn read_following_tab(ctx: &ReadContext, collector: Collector) -> Result<Outcome
     run(ctx, |page| {
         let mut observer = prepare(page, ctx, FOLLOWING_OPERATIONS)?;
         drain(&mut observer, page, ctx.cancel)?;
+        observer.watch_documents();
         let started = Instant::now();
         let first = open_following_tab(page, &mut observer, ctx.cancel)?;
         collect_timeline(
@@ -1014,6 +1043,8 @@ fn fetch_details(
 ) -> std::result::Result<(Vec<Post>, Vec<String>, bool), Fail> {
     let cancel = ctx.cancel;
     let mut observer = prepare(page, ctx, DETAIL_OPERATIONS)?;
+    drain(&mut observer, page, cancel)?;
+    observer.watch_documents();
     let deadline = Instant::now() + DETAILS_BUDGET;
     let (mut posts, mut unfetched, mut dom) = (Vec::new(), Vec::new(), false);
     for id in ids {
@@ -1045,9 +1076,15 @@ fn fetch_one(
     let mut wait = left(wait_limit(DETAIL_FIRST_WAIT));
     let mut used_dom = false;
     let mut first = true;
-    while let Some(obs) =
-        wait_observation(observer, page, DETAIL_OPERATIONS, started, wait, cancel)?
-    {
+    loop {
+        let obs = if first {
+            first_observation(observer, page, DETAIL_OPERATIONS, started, wait, cancel)?
+        } else {
+            match wait_observation(observer, page, DETAIL_OPERATIONS, started, wait, cancel)? {
+                Some(obs) => obs,
+                None => return Ok((None, used_dom)),
+            }
+        };
         match interpret(&obs)? {
             Parsed::Body(e) => {
                 if let Some(post) = e.posts.into_iter().find(|p| p.id == id) {
@@ -1067,10 +1104,6 @@ fn fetch_one(
         first = false;
         wait = left(wait_limit(DETAIL_SECOND_WAIT));
     }
-    if first {
-        return Err(no_response(page, cancel));
-    }
-    Ok((None, used_dom))
 }
 
 #[cfg(test)]

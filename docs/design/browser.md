@@ -31,7 +31,8 @@ Xは一部のアカウントに、`data-testid`がほとんど無い新しい画
 - **本人のリンク**（`AppTabBar_Profile_Link`）：`/home`・`/explore`・`/notifications`へのリンクをすべて持つナビゲーションがちょうど1つあり、その中でパスがユーザー名だけの形のリンクがちょうど1つのとき。表示名（言語で変わる）は使わず、メニューの外のリンクは見ない。0個・複数なら付けない。
 - **投稿欄**（`tweetTextarea_0`・`tweetButtonInline`）：`[data-composer]`の中の`textarea`と、`aria-label`も`aria-haspopup`も無く文字の名前を持つボタン。複数あれば全部に付け、Rust側が止まる（クリック前の確認は、窓の外・非表示も含むページ全体の数`postButtons`でも確かめる）。改行はEnterキーでなく文字として入れる（Enterが送信に割り当てられているかは未確認のため）。
 - **添付**：投稿欄の中の`blob:`の画像と`video`だけを添付と数え、頼んでいないものがあれば投稿しない（ほかの形で表示される添付は検出できない）。画像つき投稿は、添付後の構造が未確認なので対応せず、本文の入力前に`BROWSER_UNEXPECTED_SCREEN`で止まる。
-- **読み取り**：GraphQLの応答を読む主方式は画面の構造に依存しない。予備のDOM方式は`tweetText`のtestidに頼るため、この画面では本文を取れない見込み（未確認）。
+- **読み取り**：最初の1ページ分の結果は通信ではなくHTMLの`<script>`に埋め込まれるので、本人確認の後に開いたページのHTMLから、許可した操作名の結果だけを取り出す。続きは`api.x.com`の応答で届く。操作名と応答の欄名（`entry_id`・`cursor_type`・`details`など）も従来と違い、両方を読む。予備のDOM方式は、投稿者を`/<user>`のリンク、本文を`lang`つきの欄で読む（引用など入れ子の投稿のものは使わない）。返信を含む一覧（`/with_replies`）の操作名は未確認で、この画面では失敗しうる。
+- **投稿の結果**：`api.x.com`の`CreateTweet`、長文（加重280文字超）は`createTweetNoteTweetMutation`（応答の欄は`notetweet_create`）で判定する。
 
 ## 通信の観測
 

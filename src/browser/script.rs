@@ -466,10 +466,15 @@ document.getElementById("shadowWrap").attachShadow({mode:"open"}).innerHTML="<bu
 <button type="button" data-slot="xds-button" aria-label="Add media">i</button><input type="file" multiple style="width:1px;height:1px">
 <button type="button" data-slot="xds-menu-trigger" aria-haspopup="menu" aria-label="Everyone can reply">r</button>
 <button type="button" data-slot="xds-button" id="post" disabled><span>Go</span></button></div></form>
-<article><a href="/mallory">mallory</a></article></main>
+<article id="quoting"><a href="/bob"><span dir="ltr">Bob reposted</span></a><a href="/mallory">m</a><a href="/mallory"><span dir="ltr">@mallory</span></a>
+<a href="/mallory/status/11">1h</a><article><a href="/carol"><span dir="ltr">@carol</span></a><a href="/carol/status/10">3h</a>
+<div dir="auto" lang="en">quoted text</div></article></article>
+<article><a href="/dave"><span dir="ltr">@dave</span></a><a href="/dave/status/12">2h</a>
+<div dir="auto" lang="en">own text</div></article></main>
 <aside><a href="/bob" aria-label="Profile">bob</a></aside>"##;
 
     fn inspect_untagged(page: &CdpPage, cancel: &CancelSignal) {
+        use crate::x::dom_timeline::ArticleText;
         let options = ScriptOptions {
             scroll_post_button: true,
             ..ScriptOptions::default()
@@ -517,6 +522,24 @@ document.getElementById("shadowWrap").attachShadow({mode:"open"}).innerHTML="<bu
             "document.getElementById('composer').append(document.getElementById('post').cloneNode(true)); 0",
         );
         assert_eq!(count(&view, "tweetButtonInline"), 2);
+
+        // 投稿者と本文は、入れ子の投稿のものと取り違えない（DOM 方式の予備が使う）
+        let authors: Vec<_> = view
+            .candidates
+            .iter()
+            .filter(|c| c.tag == "article")
+            .map(|c| c.author.as_deref())
+            .collect();
+        assert_eq!(authors, [Some("@mallory"), Some("@carol"), Some("@dave")]);
+        let texts = crate::x::dom_timeline::read_texts(page, cancel).unwrap();
+        assert_eq!(
+            texts,
+            [
+                ArticleText::Missing,
+                ArticleText::Nested,
+                ArticleText::Text("own text".into())
+            ]
+        );
 
         // 主メニューにユーザー名の形のリンクが2つ・0個なら、本人のリンクを決めない（メニューの外からも選ばない）
         let view = look(

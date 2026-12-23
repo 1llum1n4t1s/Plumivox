@@ -280,11 +280,21 @@ function (opts) {
     return false;
   }
 
-  // "@name" of the article's author, taken from the User-Name block's profile link.
+  // "@name" of the article's author, taken from the User-Name block's profile link. Screens without testids have
+  // no such block: there it is the first profile link of this article (not of a nested one) with an ltr name whose
+  // user also owns a status link of this article (a "reposted by" heading does not).
   function authorOf(article) {
     if (!article) return null;
     if (authors.has(article)) return authors.get(article);
     var link = article.querySelector('[data-testid="User-Name"] a[href^="/"]');
+    var names = link ? [] : article.querySelectorAll('a[href^="/"] span[dir="ltr"]');
+    for (var i = 0; i < names.length && !link; i++) {
+      var own = names[i].closest("a");
+      var user = own.getAttribute("href");
+      if (own.closest("article") !== article || !/^\/[A-Za-z0-9_]{1,15}$/.test(user)) continue;
+      var statuses = article.querySelectorAll('a[href^="' + user + '/status/"]');
+      for (var s = 0; s < statuses.length && !link; s++) if (statuses[s].closest("article") === article) link = own;
+    }
     var m = link ? /^\/([A-Za-z0-9_]{1,15})(?:[/?#]|$)/.exec(link.getAttribute("href") || "") : null;
     var author = m ? "@" + m[1] : null;
     authors.set(article, author);
