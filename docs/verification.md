@@ -67,7 +67,7 @@ PCセットアップはWindows・macOSともネイティブの`--setup`を対象
 | `search_tweets`で空キーワード、不正日時、終了日時が開始日時以下 | Chromeを起動せず拒否。開始は含み、終了は含まない |
 | `search_tweets`の`scope`が`following` | 検索条件の`pf=on`（フォロー中のアカウントだけ）で読む。キーワードは語句として扱い、検索演算子として扱わない |
 | 読み取りの続き（cursor）を別アカウント・別ツール・別の条件、改変、旧形式（v2）で要求する | Chromeを起動せず拒否。続きの位置まで届かなければ`tweetContinuationUnavailableReason: "scroll_limit"` |
-| `get_following_feed` | ホームの「フォロー中」タブの内容を返す。「おすすめ」へ戻らない。`coverage`に`source`（`network`か`dom`）・`scrolls`・`reachedEnd`・`stoppedBy`・`skippedPromoted`を返す |
+| `get_following_feed` | ホームの「フォロー中」タブの内容を最新順で返す（人気順なら最新へ切り替える。切り替えられなければ`BROWSER_UNEXPECTED_SCREEN`）。「おすすめ」へ戻らない。`coverage`に`source`（`network`か`dom`）・`scrolls`・`reachedEnd`・`stoppedBy`・`skippedPromoted`を返す |
 | `get_tweets`で時間内に取れないIDがある | 取れた分を返し、残りを`unfetchedIds`に入れる |
 | MCP標準出力に診断ログが混ざる | 標準出力はMCP通信だけにする |
 | 利用者が操作の途中でMCP要求を中止した | 以降のクリックを送らず、タブを閉じる。投稿ボタンのクリック後は取消しても結果を決めつけない |

@@ -45,7 +45,9 @@
 //   `following-stale-broken`（同じく先に出るが、タブを押しても切り替わらない）・`read-relay`（testid の無い新しい画面の形。
 //   一覧と詳細の最初の 1 ページは HTML に埋め込まれ、続きと「フォロー中」は api.x.com の新しい操作名・新しい形の応答で届く）・
 //   `following-selected`（`read-relay` と併せる。ホームで「フォロー中」が最初から選ばれ、最初の 1 ページが HTML に入る）・
-//   `detail-late`（`read-relay` と併せる。詳細の HTML の後に、無関係な要求 60 件と errors だけの TweetDetail が続く）。応答の本文は `fake-cookie` などを含まない
+//   `following-sort-popular`（「フォロー中」のタブが並べ替えのメニューを持ち、最初は人気順（投稿 111 だけ）。メニューで最新を選ぶと
+//   既定の一覧が出る）・`following-sort-latest`（同じメニューで、最初から最新順）・`following-sort-stuck`（人気順のまま、メニューが
+//   開かない）・`detail-late`（`read-relay` と併せる。詳細の HTML の後に、無関係な要求 60 件と errors だけの TweetDetail が続く）。応答の本文は `fake-cookie` などを含まない
 // - S9 の場面: `unexpected-dialog`（どのページにも、閉じるまで覆い（ダイアログ）が出る。「Not now」の座標のクリックか
 //   Escape で閉じる。覆いの中に、名前が Post のボタン・設定へのリンク・外部リンク・メールアドレスと password の値を持つ欄が
 //   ある）、`dialog-once`（同じ覆いを、最初の `/home` の読み込みの間だけ出す）、`back-offsite`（履歴の1つ前が外部サイト）。`Page.getNavigationHistory` は履歴を2件返す
@@ -147,6 +149,11 @@ struct PageModel {
     held_session: Option<Value>,
     /// 読み取りの一覧（S8）
     read: ReadModel,
+    /// 「フォロー中」のタブを押して選んだか
+    following: bool,
+    /// `following-sort-*`: 並べ替えのメニューが開いているか・メニューで最新を選んだか
+    sort_open: bool,
+    sort_chosen: bool,
 }
 
 /// 読み取りのページが読み込む一覧。続きの応答はスクロールのたびに 1 ページずつ出す
@@ -163,6 +170,9 @@ const POST_BUTTON_RECT: [f64; 4] = [600.0, 200.0, 80.0, 40.0];
 /// ホームのタブ（1 番目「おすすめ」・2 番目「フォロー中」）
 const FOR_YOU_TAB_RECT: [f64; 4] = [100.0, 60.0, 200.0, 40.0];
 const FOLLOWING_TAB_RECT: [f64; 4] = [320.0, 60.0, 200.0, 40.0];
+/// 「フォロー中」の並べ替えのメニュー（1 番目「最新」・2 番目「人気」）
+const SORT_LATEST_RECT: [f64; 4] = [340.0, 104.0, 180.0, 40.0];
+const SORT_POPULAR_RECT: [f64; 4] = [340.0, 146.0, 180.0, 40.0];
 /// `unexpected-dialog` の「Not now」ボタン（押すと覆いが閉じる）
 const DIALOG_DISMISS_RECT: [f64; 4] = [500.0, 420.0, 100.0, 30.0];
 /// 広告の項目を表す印（投稿 ID として使わない）
@@ -831,11 +841,22 @@ fn handle_command(
                     events = click_post_button(&mut state);
                     state.page.held_session = command.get("sessionId").cloned();
                 }
+                if state.page.sort_open && inside(SORT_LATEST_RECT, x, y) {
+                    state.page.sort_open = false;
+                    state.page.sort_chosen = true;
+                    events = open_following(&mut state);
+                }
                 if state.page.path == "/home"
                     && inside(FOLLOWING_TAB_RECT, x, y)
                     && !state.has("following-stale-broken")
                 {
-                    events = open_following(&mut state);
+                    if has_sort_menu(&state) && following_shown(&state) {
+                        // 選ばれているタブをもう一度押すと、読み込まずにメニューが開く
+                        state.page.sort_open = !state.has("following-sort-stuck");
+                    } else {
+                        state.page.following = true;
+                        events = open_following(&mut state);
+                    }
                 }
             }
             Ok(json!({}))
@@ -844,6 +865,7 @@ fn handle_command(
             // Escape は覆いを閉じる
             if text("key") == "Escape" && text("type") == "rawKeyDown" {
                 state.page.dialog_dismissed = true;
+                state.page.sort_open = false;
                 if !state.has("hashtag-wall-stuck") {
                     state.page.typeahead_closed = true;
                 }
@@ -1014,14 +1036,25 @@ fn page_view(state: &State) -> Value {
         }
         if page.path == "/home" {
             // ホームのタブ（1 番目が選ばれている「おすすめ」、2 番目が「フォロー中」）
-            let following = state.has("following-selected");
+            let following = following_shown(state);
             for (rect, selected) in [
                 (FOR_YOU_TAB_RECT, !following),
                 (FOLLOWING_TAB_RECT, following),
             ] {
                 let mut tab = element(candidates.len(), "div", "", "tab", rect);
                 tab["selected"] = json!(selected);
+                if has_sort_menu(state) {
+                    tab["expanded"] = json!(selected && page.sort_open);
+                }
                 candidates.push(tab);
+            }
+            if page.sort_open {
+                let latest = sorted_by_latest(state);
+                for (rect, checked) in [(SORT_LATEST_RECT, latest), (SORT_POPULAR_RECT, !latest)] {
+                    let mut item = element(candidates.len(), "div", "", "menuitemradio", rect);
+                    item["checked"] = json!(checked);
+                    candidates.push(item);
+                }
             }
         }
         let composer_tag = if state.has("untagged-ui") {
@@ -1501,7 +1534,13 @@ fn relay_document(state: &mut State, url: &str, operation: &str, body: &Value) -
 
 /// 場面ごとの一覧のページ（スクロールで 1 ページずつ出る）
 fn read_pages(state: &State) -> Vec<Vec<u64>> {
-    if state.has("read-zero") || state.has("read-errors-only") || state.has("read-data-empty") {
+    if state.page.path == "/home" && has_sort_menu(state) && !sorted_by_latest(state) {
+        // 人気順の一覧（最新順の結果に混ざってはならない）
+        vec![vec![111], vec![110], vec![]]
+    } else if state.has("read-zero")
+        || state.has("read-errors-only")
+        || state.has("read-data-empty")
+    {
         vec![vec![]]
     } else if state.has("read-empty-late") {
         // 先頭ページは空で Bottom cursor があり、最初のスクロールでは応答が無く（SILENT）、次のスクロールで投稿が届く
@@ -1619,7 +1658,23 @@ fn open_read_page(state: &mut State, url: &str) -> Vec<Value> {
     next_read_page(state)
 }
 
-/// 「フォロー中」のタブを押した: HomeLatestTimeline の最初の応答
+/// ホームで「フォロー中」が選ばれているか
+fn following_shown(state: &State) -> bool {
+    state.has("following-selected") || state.page.following
+}
+
+/// 「フォロー中」のタブが並べ替えのメニューを持つ画面か
+fn has_sort_menu(state: &State) -> bool {
+    ["popular", "latest", "stuck"]
+        .iter()
+        .any(|kind| state.has(&format!("following-sort-{kind}")))
+}
+
+fn sorted_by_latest(state: &State) -> bool {
+    state.has("following-sort-latest") || state.page.sort_chosen
+}
+
+/// 「フォロー中」のタブを押した・並べ替えを変えた: HomeLatestTimeline の最初の応答
 fn open_following(state: &mut State) -> Vec<Value> {
     if state.has("read-silent") || state.has("read-rate-screen") {
         return Vec::new();

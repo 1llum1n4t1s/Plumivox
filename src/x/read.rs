@@ -23,7 +23,7 @@ use crate::browser::cancel::CancelSignal;
 use crate::browser::host::{BrowserHost, Purpose};
 use crate::browser::network::{NetworkObserver, Observation};
 use crate::browser::page::CdpPage;
-use crate::browser::script::{self, ScriptOptions};
+use crate::browser::script::{self, Candidate, ScriptOptions};
 use crate::browser::select::{self, Query, SelectError};
 use crate::error::{AppError, Result};
 use crate::x::cursor::{self, Binding, Boundary};
@@ -49,6 +49,10 @@ const MAX_SCROLLS: usize = 8;
 const FIRST_RESPONSE_WAIT: Duration = Duration::from_secs(15);
 /// 「フォロー中」へ切り替えた要求が出るのを待つ時間
 const TAB_SWITCH_WAIT: Duration = Duration::from_secs(10);
+/// 「フォロー中」の並べ替えのメニューが開いて落ち着くのを待つ時間
+const SORT_MENU_WAIT: Duration = Duration::from_secs(5);
+/// 並べ替えのメニューを読み直す間隔
+const SORT_MENU_INTERVAL: Duration = Duration::from_millis(200);
 /// 前のページの溜まったイベントを空にする上限
 const DRAIN_BUDGET: Duration = Duration::from_secs(5);
 /// `get_tweets` 全体の時間
@@ -859,7 +863,105 @@ fn read_url(
     })
 }
 
-/// ホームを開いて「フォロー中」（タブ一覧の 2 番目）へ切り替え、切り替え後に出た HomeLatestTimeline の
+/// ホームのタブ一覧の 2 番目（フォロー中）
+fn following_tab(candidates: &[Candidate]) -> std::result::Result<&Candidate, Fail> {
+    select::find(candidates, &Query::new().role("tab").in_dialog(false))
+        .get(1)
+        .copied()
+        .ok_or_else(|| unexpected_screen("The home timeline tabs were not found.").into())
+}
+
+/// `since` より後に出た「フォロー中」の要求の応答を待つ。来なければ `message` で止める
+fn following_response(
+    page: &CdpPage,
+    observer: &mut NetworkObserver,
+    since: Instant,
+    message: &str,
+    cancel: &CancelSignal,
+) -> std::result::Result<Observation, Fail> {
+    wait_observation(
+        observer,
+        page,
+        FOLLOWING_OPERATIONS,
+        since,
+        wait_limit(TAB_SWITCH_WAIT),
+        cancel,
+    )?
+    .ok_or_else(|| match page.evaluate(RATE_LIMIT_PROBE, cancel) {
+        Ok(Value::Bool(true)) => Fail::App(rate_limited()),
+        Err(e) => Fail::Browser(e),
+        Ok(_) => unexpected_screen(message).into(),
+    })
+}
+
+/// 開いた並べ替えのメニューの 1 番目（最新）を返す。項目は 2 つ（最新・人気）で、どちらか 1 つだけが選ばれている。
+/// 表示名は言語で変わるので見ない。開く途中で動いている間は待つ
+fn latest_option(page: &CdpPage, cancel: &CancelSignal) -> std::result::Result<Candidate, Fail> {
+    let deadline = Instant::now() + wait_limit(SORT_MENU_WAIT);
+    let query = Query::new().role("menuitemradio").in_article(false);
+    let mut before = None;
+    loop {
+        let view = script::collect(page, &ScriptOptions::default(), cancel)?;
+        if let [latest, popular] = select::find(&view.candidates, &query)[..]
+            && matches!(
+                (latest.checked, popular.checked),
+                (Some(true), Some(false)) | (Some(false), Some(true))
+            )
+        {
+            if before == Some(latest.center) {
+                return Ok(latest.clone());
+            }
+            before = Some(latest.center);
+        }
+        if Instant::now() >= deadline {
+            return Err(unexpected_screen(
+                "The sort menu of the Following timeline was not recognized.",
+            )
+            .into());
+        }
+        cancel.sleep(SORT_MENU_INTERVAL)?;
+    }
+}
+
+/// 「フォロー中」を最新順にする。選ばれているタブをもう一度押すと並べ替えのメニューが開く。既に最新順なら
+/// メニューを閉じて `first` を、人気順なら最新へ切り替えた後の最初の応答を返す。
+/// メニューを持たないタブ（`aria-expanded` なし）の画面では何もしない
+fn sort_by_latest(
+    page: &CdpPage,
+    observer: &mut NetworkObserver,
+    first: Observation,
+    cancel: &CancelSignal,
+) -> std::result::Result<Observation, Fail> {
+    // レート制限や失敗の応答なら、メニューを触らずに止める
+    interpret(&first)?;
+    let view = script::collect(page, &ScriptOptions::default(), cancel)?;
+    let tab = following_tab(&view.candidates)?;
+    if tab.expanded.is_none() {
+        return Ok(first);
+    }
+    let point = select::clickable_point(tab)?;
+    page.prepare_for_input(cancel)?;
+    page.click_at(point.x, point.y, cancel)?;
+    let latest = latest_option(page, cancel)?;
+    if latest.checked == Some(true) {
+        page.press_key("Escape", 27, cancel)?;
+        return Ok(first);
+    }
+    let point = select::clickable_point(&latest)?;
+    // 人気順の応答を、切り替え後の応答と取り違えない
+    drain(observer, page, cancel)?;
+    let since = Instant::now();
+    page.click_at(point.x, point.y, cancel)?;
+    following_response(
+        page,
+        observer,
+        since,
+        "Switching the Following timeline to the latest order could not be confirmed.",
+        cancel,
+    )
+}
+
+/// ホームを開いて「フォロー中」（タブ一覧の 2 番目）へ切り替え、最新順にして、切り替え後に出た HomeLatestTimeline の
 /// 最初の応答を返す。
 ///
 /// 本人確認でホームを開いたときに同じ操作の要求が先に出ていることがあるので、「出たことがある」ではなく、
@@ -872,10 +974,7 @@ fn open_following_tab(
     let mut since = Instant::now();
     page.navigate(&urls::home_url(), cancel)?;
     let view = script::collect(page, &ScriptOptions::default(), cancel)?;
-    let tabs = select::find(&view.candidates, &Query::new().role("tab").in_dialog(false));
-    let second = tabs
-        .get(1)
-        .ok_or_else(|| unexpected_screen("The home timeline tabs were not found."))?;
+    let second = following_tab(&view.candidates)?;
     if second.selected != Some(true) {
         let point = select::clickable_point(second)?;
         page.prepare_for_input(cancel)?;
@@ -884,21 +983,14 @@ fn open_following_tab(
         since = Instant::now();
         page.click_at(point.x, point.y, cancel)?;
     }
-    wait_observation(
-        observer,
+    let first = following_response(
         page,
-        FOLLOWING_OPERATIONS,
+        observer,
         since,
-        wait_limit(TAB_SWITCH_WAIT),
+        "Switching to the Following timeline could not be confirmed.",
         cancel,
-    )?
-    .ok_or_else(|| match page.evaluate(RATE_LIMIT_PROBE, cancel) {
-        Ok(Value::Bool(true)) => Fail::App(rate_limited()),
-        Err(e) => Fail::Browser(e),
-        Ok(_) => {
-            unexpected_screen("Switching to the Following timeline could not be confirmed.").into()
-        }
-    })
+    )?;
+    sort_by_latest(page, observer, first, cancel)
 }
 
 fn read_following_tab(ctx: &ReadContext, collector: Collector) -> Result<Outcome> {

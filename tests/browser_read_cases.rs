@@ -753,6 +753,53 @@ async fn failures(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
+    case!(h, "get_following_feed always reads the latest order", {
+        // (場面, 押す回数, Escape を送るか)。人気順ならメニューで最新を選び、最新順ならメニューを閉じるだけ
+        for (scene, clicks, escaped) in [
+            ("following-sort-popular", 3, false),
+            (
+                "read-relay,following-selected,following-sort-popular",
+                2,
+                false,
+            ),
+            ("following-sort-latest", 2, true),
+        ] {
+            let env = one_account(h, scene)?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(&c, "get_following_feed", json!({})).await?;
+            ids_are(&v, &ALL)?;
+            let trace = env.trace("alice");
+            let count = |method: &str, kind: &str| {
+                trace
+                    .iter()
+                    .filter(|e| e["method"] == method && e["params"]["type"] == kind)
+                    .count()
+            };
+            ensure!(
+                count("Input.dispatchMouseEvent", "mousePressed") == clicks
+                    && (count("Input.dispatchKeyEvent", "rawKeyDown") == 1) == escaped,
+                "Unexpected input in {scene}"
+            );
+            close(&mut c).await?;
+        }
+        // メニューが開かなければ、人気順のまま返さずに止める
+        let env = one_account(h, "following-sort-stuck")?;
+        let mut c = env.spawn(&Opts::default()).await?;
+        let e = expect_code(
+            &c,
+            "get_following_feed",
+            json!({}),
+            "BROWSER_UNEXPECTED_SCREEN",
+        )
+        .await?;
+        ensure!(
+            e["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("sort menu")),
+            "The sort menu was not the failing step: {e}"
+        );
+        close(&mut c).await?;
+    });
     case!(
         h,
         "Missing, expired or wrong sign-in stops every read tool",
