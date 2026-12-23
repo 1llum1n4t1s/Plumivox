@@ -418,6 +418,7 @@ fn resume_prepare(
         }
     })?;
     let expected = request.post.images.len();
+    check_images_supported(&view, expected)?;
     let attached = attachment_count(&view);
     // 添付は、0 枚（これから添付する）か、画像の数と同じ（添付済み）のどちらかだけ
     if attached != 0 && attached != expected {
@@ -513,6 +514,7 @@ fn prepare_steps(
 
     let view = wait_for_composer(page, cancel)?;
     reject_overlay(&view)?;
+    check_images_supported(&view, request.post.images.len())?;
     type_text(page, &view, &request.post.text, cancel)?;
 
     let mut staged = None;
@@ -760,6 +762,22 @@ fn reject_overlay(view: &PageView) -> Result<(), AppError> {
     }
 }
 
+/// testid の無い画面の投稿欄（`textarea`）か。従来の画面の欄は `contenteditable` の `div`
+fn is_plain_text_area(composer: &Candidate) -> bool {
+    composer.tag == "textarea"
+}
+
+/// 画像つきの投稿を、対応していない画面（添付後の構造が未確認の `textarea` の欄）では入力の前に止める
+fn check_images_supported(view: &PageView, images: usize) -> Result<(), AppError> {
+    let composer = select_one(&view.candidates, &composer_query())?;
+    if images > 0 && is_plain_text_area(composer) {
+        return Err(unexpected(
+            "Attaching images is not supported on the version of the X screen shown to this account. Nothing was sent. Do not retry with images.",
+        ));
+    }
+    Ok(())
+}
+
 fn composer_query() -> Query {
     Query::new().testid(COMPOSER_TESTID)
 }
@@ -826,7 +844,7 @@ fn type_text(
     })?;
     human::pause(cancel, 300, 800)?;
     // 1 文字ずつに近い入力（文字ごとにランダムな間隔。合計の上限あり）。本文の照合は入力の後に必ず行う
-    human::type_text(page, text, cancel)?;
+    human::type_text(page, text, !is_plain_text_area(composer), cancel)?;
     human::pause(cancel, 250, 700)?;
     // 本文が #… や @… で終わると、候補（typeahead）と、外側クリック用の透明な全画面の要素が開き、投稿ボタンを覆う。
     // Escape を1回送って閉じる（/home のインライン欄では、本文も作成欄も変わらないことを本物の X で観測した）。
@@ -991,7 +1009,15 @@ fn close_typeahead(page: &CdpPage, cancel: &CancelSignal) -> Result<(), AppError
 }
 
 /// 投稿欄の中の投稿ボタン（1つだけ）の、候補の位置と候補
+///
+/// 窓の外・非表示のボタンは候補に出ないので、`post_buttons`（ページ全体での数。クリック前の確認では必ず取る）が
+/// 2つ以上なら、候補が1つでも止める（本物が隠れていて、別のボタンだけが残った画面で押さない）
 fn post_button(view: &PageView) -> Result<(usize, &Candidate), AppError> {
+    if view.post_buttons.len() > 1 {
+        return Err(unexpected(
+            "More than one post button was found. Nothing was sent.",
+        ));
+    }
     let buttons: Vec<(usize, &Candidate)> = view
         .candidates
         .iter()
@@ -1058,11 +1084,17 @@ fn post_button_covered_by(view: &PageView) -> Option<String> {
 
 /// 投稿欄の中の添付の数。添付の入れ物（`data-testid="attachments"`。`page_script.js` の `inAttachments`）の
 /// 中の画像 1 枚ごとに `role="group"` の枠が 1 つある（取り消しボタンには testid が無く、名前は表示言語で
-/// 変わるので使わない）。入れ物自身は role が無く、枠にならない。投稿欄の外（タイムラインの投稿など）は数えない
+/// 変わるので使わない）。入れ物自身は role が無く、枠にならない。投稿欄の外（タイムラインの投稿など）は数えない。
+/// testid の無い画面では、ページ内スクリプトがプレビュー自身（`img`・`video`）に `attachments` を付けるので、それを数える
 fn attachment_count(view: &PageView) -> usize {
     view.candidates
         .iter()
-        .filter(|c| c.in_composer && c.in_attachments && c.role == "group")
+        .filter(|c| {
+            c.in_composer
+                && c.in_attachments
+                && (c.role == "group"
+                    || (c.testid == "attachments" && matches!(c.tag.as_str(), "img" | "video")))
+        })
         .count()
 }
 

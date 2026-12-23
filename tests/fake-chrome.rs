@@ -55,6 +55,8 @@
 //   イベントを 5000 要求×3 件出す）、`upload-unobserved`（添付の枠だけが増え、upload.x.com のイベントは出ない）
 // - 投稿欄が消える場面（クリック後に投稿欄と投稿ボタンが画面から消える）: `composer-vanish`（`/home` のまま）、
 //   `composer-to-compose`（`/compose/post` へ移る）、`composer-to-account`（`/account/access` へ移る）
+// - testid の無い画面の場面: `untagged-ui`（投稿欄が `textarea`）、
+//   `two-post-buttons`（投稿ボタンの候補は1つだが、ページ全体では窓の外にもう1つある）、`untagged-preview`（投稿欄に、頼んでいない画像のプレビューが付いている）
 // - アカウントの取り違えの場面: `account-menu`（ホームに、アカウントの切り替えのボタン・切り替え先のメニュー項目・
 //   `/account/switch` と `/logout` へのリンクを足す）、`switch-after-typing`（投稿欄に文字が入った後、プロフィールのリンクが
 //   別のアカウントになる）、`post-other-author`（CreateTweet の応答の投稿者が別のアカウント）
@@ -763,6 +765,10 @@ fn handle_command(
                 };
                 view["postButtons"] = json!([{ "top": top, "bottom": bottom }]);
             }
+            if scroll && state.has("two-post-buttons") {
+                view["postButtons"] =
+                    json!([{ "top": 200.0, "bottom": 240.0 }, { "top": 1100.0, "bottom": 1140.0 }]);
+            }
             let probe = params["arguments"][0]["value"]["probe"].clone();
             let value = if probe.is_object() {
                 // 押す直前の当たり判定の取り直し: その点を含む候補（無ければ null）
@@ -1010,7 +1016,12 @@ fn page_view(state: &State) -> Value {
                 candidates.push(tab);
             }
         }
-        let mut composer = element(1, "div", "tweetTextarea_0", "textbox", COMPOSER_RECT);
+        let composer_tag = if state.has("untagged-ui") {
+            "textarea"
+        } else {
+            "div"
+        };
+        let mut composer = element(1, composer_tag, "tweetTextarea_0", "textbox", COMPOSER_RECT);
         composer["value"] = json!(page.composer);
         composer["valueLength"] = json!(page.composer.chars().count());
         composer["focused"] = json!(page.focused);
@@ -1080,6 +1091,20 @@ fn page_view(state: &State) -> Value {
             // page_script.js の `closest` は要素自身も含むので、入れ物自身も true
             box_["inAttachments"] = json!(true);
             candidates.push(box_);
+        }
+        // `untagged-preview`: testid の無い画面の投稿欄に、頼んでいない画像のプレビューが付いている（`page_script.js` が
+        // プレビュー自身に `attachments` を付けて返す形）
+        if state.has("untagged-preview") {
+            let mut preview = element(
+                candidates.len(),
+                "img",
+                "attachments",
+                "img",
+                [100.0, 300.0, 100.0, 100.0],
+            );
+            preview["inComposer"] = json!(true);
+            preview["inAttachments"] = json!(true);
+            candidates.push(preview);
         }
         // `attachments-outside`: 投稿欄の外（タイムラインの投稿など）にも、入れ物と画像の枠がある
         if state.has("attachments-outside") {

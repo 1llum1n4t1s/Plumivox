@@ -1035,6 +1035,59 @@ async fn image_upload(h: &mut Harness) -> Result<()> {
     );
     case!(
         h,
+        "On the screen without test IDs a multi-line post is sent once and never presses Enter",
+        {
+            let env = one_account(h)?;
+            env.scene("alice", "post-ok,untagged-ui")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(&c, "post_tweet", json!({"text": "one\n\ntwo"})).await?;
+            ensure!(v["tweetId"].is_string(), "No post ID: {v}");
+            let trace = env.trace("alice");
+            ensure!(post_clicks(&trace) == 1, "Unexpected click count");
+            ensure!(
+                !trace
+                    .iter()
+                    .any(|e| e["method"] == "Input.dispatchKeyEvent"
+                        && e["params"]["key"] == "Enter"),
+                "Enter was pressed in the text area"
+            );
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "The screen without test IDs stops before the click on images, stray previews and a second post button",
+        {
+            let env = one_account(h)?;
+            let image = json!({"text": "with image", "images": [path_str(&env.png)]});
+            let text = json!({"text": "text only"});
+            for (scene, args) in [
+                ("post-ok,untagged-ui", image),
+                ("post-ok,untagged-ui,untagged-preview", text.clone()),
+                ("post-ok,untagged-ui,two-post-buttons", text),
+            ] {
+                // 場面は偽Chromeの起動時に決まるので、場面ごとに起動し直す
+                env.scene("alice", scene)?;
+                let mut c = env.spawn(&Opts::default()).await?;
+                let e = call_err(&c, "post_tweet", args)
+                    .await
+                    .with_context(|| format!("scene {scene}"))?;
+                ensure!(
+                    e["code"] == "BROWSER_UNEXPECTED_SCREEN" && e["postAttempted"] == false,
+                    "Unexpected result for {scene}: {e}"
+                );
+                let trace = env.trace("alice");
+                ensure!(post_clicks(&trace) == 0, "A post was clicked: {scene}");
+                ensure!(
+                    !trace.iter().any(|e| e["method"] == "DOM.setFileInputFiles"),
+                    "A file was chosen: {scene}"
+                );
+                close(&mut c).await?;
+            }
+        }
+    );
+    case!(
+        h,
         "An upload that never finishes reports the counts that tell which condition is missing",
         {
             let env = one_account(h)?;

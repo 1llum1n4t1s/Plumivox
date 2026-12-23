@@ -101,13 +101,21 @@ pub fn click(page: &CdpPage, point: Point, cancel: &CancelSignal) -> Result<()> 
 
 /// 本文を 1 文字（絵文字・結合文字の並びは 1 つ）ずつ入れる。文字ごとにランダムな間隔を置き、
 /// 合計は `TYPING_BUDGET` に収める。入力はフォーカス中の欄への `Input.insertText` で、
-/// サロゲートペア・改行・絵文字の並びを壊さない
-pub fn type_text(page: &CdpPage, text: &str, cancel: &CancelSignal) -> Result<()> {
+/// サロゲートペア・改行・絵文字の並びを壊さない。`enter_for_newline` が偽（`textarea` の欄）なら改行も文字として入れ、
+/// Enter キーを送らない（Enter が送信に割り当てられていても、入力の途中で投稿されないようにする）
+pub fn type_text(
+    page: &CdpPage,
+    text: &str,
+    enter_for_newline: bool,
+    cancel: &CancelSignal,
+) -> Result<()> {
     let chunks = chunks(text);
     let deadline = Instant::now() + scaled(TYPING_BUDGET);
     for (i, chunk) in chunks.iter().enumerate() {
-        if is_newline(chunk) {
+        if is_newline(chunk) && enter_for_newline {
             page.press_enter(cancel)?;
+        } else if is_newline(chunk) {
+            page.insert_text("\n", cancel)?;
         } else {
             page.insert_text(chunk, cancel)?;
         }
