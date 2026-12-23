@@ -37,13 +37,13 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        OnceLock,
+        Once, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 use velopack::{
-    ApplyWaitMode, UpdateCheck, UpdateManager, VelopackApp,
+    ApplyWaitMode, UpdateCheck, UpdateManager, VelopackApp, VelopackAsset, VelopackAssetFeed,
     locator::{self, LocationContext, VelopackLocator},
     sources::UpdateSource,
 };
@@ -56,6 +56,10 @@ mod legacy;
 // 登録の要否の判定と状態の読み書き（全 OS 共通）。
 mod registration;
 mod trust;
+// テストでジャンクションを作る部品（統合テストと共用）。
+#[cfg(all(test, windows))]
+#[path = "../tests/windows_junction.rs"]
+pub(crate) mod windows_junction;
 
 /// このモジュールの失敗。利用者向けの短い説明だけを持つ（秘密値・提供元の生エラーを含めない）。
 pub type Result<T> = std::result::Result<T, String>;
@@ -131,10 +135,15 @@ impl McpRegistration {
     }
 }
 
+/// 先頭の UTF-8 BOM を外す（手編集するエディターが付けることがあり、付いたままだと JSON として読めない）。
+fn without_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+}
+
 /// JSON から設定を作る。壊れた JSON・型の違う項目は項目ごとに既定値へ戻し、決して失敗しない
 /// （更新機能の不調で MCP やフックを止めないため）。
 pub fn parse_settings(bytes: &[u8]) -> AutoUpdateSettings {
-    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+    let Ok(value) = serde_json::from_slice::<Value>(without_bom(bytes)) else {
         return AutoUpdateSettings::default();
     };
     let (mcp_registration, mcp_registration_invalid) =
@@ -192,7 +201,7 @@ fn record_time(state_dir: &Path, key: &str, now: u64) -> Result<()> {
     let mut value = match fs::symlink_metadata(&path) {
         Ok(meta) if meta.is_file() => fs::read(&path)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|bytes| serde_json::from_slice::<Value>(without_bom(&bytes)).ok())
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({})),
         Ok(_) => return Err("The update settings path is not a regular file.".into()),
@@ -226,6 +235,45 @@ pub fn should_check(settings: &AutoUpdateSettings, now: u64) -> bool {
 /// `update-feed-test` 機能付きのビルドに限り、環境変数 `PLUMIVOX_UPDATE_FEED_DIR` の
 /// ローカルフォルダーを更新元にできる（隔離した E2E 検証用。本番ビルドにこの分岐は残らない）。
 fn update_source() -> Box<dyn UpdateSource> {
+    Box::new(VerifiedSource(feed_source()))
+}
+
+/// 取得の直後に署名者を確かめる更新元。Velopack は取得を終えると、nupkg 内の Squirrel.exe で導入先の
+/// Update.exe を置き換えるため、適用の直前の検証だけでは間に合わない。
+struct VerifiedSource(Box<dyn UpdateSource>);
+
+impl UpdateSource for VerifiedSource {
+    fn get_release_feed(
+        &self,
+        channel: &str,
+        app: &velopack::bundle::Manifest,
+        staged_user_id: &str,
+    ) -> std::result::Result<VelopackAssetFeed, velopack::Error> {
+        let mut feed = self.0.get_release_feed(channel, app, staged_user_id)?;
+        // 差分は組み立て後のパッケージを展開前に検証できないので使わせない（正規の梱包は `--delta None`）。
+        feed.Assets
+            .retain(|asset| !asset.Type.eq_ignore_ascii_case("Delta"));
+        Ok(feed)
+    }
+
+    fn download_release_entry(
+        &self,
+        asset: &VelopackAsset,
+        local_file: &Path,
+        progress_sender: Option<std::sync::mpsc::Sender<i16>>,
+    ) -> std::result::Result<(), velopack::Error> {
+        self.0
+            .download_release_entry(asset, local_file, progress_sender)?;
+        trust::verify_package(local_file).map_err(|error| {
+            // 拒否した取得物は残さない。
+            let _ = fs::remove_file(local_file);
+            log_line(&format!("auto-update: refused: {error}"));
+            velopack::Error::Other(error)
+        })
+    }
+}
+
+fn feed_source() -> Box<dyn UpdateSource> {
     #[cfg(feature = "update-feed-test")]
     if let Some(directory) = std::env::var_os("PLUMIVOX_UPDATE_FEED_DIR").filter(|v| !v.is_empty())
     {
@@ -399,30 +447,42 @@ fn unregister_everything() {
     let Some(context) = SetupContext::detect() else {
         return;
     };
-    for line in unregister_context(&context) {
+    for line in unregister_context(&context).0 {
         log_line(&format!("uninstall: {line}"));
     }
 }
 
 /// 解除の本体。結果を人が読める行で返す（フックは診断ログへ、`--uninstall-setup` は標準出力へ出す）。
-/// データフォルダー（設定・セッション・この機能の設定）は消さない。
-fn unregister_context(context: &SetupContext) -> Vec<String> {
+/// データフォルダー（設定・セッション・この機能の設定）は消さない。2つ目の値は、失敗があったか。
+fn unregister_context(context: &SetupContext) -> (Vec<String>, bool) {
     let mut lines = Vec::new();
+    let mut failed = false;
     // ログオン時の適用の解除（一瞬で終わる）を先に行い、時間がかかりうる CLI の解除を後ろに置く。
     lines.push(
         match logon::unregister(&context.app_id, &context.executable) {
             Ok(removed) => format!("logon apply removed={removed}"),
-            Err(error) => format!("logon apply failed: {error}"),
+            Err(error) => {
+                failed = true;
+                format!("logon apply failed: {error}")
+            }
         },
     );
-    lines.extend(connect::unregister_for_setup(&context.executable));
+    // 登録時の綴りは、状態を忘れる前に読む。
+    let saved = state_dir().and_then(|dir| {
+        registration::saved_spelling(&registration::load(&dir), &context.executable)
+    });
+    let (tool_lines, tool_failed) =
+        connect::unregister_for_setup(&context.executable, saved.as_deref());
+    lines.extend(tool_lines);
+    failed |= tool_failed;
     // 次に導入したときに登録し直すよう、登録の状態を忘れる。
     if let Some(dir) = state_dir()
         && let Err(error) = registration::forget(&dir)
     {
+        failed = true;
         lines.push(format!("registration state not removed: {error}"));
     }
-    lines
+    (lines, failed)
 }
 
 /// Setup 版で、登録が今の自分を指していなければ（または前回終わらなかった CLI があれば）登録する
@@ -431,14 +491,19 @@ fn unregister_context(context: &SetupContext) -> Vec<String> {
 /// 長めにする）。普段は状態ファイルを読むだけで終わる。Velopack 管理外のビルドでは何もしない。
 /// panic しても呼び出し元（MCP・案内・適用）を止めない。
 pub fn ensure_registered() {
-    if let Some(context) = SetupContext::detect()
-        && let Some(dir) = state_dir()
-    {
-        connect::set_cli_timeout(connect::RETRY_CLI_TIMEOUT);
-        guarded("register", || {
-            registration::ensure(&dir, &context, "register")
-        });
-    }
+    // プロセスで1回だけ行う。引数なしの起動では main のスレッドと stdio の背景スレッドの両方が呼ぶため、
+    // 後から呼んだ側は終わるまで待つ（終了前の join が、実際に登録している側を待てるように）。
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        if let Some(context) = SetupContext::detect()
+            && let Some(dir) = state_dir()
+        {
+            connect::set_cli_timeout(connect::RETRY_CLI_TIMEOUT);
+            guarded("register", || {
+                registration::ensure(&dir, &context, "register")
+            });
+        }
+    });
 }
 
 /// Setup 版の解除（`plumivox --uninstall-setup [--apply]`）。macOS には Velopack のアンインストーラーが
@@ -478,11 +543,18 @@ pub fn uninstall_setup(args: &[String]) -> Result<Value> {
         result["next"] = json!(tr("uninstall.next_planned"));
         return Ok(result);
     }
-    let lines = unregister_context(&context);
+    // Velopack の打ち切りが無いので、フックより長い上限で CLI を呼ぶ。
+    connect::set_cli_timeout(connect::RETRY_CLI_TIMEOUT);
+    let (lines, failed) = unregister_context(&context);
     log_line(&format!("uninstall-setup: {}", lines.join("; ")));
-    result["status"] = json!("removed");
+    let (status, next) = if failed {
+        ("incomplete", tr("uninstall.next_incomplete"))
+    } else {
+        ("removed", tr("uninstall.next_removed"))
+    };
+    result["status"] = json!(status);
     result["results"] = json!(lines);
-    result["next"] = json!(tr("uninstall.next_removed"));
+    result["next"] = json!(next);
     Ok(result)
 }
 
@@ -641,6 +713,32 @@ impl ApplyOutcome {
     }
 }
 
+/// 適用してはいけない理由。他のプロセスの有無を確かめ、パッケージを検証し、検証に時間がかかる間に起動した
+/// プロセスを止めないよう、適用の依頼の直前にもう一度プロセスを確かめる。適用してよければ None。
+fn apply_blocker(
+    mut others: impl FnMut() -> Result<Vec<u32>>,
+    verify: impl FnOnce() -> Result<Option<ApplyOutcome>>,
+) -> Result<Option<ApplyOutcome>> {
+    let mut busy = || -> Result<Option<ApplyOutcome>> {
+        let others = others()?;
+        if others.is_empty() {
+            return Ok(None);
+        }
+        log_line(&format!(
+            "update-apply: skipped, {} other process(es) are running from the install folder",
+            others.len()
+        ));
+        Ok(Some(ApplyOutcome::Busy(others)))
+    };
+    if let Some(outcome) = busy()? {
+        return Ok(Some(outcome));
+    }
+    if let Some(outcome) = verify()? {
+        return Ok(Some(outcome));
+    }
+    busy()
+}
+
 /// 保留中の更新を、安全な場合だけ適用する。強制終了も再起動もしない。
 pub fn update_apply() -> Result<ApplyOutcome> {
     let Some(locator) = locate() else {
@@ -662,22 +760,24 @@ pub fn update_apply() -> Result<ApplyOutcome> {
     // 導入先から動いている自分以外のプロセスが1つでもあれば、適用しない。適用は全て強制終了してしまう。
     // 別セッションの MCP も current_exe（導入先配下）から動いているので、ここで数えられる。
     let root = locator.get_root_dir();
-    let others = processes::others_in(&root, std::process::id())
-        .map_err(|_| "The running processes could not be listed.".to_string())?;
-    if !others.is_empty() {
-        log_line(&format!(
-            "update-apply: skipped, {} other process(es) are running from the install folder",
-            others.len()
-        ));
-        return Ok(ApplyOutcome::Busy(others));
-    }
-    let package = locator.get_packages_dir().join(&pending.FileName);
-    if !package.is_file() {
-        return Err("The pending update package is missing.".into());
-    }
-    if let Err(error) = trust::verify_package(&package) {
-        log_line(&format!("update-apply: refused: {error}"));
-        return Ok(ApplyOutcome::Untrusted(error));
+    let blocker = apply_blocker(
+        || {
+            processes::others_in(&root, std::process::id())
+                .map_err(|_| "The running processes could not be listed.".to_string())
+        },
+        || {
+            let package = locator.get_packages_dir().join(&pending.FileName);
+            if !package.is_file() {
+                return Err("The pending update package is missing.".into());
+            }
+            Ok(trust::verify_package(&package).err().map(|error| {
+                log_line(&format!("update-apply: refused: {error}"));
+                ApplyOutcome::Untrusted(error)
+            }))
+        },
+    )?;
+    if let Some(outcome) = blocker {
+        return Ok(outcome);
     }
     // このプロセスの終了を待って適用し、再起動しない。Update.exe は別プロセスとして続行する。
     manager
@@ -810,6 +910,20 @@ mod tests {
     }
 
     #[test]
+    fn a_leading_bom_does_not_discard_the_settings() {
+        let text = b"\xef\xbb\xbf{\"auto_update\":false,\"note\":\"mine\"}";
+        assert!(!parse_settings(text).auto_update);
+        let dir = scratch("settings-bom");
+        fs::write(dir.join(SETTINGS_FILE), text).unwrap();
+        record_time(&dir, "last_checked_at", 7).unwrap();
+        let value: Value =
+            serde_json::from_slice(&fs::read(dir.join(SETTINGS_FILE)).unwrap()).unwrap();
+        assert_eq!(value["auto_update"], false);
+        assert_eq!(value["note"], "mine");
+        assert_eq!(value["last_checked_at"], 7);
+    }
+
+    #[test]
     fn mcp_registration_is_an_exact_lowercase_match_and_null_means_unset() {
         let parse = |text: &str| parse_settings(text.as_bytes());
         for (text, mode) in [
@@ -872,6 +986,65 @@ mod tests {
             ..AutoUpdateSettings::default()
         };
         assert!(!should_check(&failed_recently, now));
+    }
+
+    #[test]
+    fn a_process_started_during_verification_keeps_the_update_pending() {
+        let mut calls = 0;
+        let blocker = apply_blocker(
+            || {
+                calls += 1;
+                Ok(if calls == 1 { Vec::new() } else { vec![42] })
+            },
+            || Ok(None),
+        )
+        .unwrap();
+        assert_eq!(blocker, Some(ApplyOutcome::Busy(vec![42])));
+        // 最初から動いていれば、検証もしない。
+        let blocker = apply_blocker(|| Ok(vec![7]), || panic!("verified while busy")).unwrap();
+        assert_eq!(blocker, Some(ApplyOutcome::Busy(vec![7])));
+    }
+
+    #[test]
+    fn a_refused_download_leaves_nothing_and_deltas_are_not_offered() {
+        /// 署名の無い取得物を置き、full と delta の2件を返す更新元。
+        struct Unsigned;
+        impl UpdateSource for Unsigned {
+            fn get_release_feed(
+                &self,
+                _: &str,
+                _: &velopack::bundle::Manifest,
+                _: &str,
+            ) -> std::result::Result<VelopackAssetFeed, velopack::Error> {
+                let asset = |kind: &str| VelopackAsset {
+                    Type: kind.into(),
+                    ..Default::default()
+                };
+                Ok(VelopackAssetFeed {
+                    Assets: vec![asset("Full"), asset("Delta")],
+                })
+            }
+            fn download_release_entry(
+                &self,
+                _: &VelopackAsset,
+                local_file: &Path,
+                _: Option<std::sync::mpsc::Sender<i16>>,
+            ) -> std::result::Result<(), velopack::Error> {
+                fs::write(local_file, b"not a signed package")?;
+                Ok(())
+            }
+        }
+        let dir = scratch("verified-source");
+        let file = dir.join("app.partial");
+        let source = VerifiedSource(Box::new(Unsigned));
+        let result = source.download_release_entry(&VelopackAsset::default(), &file, None);
+        assert!(result.is_err());
+        assert!(!file.exists(), "the refused download was left behind");
+        let feed = source
+            .get_release_feed("win", &Default::default(), "")
+            .unwrap();
+        assert_eq!(feed.Assets.len(), 1);
+        assert_eq!(feed.Assets[0].Type, "Full");
     }
 
     #[test]

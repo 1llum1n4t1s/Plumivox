@@ -40,6 +40,7 @@ pub fn value_name(app_id: &str) -> String {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn run_command(executable: &Path) -> String {
     let conhost = std::env::var_os("SystemRoot")
+        .filter(|root| Path::new(root).is_absolute())
         .map(|root| Path::new(&root).join("System32").join("conhost.exe"))
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|| "conhost.exe".to_string());
@@ -49,11 +50,34 @@ pub fn run_command(executable: &Path) -> String {
     )
 }
 
-/// 既存の値が、この導入先の実行ファイルを指しているか（引用符で囲んだパスを大小無視で含むか）。
+/// 同じ実行ファイルを指すか。実体を解決して比べ、解決できなければ字面（Windows は大小・区切り・拡張パスの
+/// 接頭辞を揃える）で比べる。
+pub(super) fn same_executable(a: &Path, b: &Path) -> bool {
+    fn lexical(path: &Path) -> String {
+        let text = path.to_string_lossy();
+        if cfg!(windows) {
+            let text = text.replace('/', "\\");
+            text.strip_prefix(r"\\?\")
+                .unwrap_or(&text)
+                .to_ascii_lowercase()
+        } else {
+            text.into_owned()
+        }
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => lexical(a) == lexical(b),
+    }
+}
+
+/// 既存の値が、この導入先の実行ファイルを指しているか（引用符で囲んだパスのどれかが同じ実行ファイルか）。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn points_at(command: &str, executable: &Path) -> bool {
-    let needle = format!("\"{}\"", executable.display()).to_ascii_lowercase();
-    command.to_ascii_lowercase().contains(&needle)
+    command
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .any(|quoted| same_executable(Path::new(quoted), executable))
 }
 
 /// 登録する。値が無ければ作り、自分を指す値なら更新し、別の場所を指す値は触らない。
@@ -142,8 +166,7 @@ mod macos {
 
     /// 本番の置き場。`HOME` を差し替えた隔離検証では、その配下になる。
     pub fn launch_agents_dir() -> PathBuf {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
+        crate::config::absolute_dir(std::env::var_os("HOME"))
             .or_else(dirs::home_dir)
             .unwrap_or_default()
             .join("Library")
@@ -176,12 +199,19 @@ mod macos {
         )
     }
 
-    /// plist の本文が、この実行ファイルを起動するものか（エスケープ済みのパスの文字列要素を含むか）。
+    /// plist の本文が、この実行ファイルを起動するものか（文字列要素のどれかが同じ実行ファイルか）。
     pub fn points_at(body: &str, executable: &Path) -> bool {
-        body.contains(&format!(
-            "<string>{}</string>",
-            escape(&executable.to_string_lossy())
-        ))
+        body.split("<string>")
+            .skip(1)
+            .filter_map(|rest| rest.split_once("</string>"))
+            .any(|(text, _)| {
+                let text = text
+                    .replace("&quot;", "\"")
+                    .replace("&gt;", ">")
+                    .replace("&lt;", "<")
+                    .replace("&amp;", "&");
+                same_executable(Path::new(&text), executable)
+            })
     }
 
     /// 既存の plist（通常ファイル）を読む。無ければ None。リンクなど通常ファイルでないものは、

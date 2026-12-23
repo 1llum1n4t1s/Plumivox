@@ -21,8 +21,9 @@ pub enum RunError {
     /// Job への割り当てなど、子孫の束縛に失敗した（子は止めてある）。
     #[cfg_attr(not(windows), allow(dead_code))]
     Job,
-    /// 終了コードが 0 以外だった。
-    Failed,
+    /// 終了コードが 0 以外だった。値は出力（標準出力の後に標準エラー）。「登録なし」の判定にだけ使い、
+    /// 診断ログや応答へは出さない。
+    Failed(Vec<u8>),
     /// 上限時間を超えた（子孫ごと止めた）。
     Timeout,
     /// 出力が上限を超えた（子孫ごと止めた）。
@@ -193,15 +194,23 @@ pub fn run(mut command: Command, timeout: Duration, limit: u64) -> Result<Vec<u8
                 }
             }
         }
-        if let Some(status) = child.try_wait().map_err(|_| RunError::Pipe)? {
-            if !status.success() {
-                return Err(RunError::Failed);
+        let status = child.try_wait().map_err(|_| RunError::Pipe)?;
+        let expired = Instant::now() >= deadline;
+        let drained = stdout.is_some() && stderr.is_some();
+        match status {
+            // 孫がパイプを握ったままでも、非 0 の終了は期限で失敗として返す。
+            Some(status) if !status.success() && (drained || expired) => {
+                let mut text = stdout.unwrap_or_default();
+                text.push(b'\n');
+                text.extend(stderr.unwrap_or_default());
+                return Err(RunError::Failed(text));
             }
-            if let (Some(_), Some(_)) = (&stdout, &stderr) {
+            Some(status) if status.success() && drained => {
                 return Ok(stdout.unwrap_or_default());
             }
+            _ => {}
         }
-        if Instant::now() >= deadline {
+        if expired {
             let _ = child.kill();
             let _ = child.wait();
             return Err(RunError::Timeout);
@@ -238,10 +247,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_nonzero_exit_fails() {
-        assert_eq!(
-            run(cmd("exit 3"), Duration::from_secs(10), 1024),
-            Err(RunError::Failed)
-        );
+        let Err(RunError::Failed(text)) = run(
+            cmd("echo out& echo err>&2& exit 3"),
+            Duration::from_secs(10),
+            1024,
+        ) else {
+            panic!("expected a failure");
+        };
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("out") && text.contains("err"), "{text}");
     }
 
     #[cfg(windows)]

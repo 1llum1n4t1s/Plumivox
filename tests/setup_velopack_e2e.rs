@@ -851,6 +851,48 @@ mod windows_e2e {
             });
 
             case!(
+                "(15) a launch without arguments answers before registration ends and keeps it on EOF",
+                {
+                    let registration = world.state_dir().join("setup-registration.json");
+                    let slow_fresh_install = || -> Result<()> {
+                        world.set_registry("claude", None)?;
+                        fs::remove_file(&registration)?;
+                        world.set_faults(json!({"claude": {"add_delay_ms": 4000}}))
+                    };
+                    let done = json!(["claude", "codex"]);
+
+                    slow_fresh_install()?;
+                    let started = Instant::now();
+                    let mut client =
+                        McpClient::spawn_command(&World::exe(&second), &[], &world.vars).await?;
+                    client.request("tools/list", json!({})).await?;
+                    let answered = started.elapsed();
+                    ensure!(
+                        answered < Duration::from_secs(3),
+                        "MCP waited for the registration: {answered:?}"
+                    );
+                    wait_for(Duration::from_secs(60), "the registration", || {
+                        Ok(world.registration()["done"] == done)
+                    })
+                    .await?;
+                    client.close().await?;
+
+                    // .pkg の起動と同じく、標準入力がすぐ EOF になる場合も登録を終えてから終了する。
+                    slow_fresh_install()?;
+                    let (code, stdout, stderr) =
+                        run(world.command(&World::exe(&second)), Duration::from_secs(60))?;
+                    ensure!(
+                        world.registration()["done"] == done,
+                        "the registration was lost on EOF ({code}): {stdout} {stderr}"
+                    );
+                    world.set_faults(json!({}))?;
+                    // 次の確認が間引かれないよう、この起動が記録した確認時刻を消す。
+                    let _ = fs::remove_file(world.state_dir().join("app-update.json"));
+                    Ok(())
+                }
+            );
+
+            case!(
                 "(4)(11) unchanged restarts call no CLI; installed MCP initializes with JSON-RPC-only stdout",
                 {
                     let from = world.calls()?.len();
@@ -882,6 +924,44 @@ mod windows_e2e {
             );
 
             case!(
+                "(14) an unsigned new version is refused at download and Update.exe is untouched",
+                {
+                    copy_feed(&feed_v2, &world.feed)?;
+                    // テスト用の梱包は両版の Update.exe が同じ中身なので、置き換えが起きれば分かるよう印を足す
+                    // （実行ファイルの末尾の余分なバイトは実行に影響しない）。
+                    let updater = second.join("Update.exe");
+                    let mut marked = fs::read(&updater)?;
+                    marked.extend_from_slice(b"plumivox-e2e-marker");
+                    fs::write(&updater, &marked)?;
+                    fs::write(
+                        world.state_dir().join("app-update.json"),
+                        b"{\"auto_update\":true}\n",
+                    )?;
+                    let log_before = world.log().len();
+                    let mut client = world.mcp(&second).await?;
+                    wait_for(Duration::from_secs(90), "the refusal", || {
+                        Ok(world.log()[log_before..].contains("auto-update failed"))
+                    })
+                    .await?;
+                    client.close().await?;
+                    let log = world.log()[log_before..].to_string();
+                    ensure!(
+                        log.contains("auto-update: refused:"),
+                        "not refused by the signature check: {log}"
+                    );
+                    ensure!(fs::read(&updater)? == marked, "Update.exe was replaced");
+                    for entry in fs::read_dir(second.join("packages"))? {
+                        let name = entry?.file_name().to_string_lossy().into_owned();
+                        ensure!(
+                            !name.contains("9.0.1") && !name.ends_with(".partial"),
+                            "the refused package was left: {name}"
+                        );
+                    }
+                    Ok(())
+                }
+            );
+
+            case!(
                 "(9) three concurrent MCPs download the update exactly once",
                 {
                     copy_feed(&feed_v2, &world.feed)?;
@@ -891,8 +971,13 @@ mod windows_e2e {
                         b"{\"auto_update\":true}\n",
                     )?;
                     let log_before = world.log().len();
-                    let (a, b, c) =
-                        tokio::join!(world.mcp(&second), world.mcp(&second), world.mcp(&second));
+                    // 以降の (5)(7) は取得済みの未署名パッケージに対する適用を見るので、取得の間だけ許可する。
+                    let mut vars = world.vars.clone();
+                    vars.push(("PLUMIVOX_UPDATE_ALLOW_UNSIGNED".into(), "1".into()));
+                    let exe = World::exe(&second);
+                    let args = ["--stdio".to_string()];
+                    let spawn = || McpClient::spawn_command(&exe, &args, &vars);
+                    let (a, b, c) = tokio::join!(spawn(), spawn(), spawn());
                     clients.extend([a?, b?, c?]);
                     wait_for(Duration::from_secs(90), "the download", || {
                         Ok(world.log()[log_before..].contains("auto-update: downloaded 9.0.1"))
@@ -1065,6 +1150,63 @@ mod windows_e2e {
                     ensure!(
                         normal(&run).contains(&normal(&World::exe(&second).to_string_lossy())),
                         "Run value no longer points at the install: {run}"
+                    );
+                    Ok(())
+                }
+            );
+
+            case!(
+                "(16) --uninstall-setup --apply waits longer than a hook, reports a failure and succeeds on rerun",
+                {
+                    // claude の remove はフックの3秒を超える遅延、codex の remove は失敗。
+                    world.set_faults(json!({
+                        "claude": {"remove_delay_ms": 4000},
+                        "codex": {"fail": ["remove"]}
+                    }))?;
+                    let apply = || -> Result<(i32, Value)> {
+                        let mut command = world.command(&World::exe(&second));
+                        command.args(["--uninstall-setup", "--apply"]);
+                        let (code, stdout, stderr) = run(command, Duration::from_secs(120))?;
+                        let value = serde_json::from_str(stdout.trim())
+                            .with_context(|| format!("non-JSON ({code}): {stdout} {stderr}"))?;
+                        Ok((code, value))
+                    };
+                    let (code, value) = apply()?;
+                    ensure!(
+                        code == 1 && value["status"] == "incomplete",
+                        "expected incomplete: {code} {value}"
+                    );
+                    ensure!(
+                        world.registry("claude").get("plumivox").is_none()
+                            && world.registry("codex").get("plumivox").is_some(),
+                        "unexpected registrations: {value}"
+                    );
+                    // get の失敗は「登録なし」とみなさない（登録が残ったまま removed にしない）。
+                    world.set_faults(json!({"codex": {"fail": ["get"]}}))?;
+                    let (code, value) = apply()?;
+                    ensure!(
+                        code == 1 && value["status"] == "incomplete",
+                        "expected incomplete on a failed get: {code} {value}"
+                    );
+                    ensure!(
+                        world.registry("codex").get("plumivox").is_some(),
+                        "codex registration was removed: {value}"
+                    );
+                    world.set_faults(json!({}))?;
+                    let (code, value) = apply()?;
+                    ensure!(
+                        code == 0 && value["status"] == "removed",
+                        "expected removed: {code} {value}"
+                    );
+                    ensure!(
+                        world.registry("codex").get("plumivox").is_none(),
+                        "codex registration remained"
+                    );
+                    // 次のアンインストールのケースのために、登録し直す。
+                    let (code, value) = world.update_apply(&second, false)?;
+                    ensure!(
+                        code == 0 && world.registration()["done"] == json!(["claude", "codex"]),
+                        "not registered again: {code} {value}"
                     );
                     Ok(())
                 }

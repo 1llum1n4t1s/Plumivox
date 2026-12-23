@@ -6,6 +6,7 @@
 //! 新規ファイルの作成だけを持つ。X の資格情報・Cookie は扱わず、保存もしない。
 //! 旧方式（twitterapi.io）のセッションファイルは読まず、消さず、書き換えない。
 
+use crate::config::absolute_dir;
 use crate::error::{AppError, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -62,20 +63,39 @@ pub(crate) fn private_directory(path: &Path) -> Result<()> {
 fn default_root() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Kagayoi").join("Plumivox"))
+        windows_default_root(
+            std::env::var_os("LOCALAPPDATA"),
+            std::env::var_os("USERPROFILE"),
+            dirs::home_dir(),
+        )
     }
     #[cfg(target_os = "macos")]
     {
-        std::env::var_os("HOME")
-            .map(|p| PathBuf::from(p).join("Library/Application Support/Kagayoi/Plumivox"))
+        absolute_dir(std::env::var_os("HOME"))
+            .map(|p| p.join("Library/Application Support/Kagayoi/Plumivox"))
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/state")))
+        absolute_dir(std::env::var_os("XDG_STATE_HOME"))
+            .or_else(|| absolute_dir(std::env::var_os("HOME")).map(|p| p.join(".local/state")))
             .map(|p| p.join("Kagayoi/Plumivox"))
     }
+}
+
+/// Windows の既定の状態ルート。`LOCALAPPDATA` が無いときは、設定ファイル（`config`）と同じ `~/AppData/Local`
+#[cfg(any(windows, test))]
+fn windows_default_root(
+    local_app_data: Option<std::ffi::OsString>,
+    user_profile: Option<std::ffi::OsString>,
+    known_home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    absolute_dir(local_app_data)
+        .or_else(|| {
+            absolute_dir(user_profile)
+                .or(known_home)
+                .map(|home| home.join("AppData/Local"))
+        })
+        .map(|p| p.join("Kagayoi").join("Plumivox"))
 }
 
 pub(crate) fn normalized_canonical(path: &Path) -> Result<PathBuf> {
@@ -574,6 +594,32 @@ mod tests {
 
     fn scratch(name: &str) -> TestDir {
         TestDir::new(&format!("storage-{name}"))
+    }
+
+    #[test]
+    fn an_empty_local_app_data_falls_back_to_the_profile() {
+        let empty = || Some(std::ffi::OsString::new());
+        let home = base_home();
+        let expected = home.join("AppData/Local").join("Kagayoi").join("Plumivox");
+        assert_eq!(
+            windows_default_root(empty(), Some(home.clone().into()), None),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            windows_default_root(None, empty(), Some(home)),
+            Some(expected)
+        );
+        assert_eq!(windows_default_root(empty(), empty(), None), None);
+        // 相対パスは、起動した場所で指す先が変わるので使わない
+        let relative = || Some(std::ffi::OsString::from("relative"));
+        assert_eq!(
+            windows_default_root(relative(), relative(), Some(base_home())),
+            Some(base_home().join("AppData/Local/Kagayoi/Plumivox"))
+        );
+    }
+
+    fn base_home() -> PathBuf {
+        PathBuf::from(if cfg!(windows) { r"C:\home" } else { "/home" })
     }
 
     #[test]

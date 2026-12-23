@@ -43,7 +43,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// 判定する製品（Toolport 側のサーバーを `command` のファイル名と起動引数で見分ける）。
@@ -152,7 +152,7 @@ pub struct Plan {
 
 /// JSON から状態を作る。壊れていれば既定（未登録）として扱い、決して失敗しない。
 pub fn parse(bytes: &[u8]) -> State {
-    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+    let Ok(value) = serde_json::from_slice::<Value>(super::without_bom(bytes)) else {
         return State::default();
     };
     State {
@@ -333,7 +333,11 @@ pub fn plan(
     available: impl Fn(&str) -> bool,
     served: impl Fn(&str) -> Detection,
 ) -> Option<Plan> {
-    let fresh = state.executable.as_deref() != Some(executable);
+    // 同じ実体の別の綴り（大小・区切り・ジャンクション経由）は、導入の移動とみなさない。
+    let fresh = !state
+        .executable
+        .as_deref()
+        .is_some_and(|saved| logon::same_executable(Path::new(saved), Path::new(executable)));
     let mut tools = Vec::new();
     let mut skip = Vec::new();
     for tool in connect::SETUP_TOOLS {
@@ -372,6 +376,15 @@ pub fn plan(
         tools,
         skip,
     })
+}
+
+/// 状態に残る登録時のパス。今の実行ファイルと同じ実体のときだけ返す（別の導入は自分とみなさない）。
+pub(super) fn saved_spelling(state: &State, executable: &Path) -> Option<PathBuf> {
+    state
+        .executable
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|saved| logon::same_executable(saved, executable))
 }
 
 /// 必要なら登録する。`label` は診断ログの見出し。失敗は例外にせず、診断ログにだけ残す。
@@ -474,7 +487,10 @@ pub fn ensure(state_dir: &Path, context: &SetupContext, label: &str) {
         state.skipped.insert(tool.to_string(), reason.to_string());
         log_line(&skip_line(label, tool, reason, &executable));
     }
-    for outcome in connect::register_tools_for_setup(&context.executable, &plan.tools) {
+    let saved = saved_spelling(&previous, &context.executable);
+    for outcome in
+        connect::register_tools_for_setup(&context.executable, saved.as_deref(), &plan.tools)
+    {
         if outcome.done {
             state.done.insert(outcome.tool.to_string());
             state.skipped.remove(outcome.tool);
@@ -491,6 +507,9 @@ pub fn ensure(state_dir: &Path, context: &SetupContext, label: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    use crate::app_update::windows_junction;
 
     fn done(state: &State, tools: &[&str]) -> State {
         State {
@@ -549,6 +568,64 @@ mod tests {
             tools: tools.to_vec(),
             skip: skip.to_vec(),
         }
+    }
+
+    #[test]
+    fn a_leading_bom_does_not_discard_the_state() {
+        let state = parse(b"\xef\xbb\xbf{\"executable\":\"x\",\"done\":[\"claude\"]}");
+        assert_eq!(state.executable.as_deref(), Some("x"));
+        assert!(state.done.contains("claude"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn another_spelling_of_the_same_executable_is_not_a_new_install() {
+        let other_spelling = EXE.to_ascii_lowercase().replace('\\', "/");
+        assert!(saved_spelling(&registered(), Path::new(EXE)).is_some());
+        // 別の導入の記録は、自分の綴りとして扱わない。
+        assert_eq!(
+            saved_spelling(&registered(), Path::new("/elsewhere/plumivox")),
+            None
+        );
+        assert_eq!(
+            plan(
+                &registered(),
+                &other_spelling,
+                "1.0.0",
+                McpRegistration::Auto,
+                |_| true,
+                |_| Detection::NotConnected,
+            ),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_spelling_of_the_same_executable_is_not_a_new_install() {
+        let base = crate::app_update::tests::scratch("plan-junction");
+        let real = base.join("real");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("plumivox.exe"), b"x").unwrap();
+        let link = base.join("link");
+        windows_junction::directory_junction(&link, &real).unwrap();
+        let state = State {
+            executable: Some(link.join("plumivox.exe").to_string_lossy().into_owned()),
+            ..registered()
+        };
+        let result = plan(
+            &state,
+            &real.join("plumivox.exe").to_string_lossy(),
+            "1.0.0",
+            McpRegistration::Auto,
+            |_| true,
+            |_| Detection::NotConnected,
+        );
+        let command = super::super::logon::run_command(&link.join("plumivox.exe"));
+        let points = super::super::logon::points_at(&command, &real.join("plumivox.exe"));
+        fs::remove_dir(&link).unwrap();
+        assert_eq!(result, None);
+        assert!(points, "the Run value through the junction is our own");
     }
 
     #[test]
