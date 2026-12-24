@@ -516,6 +516,11 @@ async fn targets(h: &mut Harness) -> Result<()> {
                 ("\"Exit\"", "may not open"),
                 ("@bob_card", "not allowed for generic actions"),
                 ("\"Perks\"", "not allowed for generic actions"),
+                (
+                    "\"Turn on notifications\"",
+                    "not allowed for generic actions",
+                ),
+                ("\"Turn off reposts\"", "Menu items that are not links"),
             ] {
                 let reference = ref_of(&text, fragment)?;
                 refused_for(&c, &session, reference, why).await?;

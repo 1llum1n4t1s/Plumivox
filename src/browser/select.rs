@@ -202,6 +202,8 @@ pub enum Forbidden {
     Article,
     /// ダイアログ・シートの中の、閉じる系でないボタン
     DialogButton,
+    /// リンクでも閉じる系でもない、メニューの項目
+    MenuItem,
     /// 押す点で実際に当たる要素が読めない・候補と別の要素
     HitTarget,
     /// 許可外のキー
@@ -226,6 +228,9 @@ impl Forbidden {
             Forbidden::Article => "Posts cannot be clicked by generic actions.",
             Forbidden::DialogButton => {
                 "Inside a dialog, generic actions may only press close, cancel or back controls."
+            }
+            Forbidden::MenuItem => {
+                "Menu items that are not links are not allowed for generic actions."
             }
             Forbidden::HitTarget => {
                 "The point to click does not clearly reach the selected control, so nothing was clicked."
@@ -610,6 +615,18 @@ const FORBIDDEN_HANDLE_VERBS: &[&str] = &[
     "注销",
 ];
 
+/// ボタン・メニューの項目の名前に含まれていたら、通知の設定を変える操作とみなす語（正規化した部分一致。9 言語）。
+/// 通知のページへ移るだけのリンクには掛けない
+const FORBIDDEN_NOTIFICATION_FRAGMENTS: &[&str] =
+    &["notif", "benachrichtig", "mitteilung", "通知", "알림"];
+
+fn is_notification_setting(name: &str) -> bool {
+    let name = normalize(name);
+    FORBIDDEN_NOTIFICATION_FRAGMENTS
+        .iter()
+        .any(|f| name.contains(f))
+}
+
 fn is_forbidden_button_name(name: &str) -> bool {
     let name = normalize(name);
     FORBIDDEN_ACCOUNT_FRAGMENTS.iter().any(|f| name.contains(f))
@@ -739,6 +756,13 @@ fn is_button_like(c: &Candidate) -> bool {
     ) || c.tag == "button"
 }
 
+fn is_menu_item(c: &Candidate) -> bool {
+    matches!(
+        c.role.as_str(),
+        "menuitem" | "menuitemradio" | "menuitemcheckbox"
+    )
+}
+
 fn is_text_field(c: &Candidate) -> bool {
     matches!(c.role.as_str(), "textbox" | "searchbox")
 }
@@ -800,7 +824,8 @@ fn is_account_item(c: &Candidate) -> bool {
 
 /// 1 つの要素についての click の判定
 fn check_element(c: &Candidate) -> Result<(), Forbidden> {
-    let pressable = matches!(c.role.as_str(), "button" | "menuitem") || c.tag == "button";
+    // 一覧の切り替えのタブ（「いいね」など）は、名前が操作と同じでも押せる
+    let pressable = c.tag == "button" || (is_button_like(c) && c.role != "tab") || is_menu_item(c);
     if is_forbidden_testid(&c.testid) || (pressable && is_forbidden_button_name(&c.name)) {
         return Err(Forbidden::Testid);
     }
@@ -815,6 +840,13 @@ fn check_element(c: &Candidate) -> Result<(), Forbidden> {
     }
     if (c.in_dialog || c.in_sheet) && is_button_like(c) && !is_close_control(c) {
         return Err(Forbidden::DialogButton);
+    }
+    if pressable && is_notification_setting(&c.name) {
+        return Err(Forbidden::Testid);
+    }
+    // メニューの項目の多くは設定や相手への操作（リポストの非表示・報告・リストへの追加など）で、名前は表で網羅できない
+    if is_menu_item(c) && c.href_path.is_none() && c.href_host.is_none() && !is_close_control(c) {
+        return Err(Forbidden::MenuItem);
     }
     if c.href_host.is_some() || c.href_path.as_deref().is_some_and(is_forbidden_path) {
         return Err(Forbidden::Destination);
@@ -1103,6 +1135,61 @@ mod tests {
         }
         assert_eq!(check_click(&cand("", "tab", "Following")), Ok(()));
         assert_eq!(check_click(&cand("", "button", "More")), Ok(()));
+    }
+
+    #[test]
+    fn a_menu_item_is_blocked_unless_it_is_a_link_or_a_close_control() {
+        for role in ["menuitem", "menuitemradio", "menuitemcheckbox"] {
+            for name in ["Turn off reposts", "Report", "リポストを表示しない", ""] {
+                assert_eq!(
+                    check_click(&cand("", role, name)),
+                    Err(Forbidden::MenuItem),
+                    "{role} {name}"
+                );
+            }
+            assert_eq!(check_click(&cand("", role, "Cancel")), Ok(()), "{role}");
+        }
+        let mut link = cand("", "menuitem", "Topics");
+        link.href_path = Some("/alice/topics".into());
+        assert_eq!(check_click(&link), Ok(()));
+        link.href_path = Some("/settings/account".into());
+        assert_eq!(check_click(&link), Err(Forbidden::Destination));
+    }
+
+    #[test]
+    fn a_switch_with_a_forbidden_name_is_blocked_but_a_tab_is_not() {
+        for role in ["switch", "checkbox", "radio", "option", "menuitemcheckbox"] {
+            for name in ["Turn on notifications", "いいね"] {
+                assert_eq!(
+                    check_click(&cand("", role, name)),
+                    Err(Forbidden::Testid),
+                    "{role} {name}"
+                );
+            }
+        }
+        assert_eq!(check_click(&cand("", "tab", "いいね")), Ok(()));
+    }
+
+    #[test]
+    fn a_button_that_changes_notifications_is_blocked_but_the_link_is_not() {
+        for name in [
+            "Turn on notifications",
+            "Notify",
+            "通知をオンにする",
+            "Benachrichtigungen aktivieren",
+            "Activar notificaciones",
+            "알림 켜기",
+            "开启通知",
+        ] {
+            assert_eq!(
+                check_click(&cand("", "button", name)),
+                Err(Forbidden::Testid),
+                "{name}"
+            );
+        }
+        let mut link = cand("AppTabBar_Notifications_Link", "link", "Notifications");
+        link.href_path = Some("/notifications".into());
+        assert_eq!(check_click(&link), Ok(()));
     }
 
     #[test]
