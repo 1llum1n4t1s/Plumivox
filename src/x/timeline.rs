@@ -46,6 +46,10 @@ pub struct Post {
     pub is_quote: bool,
     /// 続きの読み飛ばしだけに使う（出力しない）
     pub order: Order,
+    /// 先頭に固定された投稿（応答の項目の種類か、画面の見出しから分かるときだけ。出力しない）
+    pub pinned: bool,
+    /// リポストの元の投稿の ID（応答から分かるときだけ。続きの読み飛ばしに使う。出力しない）
+    pub original: Option<String>,
 }
 
 /// 一覧の中の並び順の手がかり
@@ -188,6 +192,12 @@ fn walk(v: &Value, out: &mut Extracted, depth: usize, in_entry: bool) {
             if entry {
                 set_group_order(&mut out.posts[start..]);
             }
+            if ["type", "__typename"]
+                .iter()
+                .any(|key| map.get(*key).is_some_and(|kind| kind == "TimelinePinEntry"))
+            {
+                out.posts[start..].iter_mut().for_each(|p| p.pinned = true);
+            }
         }
         _ => {}
     }
@@ -275,6 +285,11 @@ fn tweet_from(v: &Value) -> Option<Post> {
             || v["quoted_status_result"].is_object()
             || v["quoted_tweet_results"].is_object(),
         order: Order::Own,
+        pinned: false,
+        original: retweeted
+            .and_then(|inner| inner["rest_id"].as_str())
+            .filter(|s| is_post_id(s))
+            .map(str::to_string),
     })
 }
 
@@ -524,6 +539,8 @@ mod tests {
                 is_retweet: false,
                 is_quote: true,
                 order: Order::Own,
+                pinned: false,
+                original: None,
             };
             assert_eq!(extract(&json!([quoting])).posts, [expected]);
         }
@@ -540,6 +557,20 @@ mod tests {
             let group = |id: &str| Order::Group(id.into());
             assert_eq!(orders, [&group("200"), &group("200"), &group("180")]);
             assert_eq!(posts[0].to_json().get("order"), None);
+        }
+
+        #[test]
+        fn only_the_post_of_a_pin_entry_is_pinned() {
+            let root = json!({"instructions": [
+                {"type": "TimelinePinEntry", "entry": {"entryId": "tweet-5", "content": tweet("5")}},
+                {"type": "TimelineAddEntries", "entries": [{"entryId": "tweet-9", "content": tweet("9")}]},
+            ]});
+            let pinned: Vec<(String, bool)> = extract(&root)
+                .posts
+                .into_iter()
+                .map(|p| (p.id, p.pinned))
+                .collect();
+            assert_eq!(pinned, [("5".to_string(), true), ("9".to_string(), false)]);
         }
 
         #[test]

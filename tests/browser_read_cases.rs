@@ -195,28 +195,83 @@ async fn delayed_screens(h: &mut Harness) -> Result<()> {
                 "A pending next page was reported as the end: {v}"
             );
             close(&mut c).await?;
-            // 途中から応答を読めたら、画面に残る前のページの投稿（980）はその前に置き、以後の画面（970）は読まない
-            let env = one_account(h, "read-dom,read-dom-mixed")?;
-            let mut c = env.spawn(&Opts::default()).await?;
-            let v = call_ok(&c, "get_my_posts", json!({})).await?;
-            ids_are(&v, &["990", "980", "897", "896", "895"])?;
-            // 続きでも、境界より新しい画面の投稿を後ろへ足さず、境界が戻らない
-            let first = call_ok(&c, "get_my_posts", json!({"limit": 4})).await?;
-            ids_are(&first, &["990", "980", "897", "896"])?;
-            let v = call_ok(
-                &c,
-                "get_my_posts",
-                json!({"limit": 2, "cursor": first["nextCursor"]}),
-            )
-            .await?;
-            ids_are(&v, &["895"])?;
-            ensure!(v["nextCursor"].is_null(), "The list went back: {v}");
-            close(&mut c).await?;
+            // 最初のページを読めなければ、最初に見えている画面の分だけを返し、末尾とは言わない（描画の途中でも抜けない）。
+            // 続きは、応答を読めるときに同じ cursor で取れる
+            for (scene, source, shown) in [
+                ("", "dom", 2),
+                (",read-mixed-burst", "dom", 2),
+                // 画面の先頭の広告は返さずに数える（描き直しで印が外れても）
+                (",read-dom-promoted", "dom", 2),
+                // 2 ページ目だけを読めなければ、読めた応答の分だけを返す
+                (",read-mixed-second", "network", 3),
+            ] {
+                let env = one_account(h, &format!("read-dom,read-dom-mixed{scene}"))?;
+                let mut c = env.spawn(&Opts::default()).await?;
+                let first = call_ok(&c, "get_my_posts", json!({})).await?;
+                ids_are(&first, &ALL[..shown])?;
+                ensure!(
+                    first["coverage"]["source"] == source
+                        && first["coverage"]["reachedEnd"] == false
+                        && first["coverage"]["stoppedBy"] == "timeout"
+                        && first["hasNextPage"] == true
+                        && first["nextCursor"].is_string()
+                        && first["coverage"]["skippedPromoted"]
+                            == u8::from(scene == ",read-dom-promoted")
+                        && (0..shown)
+                            .all(|i| (first["tweets"][i]["text"] == "window text")
+                                == (source == "dom")),
+                    "{scene}: The unread posts were not reported: {first}"
+                );
+                // 続きを読む回は、画面とのつながりを確かめられないので、画面の投稿を返さない
+                let args = json!({"cursor": first["nextCursor"]});
+                let v = call_ok(&c, "get_my_posts", args.clone()).await?;
+                ids_are(&v, &[])?;
+                ensure!(
+                    v["hasNextPage"] == true
+                        && v["nextCursor"].is_null()
+                        && v["coverage"]["reachedEnd"] == false
+                        && v["coverage"]["tweetContinuationUnavailableReason"] == "scroll_limit",
+                    "{scene}: An unreadable page was reported as the end: {v}"
+                );
+                env.scene("alice", "")?;
+                let v = call_ok(&c, "get_my_posts", args).await?;
+                ids_are(&v, &ALL[shown..])?;
+                ensure!(v["nextCursor"].is_null(), "The list went back: {v}");
+                close(&mut c).await?;
+            }
             let env = one_account(h, "detail-dom-late")?;
             let mut c = env.spawn(&Opts::default()).await?;
             let v = call_ok(&c, "get_tweets", json!({"tweetIds":["502"]})).await?;
             ids_are(&v, &["502"])?;
             ensure!(v["coverage"]["source"] == "dom", "{v}");
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "A long list with a pinned post continues without loss",
+        {
+            let env = one_account(h, "read-pinned-long")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let first = call_ok(&c, "get_my_posts", json!({"limit": 50})).await?;
+            let second = call_ok(
+                &c,
+                "get_my_posts",
+                json!({"limit": 50, "cursor": first["nextCursor"]}),
+            )
+            .await?;
+            // 固定した 850 を先頭に返し、本来の位置では返さない
+            let mut all = vec!["850".to_string()];
+            all.extend(
+                (831..=900)
+                    .rev()
+                    .filter(|n| *n != 850)
+                    .map(|n| n.to_string()),
+            );
+            let all: Vec<&str> = all.iter().map(String::as_str).collect();
+            ids_are(&first, &all[..50])?;
+            ids_are(&second, &all[50..])?;
+            ensure!(second["nextCursor"].is_null(), "{second}");
             close(&mut c).await?;
         }
     );
@@ -551,6 +606,53 @@ async fn reading(h: &mut Harness) -> Result<()> {
             no_guard(&env)?;
             scan_state(&env, &[])?;
             close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "A next page that arrives before an unreadable first page does not hide the first page",
+        {
+            for lost in [
+                "read-first-lost",
+                "read-first-changed",
+                "read-first-lost,read-first-post",
+                "read-first-changed,read-first-post",
+                // 広告の印は、最初のページかを確かめる間だけ付いている
+                "read-first-lost,read-first-post,read-dom-promoted",
+                "read-first-late",
+                "read-first-late,read-first-post",
+            ] {
+                // HTML が後から届くなら応答だけで読み、届かなければ、最初に見えている画面の分だけを返す
+                let (source, shown) = if lost.starts_with("read-first-late") {
+                    ("network", ALL.len())
+                } else {
+                    ("dom", 2)
+                };
+                let env = one_account(h, &format!("read-relay,following-selected,{lost}"))?;
+                let mut c = env.spawn(&Opts::default()).await?;
+                for (tool, args) in [
+                    ("get_my_posts", json!({})),
+                    ("search_tweets", json!({"keyword":"fake phrase"})),
+                    ("get_following_feed", json!({})),
+                ] {
+                    let ads = lost.ends_with("read-dom-promoted");
+                    if ads && tool != "get_my_posts" {
+                        continue;
+                    }
+                    let v = call_ok(&c, tool, args).await.context(tool)?;
+                    ids_are(&v, &ALL[..shown])?;
+                    ensure!(v["coverage"]["skippedPromoted"] == u8::from(ads), "{v}");
+                    ensure!(
+                        v["coverage"]["source"] == source
+                            && v["hasNextPage"] == (source == "dom")
+                            && (0..shown)
+                                .all(|i| (v["tweets"][i]["text"] == "window text")
+                                    == (source == "dom")),
+                        "{lost} {tool}: {v}"
+                    );
+                }
+                close(&mut c).await?;
+            }
         }
     );
     case!(h, "search_tweets opens the search page with the period", {

@@ -37,7 +37,8 @@ fn pace_percent() -> u64 {
     }
 }
 
-fn scaled(duration: Duration) -> Duration {
+/// 待ちの縮尺を掛けた時間
+pub fn scaled(duration: Duration) -> Duration {
     duration * pace_percent() as u32 / 100
 }
 
@@ -106,23 +107,30 @@ fn curve_point(start: Point, end: Point, bend: f64, t: f64) -> Point {
 /// 本文を 1 文字（絵文字・結合文字の並びは 1 つ）ずつ入れる。文字ごとにランダムな間隔を置き、
 /// 合計は `TYPING_BUDGET` に収める。入力はフォーカス中の欄への `Input.insertText` で、
 /// サロゲートペア・改行・絵文字の並びを壊さない。`enter_for_newline` が偽（`textarea` の欄）なら改行も文字として入れ、
-/// Enter キーを送らない（Enter が送信に割り当てられていても、入力の途中で投稿されないようにする）
+/// Enter キーを送らない（Enter が送信に割り当てられていても、入力の途中で投稿されないようにする）。
+/// `before_enter` は、Enter キーを送る直前に、そこまでに入れた本文を受け取る（かかった時間は入力の合計に数えない）
 pub fn type_text(
     page: &CdpPage,
     text: &str,
     enter_for_newline: bool,
     cancel: &CancelSignal,
+    before_enter: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<()> {
     let chunks = chunks(text);
-    let deadline = Instant::now() + scaled(TYPING_BUDGET);
+    let mut deadline = Instant::now() + scaled(TYPING_BUDGET);
+    let mut typed = 0usize;
     for (i, chunk) in chunks.iter().enumerate() {
         if is_newline(chunk) && enter_for_newline {
+            let started = Instant::now();
+            before_enter(&text[..typed])?;
+            deadline += started.elapsed();
             page.press_enter(cancel)?;
         } else if is_newline(chunk) {
             page.insert_text("\n", cancel)?;
         } else {
             page.insert_text(chunk, cancel)?;
         }
+        typed += chunk.len();
         let left = chunks.len() - i - 1;
         if left > 0 {
             cancel.sleep(typing_delay(

@@ -296,6 +296,7 @@ mod tests {
             status,
             body,
             body_issue: None,
+            continuation: None,
             failed,
             requested_at: Instant::now(),
             wall_time: None,

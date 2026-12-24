@@ -3,6 +3,7 @@
 //! CDP の Network イベントから集める。読み取りは `watch_documents` で、x.com の HTML に埋め込まれた
 //! GraphQL の結果（`embedded`）も、同じ観測として受け取る。
 //!
+//! - GraphQL の GET の要求は、URL の `variables` に続きの `cursor` があるかどうかだけを真偽で持つ（値は持たない）
 //! - 読むのは URL・種類・メソッド・状態コード・loaderId（要求を出した文書の識別子）・応答本文だけ。
 //!   要求ヘッダー・Cookie・要求本文（postData）はイベントに含まれていても読まず、保存もしない
 //! - GraphQL は操作名（URL パスの最後の要素。queryId は見ない）が許可リストにあるものだけ
@@ -79,6 +80,8 @@ pub struct Observation {
     /// 応答本文（JSON）。読めなければ `None`（理由は `body_issue`）
     pub body: Option<Value>,
     pub body_issue: Option<BodyIssue>,
+    /// 続きのページ（`variables` に `cursor` がある）の要求か。GraphQL の GET 以外は URL から分からないので `None`
+    pub continuation: Option<bool>,
     /// `loadingFailed` で終わった
     pub failed: bool,
     /// 要求が出たのを見た時刻
@@ -125,6 +128,16 @@ pub fn classify_url(raw: &str) -> Option<(RequestKind, String)> {
         return Some((RequestKind::Upload, name.to_string()));
     }
     None
+}
+
+/// GraphQL の要求の URL の `variables` に、続きの `cursor` があるか（値は持ち出さない）
+fn has_cursor(raw: &str) -> bool {
+    Url::parse(raw).is_ok_and(|url| {
+        url.query_pairs()
+            .find(|(key, _)| key == "variables")
+            .and_then(|(_, value)| serde_json::from_str::<Value>(&value).ok())
+            .is_some_and(|v| v["cursor"].as_str().is_some_and(|c| !c.is_empty()))
+    })
 }
 
 /// `Network.getResponseBody` の結果の中身（10MiB 超・base64 の不正は理由を返す）
@@ -174,6 +187,7 @@ fn document_observations(
         operation,
         body,
         body_issue,
+        continuation: Some(false),
         ..page.clone()
     };
     if page.status == Some(429) {
@@ -213,6 +227,7 @@ struct Pending {
     kind: RequestKind,
     operation: String,
     status: Option<u16>,
+    continuation: Option<bool>,
     requested_at: Instant,
     wall_time: Option<f64>,
 }
@@ -226,6 +241,7 @@ impl Pending {
             status: self.status,
             body: None,
             body_issue: None,
+            continuation: self.continuation,
             failed,
             requested_at: self.requested_at,
             wall_time: self.wall_time,
@@ -315,6 +331,13 @@ impl Tracker {
             .any(|p| p.requested_at >= since && operations.contains(&p.operation.as_str()))
     }
 
+    /// `since` より後に開いたページの HTML が、まだ通信中か
+    pub fn loading_document(&self, since: Instant) -> bool {
+        self.pending
+            .values()
+            .any(|p| p.kind == RequestKind::Document && p.requested_at >= since)
+    }
+
     /// upload.x.com への要求（OPTIONS を除く）を見た数
     pub fn upload_requests_seen(&self) -> usize {
         self.upload_requests
@@ -371,12 +394,15 @@ impl Tracker {
                     if kind != RequestKind::Document {
                         self.requested.push(operation.clone());
                     }
+                    let continuation = (kind == RequestKind::Graphql && verb == Some("GET"))
+                        .then(|| url.is_some_and(has_cursor));
                     self.pending.insert(
                         id.to_string(),
                         Pending {
                             kind,
                             operation,
                             status: None,
+                            continuation,
                             requested_at: now,
                             wall_time: params.get("wallTime").and_then(Value::as_f64),
                         },
@@ -458,6 +484,11 @@ impl NetworkObserver {
     /// `since` より後に出た `operations` の要求が通信中か
     pub fn awaiting(&self, operations: &[&str], since: Instant) -> bool {
         self.tracker.awaiting(operations, since)
+    }
+
+    /// `since` より後に開いたページの HTML が、まだ通信中か
+    pub fn loading_document(&self, since: Instant) -> bool {
+        self.tracker.loading_document(since)
     }
 
     /// `since` より後に開いた、HTML を読めなかったページの観測（本文は無く、理由だけ）
@@ -590,6 +621,39 @@ impl NetworkObserver {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_a_get_with_a_cursor_is_a_continuation() {
+        let query = |variables: &str| {
+            let mut url = Url::parse(&format!("{GRAPHQL}/q/Timeline")).unwrap();
+            url.query_pairs_mut().append_pair("variables", variables);
+            url.to_string()
+        };
+        let plain = format!("{GRAPHQL}/q/Timeline");
+        let next = query(r#"{"count":20,"cursor":"abc"}"#);
+        let cases = [
+            (next.as_str(), "GET", Some(true)),
+            (&query(r#"{"count":20}"#), "GET", Some(false)),
+            (&query(r#"{"cursor":""}"#), "GET", Some(false)),
+            (&query("not json"), "GET", Some(false)),
+            (&plain, "GET", Some(false)),
+            (&next, "POST", None),
+        ];
+        for (url, verb, expected) in cases {
+            let now = Instant::now();
+            let mut tracker = Tracker::new(&["Timeline"]);
+            tracker.on_event(
+                "Network.requestWillBeSent",
+                &will_be_sent("r", url, verb),
+                now,
+            );
+            let step = tracker.on_event("Network.loadingFinished", &json!({"requestId": "r"}), now);
+            let Step::Finished(obs) = step else {
+                panic!("{url} {verb}: {step:?}");
+            };
+            assert_eq!(obs.continuation, expected, "{url} {verb}");
+        }
+    }
 
     const GRAPHQL: &str = "https://x.com/i/api/graphql";
     const UPLOAD: &str = "https://upload.x.com/i/media/upload.json";
@@ -972,6 +1036,7 @@ mod tests {
                     status: Some(200),
                     body: None,
                     body_issue: None,
+                    continuation: None,
                     failed: false,
                     requested_at: now,
                     wall_time: Some(1700000000.5),
@@ -1071,6 +1136,7 @@ mod tests {
                     status: None,
                     body: None,
                     body_issue: None,
+                    continuation: None,
                     failed: true,
                     requested_at: now,
                     wall_time: Some(1700000000.5),

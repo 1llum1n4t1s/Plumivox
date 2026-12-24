@@ -1411,6 +1411,27 @@ async fn post_button(h: &mut Harness) -> Result<()> {
     );
     case!(
         h,
+        "A line ending in a hashtag closes the suggestions before Enter, so the text is typed as given",
+        {
+            let env = one_account(h)?;
+            env.scene("alice", "post-ok,hashtag-wall")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let text = "first #ClaudeCode\nplain\n#two\n\nlast";
+            let v = call_ok(&c, "post_tweet", json!({"text": text})).await?;
+            ensure!(v["tweetId"].is_string(), "No post ID: {v}");
+            let trace = env.trace("alice");
+            ensure!(post_clicks(&trace) == 1, "Expected exactly one click");
+            // #… で終わる2行の改行の前に1回ずつと、入力の直後に1回
+            ensure!(
+                escapes(&trace) == 3,
+                "Expected three Escapes: {}",
+                escapes(&trace)
+            );
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
         "With an image, a post ending in a hashtag also closes the suggestions with Escape before the click",
         {
             let env = one_account(h)?;

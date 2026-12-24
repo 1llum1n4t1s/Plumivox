@@ -6,6 +6,7 @@ pub mod compose;
 pub mod cursor;
 pub mod dom_timeline;
 pub mod interactive;
+pub mod listing;
 pub mod outcome;
 pub mod post;
 pub mod read;

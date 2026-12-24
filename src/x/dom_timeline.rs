@@ -3,7 +3,9 @@
 //! `page_script.js` の候補（article・投稿者・`/<user>/status/<数字>` へのリンク）から投稿 ID と投稿者を拾い、
 //! 本文だけを定数の小さな評価（`article` ごとの `tweetText`。testid の無い画面では `lang` つきの本文の欄）で読む。利用者の入力は JS に埋め込まない。
 //! 日時・投稿者 ID・表示名・返信/リポスト/引用の別は取れないので欠けたまま返す（`coverage.source` は `dom`）。
-//! 広告も見分けられない。X の画面は表示範囲だけを DOM に残す（仮想化）ため、スクロールのたびに呼ぶ。
+//! 広告は、X が付ける計測の印（`READ_TEXTS` の `ad`）で見分けて除く。印の無い画面では見分けられない。X の画面は表示範囲だけを DOM に残す（仮想化）ため、最初に見えている分だけを読み、画面は送らない。
+
+use std::collections::BTreeMap;
 
 use serde_json::Value;
 
@@ -11,14 +13,16 @@ use crate::browser::BrowserError;
 use crate::browser::cancel::CancelSignal;
 use crate::browser::page::CdpPage;
 use crate::browser::script::{self, Candidate, ScriptOptions};
-use crate::x::timeline::{Author, Order, Post, compare_ids, is_post_id};
+use crate::x::timeline::{Author, Order, Post, is_post_id};
 
 /// 投稿本文の最大文字数（これを超える分は落とす）
 const MAX_TEXT_CHARS: usize = 25_000;
 
 /// article ごとの中身を返す定数の式。画面の外のものも含むので、候補（窓の中だけ）とは順番でなく status の ID で
-/// 突き合わせる。`links` は入れ子の article を除く status へのリンク、`profile` は最初のプロフィールへのリンク、
-/// `social` は「リポストした」などの見出しがあるか。引用など、別の article の中にあるものは `nested`
+/// 突き合わせる。`links` は入れ子の article を除く status へのリンク、`profile` は最初のプロフィールへのリンク、 `social` は見出しがあるか、`linked` はその見出しに利用者へのリンクがあるか（「リポストしました」には付き、固定投稿の
+/// 「固定」には付かない）。引用など、別の article の中にあるものは `nested`。
+/// `ad` は広告の印（article を包む `placementTracking` か、同じ枠の中の表示回数の計測）があるか。再生中の動画も
+/// article の中に `placementTracking` を持つので、中のものは印にしない。ほかの投稿も入っている枠は見ない
 const READ_TEXTS: &str = r#"(function () {
   // この article 自身の本文（入れ子の article と、引用の枠（article の中の role="link"）の中は除く）
   function ownText(article, selector) {
@@ -30,6 +34,21 @@ const READ_TEXTS: &str = r#"(function () {
       if (up === article) return found[k];
     }
     return null;
+  }
+  // この article だけの枠なら返す（入れ子の article は数えない）
+  function ownBox(article, selector) {
+    var box = article.closest(selector);
+    if (!box) return null;
+    var inside = box.querySelectorAll("article");
+    for (var k = 0; k < inside.length; k++) {
+      if (inside[k] !== article && !inside[k].parentElement.closest("article")) return null;
+    }
+    return box;
+  }
+  function isAd(article) {
+    if (ownBox(article, '[data-testid="placementTracking"]')) return true;
+    var cell = ownBox(article, '[data-testid="cellInnerDiv"]') || article;
+    return !!cell.querySelector('[data-testid="top-impression-pixel"]');
   }
   var out = [];
   var articles = document.querySelectorAll("article");
@@ -51,6 +70,8 @@ const READ_TEXTS: &str = r#"(function () {
       links: links,
       profile: profile,
       social: !!header && header.closest("article") === article,
+      linked: !!header && (!!header.closest("a[href]") || !!header.querySelector("a[href]")),
+      ad: !article.parentElement.closest("article") && isAd(article),
       text: t ? String(t.innerText || "").slice(0, 25000) : null
     });
   }
@@ -114,6 +135,8 @@ pub struct ArticleContent {
     links: Vec<String>,
     profile: Option<String>,
     social: bool,
+    linked: bool,
+    pub ad: bool,
 }
 
 impl ArticleContent {
@@ -126,6 +149,16 @@ impl ArticleContent {
             .is_some_and(|(_, found)| found == id)
     }
 
+    /// 利用者へのリンクの無い見出しだけがある（固定投稿らしい）
+    fn may_be_pinned(&self, author: &str) -> bool {
+        self.social
+            && !self.linked
+            && self
+                .profile
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(author))
+    }
+
     /// 見出しがあるか、投稿者より先に別人へのリンクがある（リポストなら ID は元の投稿のもので、一覧の順と合わない）
     fn may_be_repost(&self, author: &str) -> bool {
         self.social
@@ -136,32 +169,9 @@ impl ArticleContent {
     }
 }
 
-/// 画面の article ごとの、それ以降（自身を含む）に見える投稿の最大の ID。会話の組は古い順に並ぶので、
-/// 組の並び順の代わりにする。引用などの入れ子と、リポストらしいものは数えない
-fn newest_from(contents: &[ArticleContent]) -> Vec<Option<&str>> {
-    let mut newest: Option<&str> = None;
-    let mut out: Vec<Option<&str>> = contents
-        .iter()
-        .rev()
-        .map(|c| {
-            let own = c.links.iter().find_map(|path| status_path(path));
-            if let Some((user, id)) = own
-                && c.text != ArticleText::Nested
-                && !c.may_be_repost(user)
-                && newest.is_none_or(|n| compare_ids(id, n).is_gt())
-            {
-                newest = Some(id);
-            }
-            newest
-        })
-        .collect();
-    out.reverse();
-    out
-}
-
-/// 投稿を組み、本文を status の ID で突き合わせる。突き合わせられない投稿の本文は空のまま
+/// 投稿を組み、本文を status の ID で突き合わせる。突き合わせられない投稿の本文は空のまま。画面の会話の組は
+/// 分からないので、並び順は読んだ並び全体から決める（`listing`）
 pub fn build_posts(articles: &[DomArticle], contents: &[ArticleContent]) -> Vec<Post> {
-    let newest = newest_from(contents);
     articles
         .iter()
         .filter_map(|a| {
@@ -176,9 +186,6 @@ pub fn build_posts(articles: &[DomArticle], contents: &[ArticleContent]) -> Vec<
             if found.is_none() && matching(true).is_some() {
                 return None;
             }
-            let newer = found
-                .and_then(|i| newest[i])
-                .filter(|n| compare_ids(n, &id).is_gt());
             let found = found.map(|i| &contents[i]);
             let text = match found.map(|c| &c.text) {
                 Some(ArticleText::Text(t)) => t.chars().take(MAX_TEXT_CHARS).collect(),
@@ -186,12 +193,11 @@ pub fn build_posts(articles: &[DomArticle], contents: &[ArticleContent]) -> Vec<
             };
             let order = if found.is_some_and(|c| c.may_be_repost(author)) {
                 Order::Unknown
-            } else if let Some(newer) = newer {
-                Order::Group(newer.to_string())
             } else {
                 Order::Own
             };
             Some(Post {
+                pinned: found.is_some_and(|c| c.may_be_pinned(author)),
                 id,
                 text,
                 author: a.author.as_ref().map(|u| Author {
@@ -205,12 +211,131 @@ pub fn build_posts(articles: &[DomArticle], contents: &[ArticleContent]) -> Vec<
         .collect()
 }
 
-/// 今の画面から投稿を拾う（表示範囲だけ）
+/// これまでに見た広告。最初の status リンク（無ければ空）ごとに、印のある数と、そのとき一緒に出ていた印の無い数。
+/// X は描き直しの間、広告の印を外すことがあるので、1 回の読み取りの間は覚えておく
+#[derive(Debug, Default)]
+pub struct SeenAds(BTreeMap<String, (usize, usize)>);
+
+impl SeenAds {
+    /// 画面の中身のそれぞれが広告か。印が外れて増えた分は、前に見た広告の数まで広告とみなす（広告の枠ごと消えたときに、
+    /// 同じ投稿の普通の方を広告と取り違えないよう、一緒に出ていた印の無い数は残す）
+    fn mark(&mut self, contents: &[ArticleContent]) -> Vec<bool> {
+        // リンクごとの、印のある数と無い数
+        let mut now: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+        for content in contents {
+            if let Some(link) = ad_key(content) {
+                let (ads, others) = now.entry(link).or_default();
+                *(if content.ad { ads } else { others }) += 1;
+            }
+        }
+        let mut lost: BTreeMap<&str, usize> = BTreeMap::new();
+        for (link, (ads, others)) in now {
+            let seen = self.0.entry(link.to_string()).or_default();
+            if ads > seen.0 {
+                *seen = (ads, others);
+            } else if ads == seen.0 {
+                seen.1 = seen.1.max(others);
+            }
+            lost.insert(link, (seen.0 - ads).min(others.saturating_sub(seen.1)));
+        }
+        contents
+            .iter()
+            .map(|c| {
+                let left = ad_key(c).filter(|_| !c.ad);
+                let left = left.and_then(|link| lost.get_mut(link));
+                c.ad || left.is_some_and(|n| {
+                    let ad = *n > 0;
+                    *n = n.saturating_sub(1);
+                    ad
+                })
+            })
+            .collect()
+    }
+}
+
+/// 広告を数える単位（入れ子のものは一覧の 1 件ではない）
+fn ad_key(content: &ArticleContent) -> Option<&str> {
+    let top = content.text != ArticleText::Nested;
+    top.then(|| content.links.first().map_or("", String::as_str))
+}
+
+/// 一覧の投稿 1 件か（status リンクの無い article は投稿ではない）
+fn is_listed(content: &ArticleContent) -> bool {
+    ad_key(content).is_some_and(|link| !link.is_empty())
+}
+
+/// 今の画面から投稿を拾う（表示範囲だけ。広告も含む）
 pub fn collect(page: &CdpPage, cancel: &CancelSignal) -> Result<Vec<Post>, BrowserError> {
     let view = script::collect(page, &ScriptOptions::default(), cancel)?;
-    let found = articles(&view.candidates);
     let contents = read_texts(page, cancel)?;
-    Ok(build_posts(&found, &contents))
+    Ok(build_posts(&articles(&view.candidates), &contents))
+}
+
+/// 今の画面から、広告を除いた投稿を拾う（表示範囲だけ）
+pub fn collect_without_ads(
+    page: &CdpPage,
+    ads: &mut SeenAds,
+    cancel: &CancelSignal,
+) -> Result<Vec<Post>, BrowserError> {
+    let view = script::collect(page, &ScriptOptions::default(), cancel)?;
+    let contents = read_texts(page, cancel)?;
+    let posts = build_posts(&articles(&view.candidates), &contents);
+    Ok(without_ads(posts, &contents, &ads.mark(&contents)))
+}
+
+/// 広告としてだけ出ている投稿を除く
+fn without_ads(mut posts: Vec<Post>, contents: &[ArticleContent], ads: &[bool]) -> Vec<Post> {
+    posts.retain(|p| {
+        let mut shown = contents.iter().zip(ads).filter(|(c, _)| shows(c, p));
+        shown.clone().next().is_none() || shown.any(|(_, ad)| !ad)
+    });
+    posts
+}
+
+/// 今の画面の投稿を、描画されている一覧の始めから続いている分だけ拾い、その間にあった広告の数と一緒に返す。候補に無い
+/// 投稿（窓の外・投稿者を読めないもの）が出たら、その手前までにする（間の投稿を黙って抜かさない）
+pub fn collect_from_top(
+    page: &CdpPage,
+    ads: &mut SeenAds,
+    cancel: &CancelSignal,
+) -> Result<(Vec<Post>, usize), BrowserError> {
+    let view = script::collect(page, &ScriptOptions::default(), cancel)?;
+    let contents = read_texts(page, cancel)?;
+    let marks = ads.mark(&contents);
+    Ok(from_top(&articles(&view.candidates), contents, &marks))
+}
+
+/// 入れ子でない article `content` が `post` を表しているか
+fn shows(content: &ArticleContent, post: &Post) -> bool {
+    let author = post.author.as_ref().and_then(|a| a.user_name.as_deref());
+    content.text != ArticleText::Nested && content.is_post(author.unwrap_or(""), &post.id)
+}
+
+/// 描画されている一覧の始めから続いている投稿と、その間の広告の数。status リンクの無い article は投稿に数えない（広告なら広告の数に入れる）
+fn from_top(
+    articles: &[DomArticle],
+    contents: Vec<ArticleContent>,
+    ads: &[bool],
+) -> (Vec<Post>, usize) {
+    let (mut kept, mut skipped) = (Vec::new(), Vec::new());
+    for (content, ad) in contents.into_iter().zip(ads) {
+        if *ad {
+            // 手前にある投稿の数
+            skipped.push(kept.iter().filter(|c| is_listed(c)).count());
+        } else {
+            kept.push(content);
+        }
+    }
+    // 広告の中身を除いてから組むので、同じ投稿の広告の見出しや本文は混ざらない
+    let shown = build_posts(articles, &kept);
+    let posts: Vec<Post> = kept
+        .iter()
+        .filter(|c| is_listed(c))
+        .map_while(|c| shown.iter().find(|p| shows(c, p)).cloned())
+        .collect();
+    let skipped = skipped.iter().filter(|before| **before <= posts.len());
+    let skipped = skipped.count();
+    (posts, skipped)
 }
 
 /// 画面の一覧の見分け: 入れ子でない article の、最初の status リンク（無いものは空）を上から並べたもの
@@ -255,6 +380,8 @@ fn content_of(item: &Value) -> ArticleContent {
             .collect(),
         profile: item["profile"].as_str().map(str::to_string),
         social: item["social"] == true,
+        linked: item["linked"] == true,
+        ad: item["ad"] == true,
     }
 }
 
@@ -317,36 +444,6 @@ mod tests {
     }
 
     #[test]
-    fn a_conversation_takes_the_newest_id_that_follows_as_its_order() {
-        let shown = ["300", "50", "200", "180"];
-        let found: Vec<DomArticle> = shown
-            .iter()
-            .map(|id| DomArticle {
-                author: Some("@alice".into()),
-                id: Some((*id).into()),
-            })
-            .collect();
-        let mut contents: Vec<ArticleContent> = shown
-            .iter()
-            .map(|id| content("t".into(), &format!("/alice/status/{id}"), "alice"))
-            .collect();
-        // 後ろにある引用（入れ子）とリポストの ID は数えない
-        contents.push(content(false.into(), "/bob/status/999", "bob"));
-        contents.push(content("t".into(), "/bob/status/998", "alice"));
-        let orders: Vec<Order> = build_posts(&found, &contents)
-            .into_iter()
-            .map(|p| p.order)
-            .collect();
-        let expected = [
-            Order::Own,
-            Order::Group("200".into()),
-            Order::Own,
-            Order::Own,
-        ];
-        assert_eq!(orders, expected);
-    }
-
-    #[test]
     fn texts_are_matched_by_the_status_id_and_missing_fields_stay_empty() {
         let found = vec![
             DomArticle {
@@ -379,8 +476,72 @@ mod tests {
         assert_eq!(build_posts(&found, &[])[0].text, "");
         let nested = content(false.into(), "/alice/status/10", "alice");
         assert_eq!(build_posts(&found, &[nested]), []);
+        // 一覧の始めから続いている分だけを使う。入れ子と、リンクの無いものは数えない
+        let mut no_link = contents[0].clone();
+        no_link.links.clear();
+        let nested = content(false.into(), "/bob/status/9", "bob");
+        let after = [no_link, nested, contents[1].clone(), contents[0].clone()];
+        for (contents, kept) in [(&after[..], 1), (&contents, 0)] {
+            let ads = vec![false; contents.len()];
+            let (posts, skipped) = from_top(&found, contents.to_vec(), &ads);
+            assert_eq!((posts.len(), skipped), (kept, 0));
+        }
         // 別人の見出し（リポスト）の付いた投稿は、順を決められない
+        let mut pinned = content("x".into(), "/alice/status/10", "alice");
+        for (social, linked, expected) in [
+            (false, false, (false, Order::Own)),
+            (true, true, (false, Order::Unknown)),
+            // 固定投稿の見出し。一覧の先頭かは、並びへ足すときに見る
+            (true, false, (true, Order::Unknown)),
+        ] {
+            (pinned.social, pinned.linked) = (social, linked);
+            let post = build_posts(&found, &[pinned.clone()]).remove(0);
+            assert_eq!((post.pinned, post.order), expected);
+        }
         let repost = content("x".into(), "/alice/status/10", "dave");
         assert_eq!(build_posts(&found, &[repost])[0].order, Order::Unknown);
+    }
+    /// 広告は数えて除き、投稿の並びは広告で途切れない。印が外れても覚えていて、同じ投稿の普通の方は残す
+    #[test]
+    fn ads_are_counted_and_left_out() {
+        let shown = |id: u32, ad: bool| {
+            content_of(&serde_json::json!({
+                "links": [format!("/alice/status/{id}")], "profile": "alice", "text": id.to_string(), "ad": ad,
+            }))
+        };
+        let read = |ads: &mut SeenAds, screen: &[(u32, bool)]| {
+            let found: Vec<DomArticle> = screen
+                .iter()
+                .map(|(id, _)| DomArticle {
+                    author: Some("@alice".into()),
+                    id: Some(id.to_string()),
+                })
+                .collect();
+            let contents: Vec<_> = screen.iter().map(|(id, ad)| shown(*id, *ad)).collect();
+            let marks = ads.mark(&contents);
+            let left = without_ads(build_posts(&found, &contents), &contents, &marks);
+            let (posts, skipped) = from_top(&found, contents, &marks);
+            let ids = |posts: Vec<Post>| posts.into_iter().map(|p| p.id).collect::<Vec<_>>();
+            (ids(posts), skipped, ids(left))
+        };
+        let own = |ids: &[&str]| ids.iter().map(|id| (*id).to_string()).collect::<Vec<_>>();
+        let mut ads = SeenAds::default();
+        let screen = [(9, false), (5, true), (8, false), (4, true)];
+        let expected = (own(&["9", "8"]), 2, own(&["9", "8"]));
+        assert_eq!(read(&mut ads, &screen), expected);
+        // 描き直しの間、印が外れている
+        assert_eq!(read(&mut ads, &screen.map(|(id, _)| (id, false))), expected);
+        // 広告と同じ投稿が、一覧の本来の位置にもある
+        let both = [(5, true), (9, false), (5, false)];
+        let (posts, skipped, _) = read(&mut ads, &both);
+        assert_eq!((posts, skipped), (own(&["9", "5"]), 1));
+        // 広告の枠ごと消えても、普通の方は残る
+        let (posts, skipped, left) = read(&mut ads, &[(9, false), (5, false)]);
+        assert_eq!(
+            (posts, skipped, left),
+            (own(&["9", "5"]), 0, own(&["9", "5"]))
+        );
+        // 広告しか無い画面
+        assert_eq!(read(&mut ads, &[(5, true)]), (vec![], 1, vec![]));
     }
 }

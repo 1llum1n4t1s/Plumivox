@@ -474,7 +474,11 @@ document.getElementById("shadowWrap").attachShadow({mode:"open"}).innerHTML="<bu
 <article><a href="/frank"><span dir="ltr">@frank</span></a><a href="/frank/status/14">4h</a>
 <div role="link"><div dir="auto" lang="en">quoted only</div></div></article>
 <article style="position:absolute;top:5000px"><a href="/erin"><span dir="ltr">@erin</span></a><a href="/erin/status/13">1h</a>
-<div dir="auto" lang="en">off screen text</div></article></main>
+<div dir="auto" lang="en">off screen text</div></article>
+<div style="position:absolute;top:6000px" data-testid="placementTracking">
+<div data-testid="cellInnerDiv"><article><a href="/ad/status/21">1h</a><div data-testid="placementTracking">video</div></article></div>
+<div data-testid="cellInnerDiv"><div data-testid="placementTracking"><article><a href="/ad/status/22">1h</a></article></div></div>
+<div data-testid="cellInnerDiv"><div data-testid="top-impression-pixel"></div><article><a href="/ad/status/23">1h</a></article></div></div></main>
 <aside><a href="/bob" aria-label="Profile">bob</a></aside>"##;
 
     fn inspect_untagged(page: &CdpPage, cancel: &CancelSignal) {
@@ -545,7 +549,11 @@ document.getElementById("shadowWrap").attachShadow({mode:"open"}).innerHTML="<bu
         );
         // 本文は画面の外の article も返るので、候補とは順番でなく status の ID で突き合わせる
         let contents = crate::x::dom_timeline::read_texts(page, cancel).unwrap();
-        let texts: Vec<_> = contents.iter().map(|c| &c.text).collect();
+        // 広告の印: 動画の計測と、一覧全体の包み（21）は印にしない
+        let ads: Vec<_> = contents.iter().map(|c| c.ad).collect();
+        let none = [false; 6];
+        assert_eq!(ads, [&none[..], &[true, true]].concat());
+        let texts: Vec<_> = contents.iter().take(5).map(|c| &c.text).collect();
         assert_eq!(
             texts,
             [

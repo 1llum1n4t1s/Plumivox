@@ -37,6 +37,11 @@ use crate::x::interactive::{self, Claimed, KeptTab};
 use crate::x::outcome;
 use crate::x::urls;
 
+/// 改行の前に、候補（typeahead）が開くのを待つ時間と、その間隔・本文全体での合計の上限
+const SUGGESTION_WAIT: Duration = Duration::from_millis(600);
+const SUGGESTION_POLL: Duration = Duration::from_millis(100);
+const SUGGESTION_WAIT_TOTAL: Duration = Duration::from_secs(8);
+
 /// 投稿欄の testid
 pub const COMPOSER_TESTID: &str = "tweetTextarea_0";
 /// 投稿ボタンの testid（ホームのインライン欄 / 作成画面）
@@ -1032,7 +1037,15 @@ fn type_text(
     })?;
     human::pause(cancel, 300, 800)?;
     // 1 文字ずつに近い入力（文字ごとにランダムな間隔。合計の上限あり）。本文の照合は入力の後に必ず行う
-    human::type_text(page, text, !is_plain_text_area(composer), cancel)?;
+    // 候補が開いたままの Enter は、改行ではなく候補の選択になって本文が変わるので、改行の前に閉じる
+    let mut wait_left = human::scaled(SUGGESTION_WAIT_TOTAL);
+    human::type_text(
+        page,
+        text,
+        !is_plain_text_area(composer),
+        cancel,
+        &mut |typed| close_suggestions_before_enter(page, typed, &mut wait_left, cancel),
+    )?;
     human::pause(cancel, 250, 700)?;
     // 本文が #… や @… で終わると、候補（typeahead）と、外側クリック用の透明な全画面の要素が開き、投稿ボタンを覆う。
     // Escape を1回送って閉じる（/home のインライン欄では、本文も作成欄も変わらないことを本物の X で観測した）。
@@ -1176,6 +1189,49 @@ fn typeahead_open(view: &PageView) -> bool {
 /// Escape を1回送る（候補を閉じる。再試行はしない）。投稿ボタンは押さない
 fn press_escape(page: &CdpPage, cancel: &CancelSignal) -> Result<(), AppError> {
     page.press_key("Escape", 27, cancel)?;
+    Ok(())
+}
+
+/// 最後の語が `#…`・`@…`・`$…` で、候補（typeahead）が開きうるか
+fn may_open_suggestions(typed: &str) -> bool {
+    typed
+        .rsplit(char::is_whitespace)
+        .next()
+        .is_some_and(|word| word.contains(['#', '＃', '@', '＠', '$']))
+}
+
+/// 改行の Enter の前に、直前の語の候補が開いていれば Escape を1回送って閉じる。候補は入力より遅れて開くので、
+/// 開きうる語の後だけ短い間待つ（`wait_left` は本文全体で待てる残りの時間）
+fn close_suggestions_before_enter(
+    page: &CdpPage,
+    typed: &str,
+    wait_left: &mut Duration,
+    cancel: &CancelSignal,
+) -> Result<(), BrowserError> {
+    if !may_open_suggestions(typed) {
+        return Ok(());
+    }
+    let options = ScriptOptions {
+        limit: CANDIDATE_LIMIT,
+        value_max: VALUE_MAX,
+        ..ScriptOptions::default()
+    };
+    let started = Instant::now();
+    let limit = human::scaled(SUGGESTION_WAIT).min(*wait_left);
+    let open = loop {
+        if typeahead_open(&script::collect(page, &options, cancel)?) {
+            break true;
+        }
+        if started.elapsed() >= limit {
+            break false;
+        }
+        cancel.sleep(SUGGESTION_POLL)?;
+    };
+    *wait_left = wait_left.saturating_sub(started.elapsed());
+    if open {
+        page.press_key("Escape", 27, cancel)?;
+        human::pause(cancel, 60, 160)?;
+    }
     Ok(())
 }
 

@@ -340,6 +340,10 @@ fn create_private_dir(dir: &Path, what: &str) -> std::io::Result<bool> {
 /// 診断ログへ1行足す。失敗は無視し（ログのために本処理を失敗させない）、肥大化したら作り直す。
 /// 秘密値は扱わない（パス・版・状態の短い文言だけを書く）。
 pub(crate) fn log_line(message: &str) {
+    // 単体テストが、本人の導入先の診断ログへ偽の記録を残さないようにする。
+    if cfg!(test) {
+        return;
+    }
     let Some(dir) = state_dir() else {
         return;
     };
