@@ -385,8 +385,8 @@ mod native {
         {
             return Err(fail("INPUT_REQUIRED"));
         }
-        let value = value.trim_end_matches(['\r', '\n']);
-        Ok(if value.trim().is_empty() {
+        let value = value.trim();
+        Ok(if value.is_empty() {
             default.into()
         } else {
             value.into()
