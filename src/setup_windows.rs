@@ -164,7 +164,7 @@ impl Drop for StagingFile {
 }
 fn dispose_file(file: &File) -> bool {
     use windows_sys::Win32::Storage::FileSystem::{FILE_DISPOSITION_INFO, FileDispositionInfo};
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // パスを再解決せず、今回作成して保持中の対象だけを回収する。
     unsafe {
         SetFileInformationByHandle(
@@ -283,7 +283,7 @@ fn publish_with_operations(
     let bytes = u32::try_from(bytes).map_err(|_| fail("PATH_INVALID"))?;
     unsafe {
         let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-        (*info).Anonymous.ReplaceIfExists = replace_existing;
+        (*info).Anonymous.ReplaceIfExists = u8::from(replace_existing);
         (*info).RootDirectory = std::ptr::null_mut();
         (*info).FileNameLength =
             u32::try_from((name.len() - 1) * 2).map_err(|_| fail("PATH_INVALID"))?;
