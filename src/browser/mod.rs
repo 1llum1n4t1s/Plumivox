@@ -6,6 +6,7 @@
 pub mod cancel;
 pub mod cdp;
 pub mod chrome;
+mod embedded;
 pub mod host;
 pub mod human;
 pub mod launcher;

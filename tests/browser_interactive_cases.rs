@@ -514,6 +514,13 @@ async fn targets(h: &mut Harness) -> Result<()> {
                 ("@bob_other", "not allowed for generic actions"),
                 ("\"Accounts\"", "may not open"),
                 ("\"Exit\"", "may not open"),
+                ("@bob_card", "not allowed for generic actions"),
+                ("\"Perks\"", "not allowed for generic actions"),
+                (
+                    "\"Turn on notifications\"",
+                    "not allowed for generic actions",
+                ),
+                ("\"Turn off reposts\"", "Menu items that are not links"),
             ] {
                 let reference = ref_of(&text, fragment)?;
                 refused_for(&c, &session, reference, why).await?;
@@ -1002,6 +1009,36 @@ async fn lifetime(h: &mut Harness) -> Result<()> {
             snapshot_text(&a, &session).await?;
             close(&mut a).await?;
             close(&mut b).await?;
+        }
+    );
+    case!(
+        h,
+        "A kept tab past its total lifetime is closed without running the action",
+        {
+            let env = dialog_env(h, DIALOG)?;
+            let mut c = env.spawn(&guard_opts()).await?;
+            let session = session_of(&stuck_post(&c, "old post").await?)?;
+            let text = snapshot_text(&c, &session).await?;
+            let not_now = ref_of(&text, "\"Not now\"")?;
+            // 残した時刻を上限（30 分）より前へ書き換える（期限そのものは先のまま）
+            let path = env.profile("alice")?.join("sessions.json");
+            let mut kept: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let expires = kept["tabs"][0]["expiresAt"].as_u64().unwrap_or(0);
+            kept["tabs"][0]["createdAt"] = json!(expires.saturating_sub(3600));
+            std::fs::write(&path, serde_json::to_vec(&kept)?)?;
+            let before = input_calls(&env.trace("alice"));
+            let args = action(&session, "click", json!({"ref": not_now}));
+            let e = call_err(&c, "browser_action", args).await?;
+            ensure!(e["code"] == "BROWSER_SESSION_INVALID", "{e}");
+            ensure!(
+                input_calls(&env.trace("alice")) == before,
+                "The action reached the browser"
+            );
+            eventually("the old tab to be closed", || {
+                count_method(&env.trace("alice"), "Target.closeTarget") >= 1
+            })
+            .await?;
+            close(&mut c).await?;
         }
     );
     case!(h, "A kept tab is closed after the idle limit", {

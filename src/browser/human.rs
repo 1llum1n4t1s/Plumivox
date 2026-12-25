@@ -37,7 +37,8 @@ fn pace_percent() -> u64 {
     }
 }
 
-fn scaled(duration: Duration) -> Duration {
+/// 待ちの縮尺を掛けた時間
+pub fn scaled(duration: Duration) -> Duration {
     duration * pace_percent() as u32 / 100
 }
 
@@ -47,14 +48,25 @@ pub fn pause(cancel: &CancelSignal, min_ms: u64, max_ms: u64) -> Result<()> {
     cancel.sleep(scaled(Duration::from_millis(ms)))
 }
 
-/// 要素の中のランダムな点。中央寄り（幅・高さの 20〜80%）に取る。小さすぎる要素は `fallback`（中心）のまま
-pub fn random_point(rect: &Rect, fallback: Point) -> Point {
-    if rect.w < 8.0 || rect.h < 8.0 {
+/// 要素の窓（`width`×`height`。0 は不明で切らない）の中の部分のランダムな点。中央寄り（幅・高さの 20〜80%）に取る。
+/// 小さすぎる要素は `fallback`（中心）のまま
+pub fn random_point(rect: &Rect, fallback: Point, width: u32, height: u32) -> Point {
+    let limit = |size: u32| {
+        if size == 0 {
+            f64::INFINITY
+        } else {
+            f64::from(size)
+        }
+    };
+    let (left, top) = (rect.x.max(0.0), rect.y.max(0.0));
+    let w = (rect.x + rect.w).min(limit(width)) - left;
+    let h = (rect.y + rect.h).min(limit(height)) - top;
+    if w < 8.0 || h < 8.0 {
         return fallback;
     }
     Point {
-        x: rect.x + rect.w * rand::random_range(0.2..0.8),
-        y: rect.y + rect.h * rand::random_range(0.2..0.8),
+        x: left + w * rand::random_range(0.2..0.8),
+        y: top + h * rand::random_range(0.2..0.8),
     }
 }
 
@@ -92,25 +104,33 @@ fn curve_point(start: Point, end: Point, bend: f64, t: f64) -> Point {
     }
 }
 
-/// マウスを `point` まで動かして、少し置いてから左クリックする
-pub fn click(page: &CdpPage, point: Point, cancel: &CancelSignal) -> Result<()> {
-    move_to(page, point, cancel)?;
-    pause(cancel, 60, 180)?;
-    page.click_at(point.x, point.y, cancel)
-}
-
 /// 本文を 1 文字（絵文字・結合文字の並びは 1 つ）ずつ入れる。文字ごとにランダムな間隔を置き、
 /// 合計は `TYPING_BUDGET` に収める。入力はフォーカス中の欄への `Input.insertText` で、
-/// サロゲートペア・改行・絵文字の並びを壊さない
-pub fn type_text(page: &CdpPage, text: &str, cancel: &CancelSignal) -> Result<()> {
+/// サロゲートペア・改行・絵文字の並びを壊さない。`enter_for_newline` が偽（`textarea` の欄）なら改行も文字として入れ、
+/// Enter キーを送らない（Enter が送信に割り当てられていても、入力の途中で投稿されないようにする）。
+/// `before_enter` は、Enter キーを送る直前に、そこまでに入れた本文を受け取る（かかった時間は入力の合計に数えない）
+pub fn type_text(
+    page: &CdpPage,
+    text: &str,
+    enter_for_newline: bool,
+    cancel: &CancelSignal,
+    before_enter: &mut dyn FnMut(&str) -> Result<()>,
+) -> Result<()> {
     let chunks = chunks(text);
-    let deadline = Instant::now() + scaled(TYPING_BUDGET);
+    let mut deadline = Instant::now() + scaled(TYPING_BUDGET);
+    let mut typed = 0usize;
     for (i, chunk) in chunks.iter().enumerate() {
-        if is_newline(chunk) {
+        if is_newline(chunk) && enter_for_newline {
+            let started = Instant::now();
+            before_enter(&text[..typed])?;
+            deadline += started.elapsed();
             page.press_enter(cancel)?;
+        } else if is_newline(chunk) {
+            page.insert_text("\n", cancel)?;
         } else {
             page.insert_text(chunk, cancel)?;
         }
+        typed += chunk.len();
         let left = chunks.len() - i - 1;
         if left > 0 {
             cancel.sleep(typing_delay(
@@ -181,7 +201,25 @@ fn is_extender(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{chunks, is_newline};
+    use super::{Point, Rect, chunks, is_newline, random_point};
+
+    #[test]
+    fn the_random_point_stays_inside_the_window_part_of_the_element() {
+        // 下半分が窓（高さ 800）の外、左側が窓の外の欄
+        let rect = Rect {
+            x: -100.0,
+            y: 700.0,
+            w: 200.0,
+            h: 400.0,
+        };
+        let fallback = Point { x: 1.0, y: 2.0 };
+        for _ in 0..200 {
+            let p = random_point(&rect, fallback, 1280, 800);
+            assert!((0.0..100.0).contains(&p.x), "{p:?}");
+            assert!((700.0..800.0).contains(&p.y), "{p:?}");
+        }
+        assert_eq!(random_point(&rect, fallback, 1280, 705), fallback);
+    }
 
     #[test]
     fn only_line_breaks_are_sent_as_enter() {

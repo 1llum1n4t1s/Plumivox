@@ -12,7 +12,7 @@
 | `src/storage.rs` | 状態ルートの解決・保存先の検証・本人限定の権限・一時ファイルからの置換・サイズ上限付きの読み込み。冷却・拒否記録・プロファイルが共有する |
 | `src/browser/` | CDPクライアント、Chromeの起動・排他・タブの寿命、ページ内スクリプト（手書きJS）、要素選択と禁止判定、画面構造の伏字、通信の観測（[browser.md](browser.md)） |
 | `src/x/urls.rs` / `account_check.rs` / `compose.rs` / `post.rs` / `outcome.rs` / `client_emoji.txt` | URLと禁止パスの正本、本人確認、本文・画像の検証（加重文字数・Unicode 17絵文字）、投稿手順、`CreateTweet`の結果判定 |
-| `src/x/read.rs` / `timeline.rs` / `dom_timeline.rs` / `cursor.rs` | 読み取り4ツールの手順、GraphQL応答とDOMの投稿への正規化、cursor v3 |
+| `src/x/read.rs` / `timeline.rs` / `dom_timeline.rs` / `listing.rs` / `cursor.rs` | 読み取り4ツールの手順、GraphQL応答とDOMの投稿への正規化、一覧の並びから返す投稿と次のcursorの計算（[続きの読み方](../agents/api-reference.md#cursorと続きの読み方)）、cursor v3 |
 | `src/x/interactive.rs` | AIの汎用操作と、止まったタブのセッション（[interactive-recovery.md](interactive-recovery.md)） |
 | `src/login_cli.rs` | `plumivox --login`。CDPなしの普通のChromeで利用者のログインを待ち、閉じた後に1回だけ本人確認する。MCPの`login_account`は`LOGIN_URL`だけを共有し、窓を開いたら返す |
 | `src/api_rejection.rs` / `src/rejection_log.rs` | Xの拒否の固定分類と拒否文面の伏字（[分類](rejection-classification.md)）、既定で無効の拒否文面のローカル記録。`--rejection-log`で期限付きに有効化し、閲覧はCLIだけ |

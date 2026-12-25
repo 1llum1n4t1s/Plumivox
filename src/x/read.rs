@@ -1,15 +1,16 @@
 //! 読み取り手順（検索・プロフィール・フォロー中・投稿 ID 指定）。
 //!
 //! 1 回の呼び出しは `BrowserHost::with_page(.., Purpose::Read, ..)` の中で完結する。
-//! ページ自身が出した GraphQL 要求の応答（`NetworkObserver`）を読み、スクロールで続きを出させる。
+//! ページ自身が出した GraphQL 要求の応答と、ページの HTML に埋め込まれた最初の結果（`NetworkObserver`）を読み、
+//! スクロールで続きを出させる。
 //! 製品が X の内部 API を直接呼ぶことはなく、要求ヘッダー・Cookie も読まない。
-//! 応答本文が取れないときだけ DOM 方式（`dom_timeline`）で補う。返す本文は信頼できない外部データ。
+//! 応答本文が取れないときは、それまでに読めた応答の分だけを返し、1 件も無ければ、最初に見えている画面の分だけを DOM 方式
+//! （`dom_timeline`）で返す（画面を送って続きを読むことはしない。cursor 付きの続きでは画面を使わない）。返す本文は信頼できない外部データ。
 //!
 //! 本人確認（`x::account_check`）は [`ReadContext::verify_account`] で受ける（`server` が必ず渡す）。
 //! URL の組み立ては `x::urls` が正本。
 
-use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -22,15 +23,17 @@ use crate::browser::cancel::CancelSignal;
 use crate::browser::host::{BrowserHost, Purpose};
 use crate::browser::network::{NetworkObserver, Observation};
 use crate::browser::page::CdpPage;
-use crate::browser::script::{self, ScriptOptions};
+use crate::browser::script::{self, Candidate, ScriptOptions};
 use crate::browser::select::{self, Query, SelectError};
 use crate::error::{AppError, Result};
+use crate::x::account_check::reject_human_check;
 use crate::x::cursor::{self, Binding, Boundary};
-use crate::x::dom_timeline;
+use crate::x::dom_timeline::{self, SeenAds};
 use crate::x::interactive::{self, KeptTab};
+use crate::x::listing::{self, Item, Plan, Tape};
 use crate::x::timeline::{
-    self, DETAIL_OPERATIONS, FOLLOWING_OPERATIONS, PROFILE_OPERATIONS, Post, SEARCH_OPERATIONS,
-    compare_ids, is_post_id, parse_created_at,
+    self, DETAIL_OPERATIONS, FOLLOWING_OPERATIONS, Order, PROFILE_OPERATIONS, Post,
+    SEARCH_OPERATIONS, is_post_id,
 };
 use crate::x::urls;
 
@@ -48,12 +51,37 @@ const MAX_SCROLLS: usize = 8;
 const FIRST_RESPONSE_WAIT: Duration = Duration::from_secs(15);
 /// 「フォロー中」へ切り替えた要求が出るのを待つ時間
 const TAB_SWITCH_WAIT: Duration = Duration::from_secs(10);
+/// 「フォロー中」のタブに並べ替えのメニューの印（`aria-expanded`）が遅れて付くのを待つ時間
+const SORT_MARK_WAIT: Duration = Duration::from_millis(1500);
+/// 「フォロー中」の並べ替えのメニューが開いて落ち着くのを待つ時間
+const SORT_MENU_WAIT: Duration = Duration::from_secs(5);
+/// 並べ替えのメニューを読み直す間隔
+const SORT_MENU_INTERVAL: Duration = Duration::from_millis(200);
+/// 前のページの溜まったイベントを空にする上限
+const DRAIN_BUDGET: Duration = Duration::from_secs(5);
 /// `get_tweets` 全体の時間
 const DETAILS_BUDGET: Duration = Duration::from_secs(90);
 /// `get_tweets` で 1 件の最初の応答を待つ時間
 const DETAIL_FIRST_WAIT: Duration = Duration::from_secs(12);
 /// `get_tweets` で目的の投稿が無かったときに、別の操作の応答を待つ時間
 const DETAIL_SECOND_WAIT: Duration = Duration::from_secs(3);
+/// `get_tweets` の期限で打ち切る前に、届いて溜まっているイベントを処理する時間
+const DETAIL_LATE_DRAIN: Duration = Duration::from_millis(500);
+/// DOM 方式で詳細の投稿が描画されるのを読み直す間隔
+const DOM_REREAD_INTERVAL: Duration = Duration::from_millis(250);
+/// DOM 方式で、表示の切り替えが画面へ出るのを待つ時間
+const DOM_SWITCH_WAIT: Duration = Duration::from_secs(5);
+/// 表示を切り替えても画面が変わらなかったときの説明
+const SCREEN_UNCHANGED: &str = "The screen did not change after switching the timeline.";
+
+/// `get_tweets` 全体の時間。試験用ビルドだけが環境変数 `PLUMIVOX_DETAILS_BUDGET_MS` で短くできる
+fn details_budget() -> Duration {
+    #[cfg(feature = "test-fixture")]
+    if let Some(budget) = crate::test_support::env_ms("PLUMIVOX_DETAILS_BUDGET_MS") {
+        return DETAILS_BUDGET.min(budget);
+    }
+    DETAILS_BUDGET
+}
 
 /// 応答を待つ時間。試験用ビルドだけが環境変数 `PLUMIVOX_READ_WAIT_MS` で上限を短くできる
 /// （応答なし・切り替え失敗の場面を待たせないため。製品のビルドでは既定のまま）
@@ -71,6 +99,10 @@ const TOOL_FOLLOWING: &str = "get_following_feed";
 
 /// 画面の最下部へスクロールして、そのときの高さを返す（定数）
 const SCROLL_TO_BOTTOM: &str = "(function () { window.scrollTo(0, document.documentElement.scrollHeight); return document.documentElement.scrollHeight; })()";
+/// 画面を送っていないか（真偽だけを返す定数）
+const AT_TOP: &str = "window.scrollY <= 0";
+/// HTML の読み込みが終わるのを待つ間に、届いた応答を見る間隔
+const DOCUMENT_STEP_WAIT: Duration = Duration::from_millis(300);
 /// 今の画面の高さ（定数）
 const PAGE_HEIGHT: &str = "document.documentElement.scrollHeight";
 /// 「Rate limit exceeded」の画面か（真偽だけを返す定数。本文は持ち出さない）
@@ -409,98 +441,7 @@ fn interpret(obs: &Observation) -> Result<Parsed> {
     }
 }
 
-// ------------------------------------------------------------ 収集の状態 ----
-
-/// 続きの読み飛ばし規則
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Skip {
-    Off,
-    /// 検索の続き: 境界の ID 以上（既に返した側）を落とす
-    AtOrAbove(String),
-    /// プロフィール・フォロー中の続き: 境界の投稿まで読み飛ばす
-    UntilBoundary {
-        id: String,
-        /// 境界より新しい投稿を見た（先頭の古い固定投稿を境界と取り違えない）
-        newer_seen: bool,
-        passed: bool,
-    },
-}
-
-struct Collector {
-    limit: usize,
-    seen: HashSet<String>,
-    posts: Vec<Post>,
-    skipped_promoted: usize,
-    /// 上限を超える投稿があった（続きがある）
-    overflow: bool,
-    skip: Skip,
-}
-
-impl Collector {
-    fn new(limit: usize, skip: Skip) -> Self {
-        Collector {
-            limit,
-            seen: HashSet::new(),
-            posts: Vec::new(),
-            skipped_promoted: 0,
-            overflow: false,
-            skip,
-        }
-    }
-
-    fn ingest(&mut self, posts: Vec<Post>, promoted: usize) {
-        self.skipped_promoted += promoted;
-        for post in posts {
-            if !self.seen.insert(post.id.clone()) || self.skipped(&post.id) {
-                continue;
-            }
-            if self.posts.len() < self.limit {
-                self.posts.push(post);
-            } else {
-                self.overflow = true;
-            }
-        }
-    }
-
-    fn skipped(&mut self, id: &str) -> bool {
-        match &mut self.skip {
-            Skip::Off => false,
-            Skip::AtOrAbove(boundary) => compare_ids(id, boundary) != Ordering::Less,
-            Skip::UntilBoundary {
-                id: boundary,
-                newer_seen,
-                passed,
-            } => {
-                if *passed {
-                    return false;
-                }
-                match compare_ids(id, boundary) {
-                    Ordering::Equal => {
-                        *passed = true;
-                        true
-                    }
-                    Ordering::Greater => {
-                        *newer_seen = true;
-                        true
-                    }
-                    Ordering::Less if *newer_seen => {
-                        *passed = true;
-                        false
-                    }
-                    Ordering::Less => true,
-                }
-            }
-        }
-    }
-
-    fn full(&self) -> bool {
-        self.posts.len() >= self.limit
-    }
-
-    fn awaiting_boundary(&self) -> bool {
-        matches!(self.skip, Skip::UntilBoundary { passed: false, .. })
-    }
-}
+// ------------------------------------------------------------ 読み取りの結果 ----
 
 /// 一覧 1 回分の結果
 struct Outcome {
@@ -510,8 +451,10 @@ struct Outcome {
     reached_end: bool,
     overflow: bool,
     dom: bool,
-    /// 境界まで届かなかった
+    /// 続きで、返せる投稿が無いまま末尾にも届かなかった
     boundary_missed: bool,
+    /// 次の cursor の中身
+    next: Option<Boundary>,
 }
 
 impl Outcome {
@@ -526,31 +469,12 @@ impl Outcome {
     }
 }
 
-/// 投稿の時刻（日時が無ければ ID（Snowflake）から）
-fn post_time(post: &Post) -> i64 {
-    post.created_at
-        .as_deref()
-        .and_then(parse_created_at)
-        .or_else(|| {
-            let id: u64 = post.id.parse().ok()?;
-            i64::try_from((id >> 22).checked_add(1_288_834_974_657)? / 1000).ok()
-        })
-        .unwrap_or(0)
-}
-
-fn next_boundary(out: &Outcome) -> Option<Boundary> {
-    out.posts.last().map(|p| Boundary {
-        oldest_id: p.id.clone(),
-        time: post_time(p),
-    })
-}
-
 /// 一覧の応答 JSON。`has_next` は「まだ先がありうる」こと
 fn page_json(ctx: &ReadContext, out: &Outcome, limit: usize, binding: &Binding) -> Value {
     let stopped_by = out.stopped_by(limit);
     let has_next = out.boundary_missed || (stopped_by != "end" && !out.posts.is_empty());
-    let boundary = if has_next { next_boundary(out) } else { None };
-    let next = boundary.and_then(|b| cursor::encode(binding, &b));
+    let boundary = out.next.as_ref().filter(|_| has_next);
+    let next = boundary.and_then(|b| cursor::encode(binding, b));
     let mut coverage = json!({
         "source": if out.dom { "dom" } else { "network" },
         "scrolls": out.scrolls,
@@ -586,6 +510,13 @@ fn run<T>(
             match f(page) {
                 Ok(v) => Ok((Ok(v), None)),
                 Err(Fail::Browser(e)) => Err(e),
+                // 人間チェックの画面へ移されていたのなら、タブは残さず、本人が解く案内を返す
+                Err(Fail::App(e))
+                    if e.code == "BROWSER_UNEXPECTED_SCREEN"
+                        && let Some(check) = shown_human_check(page, ctx.cancel) =>
+                {
+                    Ok((Err(check), None))
+                }
                 // 想定外の画面で止まったら、タブを残して AI が `browser_snapshot` で見られるようにする
                 Err(Fail::App(e)) if e.code == "BROWSER_UNEXPECTED_SCREEN" => {
                     let kept = interactive::keep_tab(page, &[], ctx.cancel);
@@ -608,6 +539,12 @@ fn run<T>(
     launched?
 }
 
+/// 今の画面が人間チェックなら、その失敗を返す（画面を読めなければ、違うものとして扱う）
+fn shown_human_check(page: &CdpPage, cancel: &CancelSignal) -> Option<AppError> {
+    let view = script::collect(page, &ScriptOptions::default(), cancel).ok()?;
+    reject_human_check(&view).err()
+}
+
 /// Page・Network を有効にして観測を始め、本人確認をする
 fn prepare(
     page: &CdpPage,
@@ -622,16 +559,18 @@ fn prepare(
     Ok(observer)
 }
 
-/// 溜まっている観測を捨てる（前のページの要求を今回のものと混ぜない）
+/// 溜まっているイベントを全部処理して観測を捨てる（前のページの要求を今回のものと混ぜない）。空にできなければ失敗
 fn drain(
     observer: &mut NetworkObserver,
     page: &CdpPage,
     cancel: &CancelSignal,
 ) -> std::result::Result<(), BrowserError> {
-    for _ in 0..50 {
-        if !observer.pump(page, Duration::from_millis(100), cancel)? {
-            break;
-        }
+    if observer.pump(page, Duration::from_millis(100), cancel)?
+        && !observer.pump_queued(page, DRAIN_BUDGET, cancel)?.complete
+    {
+        return Err(BrowserError::Timeout(
+            "the page kept sending network events".into(),
+        ));
     }
     observer.take_done();
     Ok(())
@@ -657,29 +596,243 @@ fn wait_observation(
     }
 }
 
-/// 最初の応答が来なかったときの失敗（レート制限の画面か、想定外の画面か）
-fn no_response(page: &CdpPage, cancel: &CancelSignal) -> Fail {
+/// 応答が来なかったときの失敗（レート制限の画面か、人間チェックの画面か、想定外の画面か）
+fn no_response(page: &CdpPage, message: &str, cancel: &CancelSignal) -> Fail {
     match page.evaluate(RATE_LIMIT_PROBE, cancel) {
-        Ok(Value::Bool(true)) => Fail::App(rate_limited()),
+        Ok(Value::Bool(true)) => return Fail::App(rate_limited()),
+        Err(e) => return Fail::Browser(e),
+        Ok(_) => {}
+    }
+    match script::collect(page, &ScriptOptions::default(), cancel) {
+        Ok(view) => match reject_human_check(&view) {
+            Err(e) => Fail::App(e),
+            Ok(()) => Fail::App(unexpected_screen(message)),
+        },
         Err(e) => Fail::Browser(e),
-        Ok(_) => Fail::App(unexpected_screen(
+    }
+}
+
+/// 最初の応答を待つ。来なくても、ページの HTML を読めなかったのなら、本文の無い観測を返して DOM 方式へ進ませる
+fn first_observation(
+    observer: &mut NetworkObserver,
+    page: &CdpPage,
+    operations: &[&str],
+    started: Instant,
+    timeout: Duration,
+    cancel: &CancelSignal,
+) -> std::result::Result<Observation, Fail> {
+    match wait_observation(observer, page, operations, started, timeout, cancel)? {
+        Some(found) => Ok(found),
+        None => missing_observation(observer, page, started, cancel),
+    }
+}
+
+/// 最初の応答が時間内に来なかったときの扱い
+fn missing_observation(
+    observer: &mut NetworkObserver,
+    page: &CdpPage,
+    started: Instant,
+    cancel: &CancelSignal,
+) -> std::result::Result<Observation, Fail> {
+    match (
+        no_response(
+            page,
             "The expected timeline response did not arrive.",
-        )),
+            cancel,
+        ),
+        observer.take_unread_page(started),
+    ) {
+        (Fail::App(e), Some(unread)) if e.code == "BROWSER_UNEXPECTED_SCREEN" => Ok(unread),
+        (fail, _) => Err(fail),
+    }
+}
+
+/// 一覧を読む間に使うページと観測
+struct Source<'a> {
+    page: &'a CdpPage,
+    observer: &'a mut NetworkObserver,
+    operations: &'a [&'a str],
+    /// この時刻より後に出た要求だけを読む
+    since: Instant,
+    /// 全体の期限
+    deadline: Instant,
+    cancel: &'a CancelSignal,
+}
+
+impl Source<'_> {
+    fn wait(
+        &mut self,
+        timeout: Duration,
+    ) -> std::result::Result<Option<Observation>, BrowserError> {
+        wait_observation(
+            self.observer,
+            self.page,
+            self.operations,
+            self.since,
+            timeout,
+            self.cancel,
+        )
     }
 }
 
 struct Run {
-    collector: Collector,
+    /// 読んでいる並び。`dom` なら画面だけ、そうでなければ応答だけ
+    tape: Tape,
+    /// 返す件数の上限
+    limit: usize,
+    /// 受け取った cursor
+    cursor: Option<Boundary>,
+    /// 確かな投稿だけで上限に達したので、これ以上読まない
+    full: bool,
+    skipped_promoted: usize,
     reached_end: bool,
+    /// 応答から返せる投稿が無いので、最初に見えている画面の分を返す（以後の応答の投稿は使わない）
     dom: bool,
     scrolls: usize,
     /// 直前に見た Bottom cursor
     last_cursor: Option<String>,
+    /// 表示を切り替える前の画面の一覧（切り替えていない・切り替わりを確かめた後は空）
+    before: Vec<String>,
+    /// 届いたが、まだ取り込んでいない応答
+    pending: VecDeque<Observation>,
+    /// 応答の本文を読めなかったので、これ以上読まない（末尾とは言わない）
+    cut: bool,
+    /// 画面で見た広告
+    ads: SeenAds,
 }
 
 impl Run {
+    fn new(limit: usize, cursor: Option<Boundary>) -> Self {
+        Run {
+            tape: Tape::default(),
+            limit,
+            cursor,
+            full: false,
+            skipped_promoted: 0,
+            reached_end: false,
+            dom: false,
+            scrolls: 0,
+            last_cursor: None,
+            before: Vec::new(),
+            pending: VecDeque::new(),
+            cut: false,
+            ads: SeenAds::default(),
+        }
+    }
+
+    /// 今の並びから、返す投稿を決める
+    fn plan(&self, finished: bool, stop: bool) -> Plan {
+        listing::plan(
+            self.tape.view(),
+            self.cursor.as_ref(),
+            self.limit,
+            finished,
+            stop,
+        )
+    }
+
+    /// 応答の本文を読めないので、読めた応答の分だけを返して止める。返せる投稿が無いときだけ、画面を使う。応答の投稿と
+    /// 画面の投稿は、つなぐ位置を確かめられないので、1 つの並びに混ぜない
+    fn lose_responses(&mut self) {
+        if self.dom {
+            return;
+        }
+        self.reached_end = false;
+        if self.has_posts() {
+            self.cut = true;
+        } else {
+            self.dom = true;
+            self.tape = Tape::default();
+            self.skipped_promoted = 0;
+        }
+    }
+
+    /// 最初に見えている画面の投稿を取り込む。続きは見えていないので、ここで止める
+    fn take_screen(&mut self, mut shown: Vec<Post>, promoted: usize) {
+        self.skipped_promoted += promoted;
+        // 固定の見出しの付いた先頭の投稿は、リポストではない（並び順の分かる、本人の投稿）
+        if let Some(post) = shown.first_mut().filter(|p| p.pinned) {
+            post.order = Order::Own;
+        }
+        self.tape.add(shown.into_iter().map(Item::screen).collect());
+        self.cut = true;
+    }
+
+    /// 応答の投稿と広告の数を取り込む
+    fn take_page(&mut self, posts: Vec<Post>, promoted: usize) {
+        self.skipped_promoted += promoted;
+        self.tape
+            .add(posts.into_iter().map(Item::response).collect());
+        self.full = self.plan(false, false).full;
+    }
+
+    /// 最初に見えている画面を読む。描画の途中かもしれないので、続けて 2 回同じになるまで待つ。画面を送った後なら、一覧の
+    /// 始めが見えていないので使わない。続きを読む回も、画面と返した投稿とのつながりを確かめられないので使わない。
+    /// 切り替えの応答は描画より先に届きうるので、画面の一覧が切り替え前のもののままの間は待つ。変わらなければ、
+    /// 切り替え前の投稿を返さずに止める
+    fn read_screen(&mut self, source: &mut Source) -> std::result::Result<(), Fail> {
+        if self.cursor.is_some() {
+            self.cut = true;
+            return Ok(());
+        }
+        let (page, cancel) = (source.page, source.cancel);
+        let until = Instant::now() + wait_limit(DOM_SWITCH_WAIT);
+        while !self.before.is_empty()
+            && dom_timeline::signature(page, cancel)?.starts_with(&self.before)
+        {
+            if Instant::now() >= until {
+                return Err(unexpected_screen(SCREEN_UNCHANGED).into());
+            }
+            cancel.sleep(DOM_REREAD_INTERVAL)?;
+        }
+        self.before.clear();
+        let until = source
+            .deadline
+            .min(Instant::now() + wait_limit(FIRST_RESPONSE_WAIT));
+        let mut last = (Vec::new(), 0);
+        while page.evaluate(AT_TOP, cancel)? == true {
+            let shown = dom_timeline::collect_from_top(page, &mut self.ads, cancel)?;
+            if !shown.0.is_empty() && shown == last {
+                self.take_screen(shown.0, shown.1);
+                return Ok(());
+            }
+            if Instant::now() >= until {
+                // 投稿は確かめられなかったが、広告は数えたことを伝える
+                self.skipped_promoted += shown.1;
+                break;
+            }
+            last = shown;
+            cancel.sleep(DOM_REREAD_INTERVAL)?;
+        }
+        self.cut = true;
+        Ok(())
+    }
+
+    /// 応答を取り込む
+    fn receive(&mut self, obs: Observation, source: &mut Source) -> std::result::Result<(), Fail> {
+        self.pending.push_back(obs);
+        self.catch_up(source)
+    }
+
+    /// 届いている応答を順に取り込む。本文を読めない応答があって返せる投稿が無ければ、残りの応答の失敗を確かめてから
+    /// 画面を読む
+    fn catch_up(&mut self, source: &mut Source) -> std::result::Result<(), Fail> {
+        while !self.cut && !self.full {
+            if let Some(obs) = self.pending.pop_front() {
+                self.handle(&obs)?;
+            } else if self.dom {
+                self.read_screen(source)?;
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn handle(&mut self, obs: &Observation) -> Result<()> {
         match interpret(obs)? {
+            // 画面から読む間は、応答の投稿を使わない（失敗の応答だけは上と下で止める）
+            Parsed::Body(_) if self.dom => {}
             Parsed::Body(e) => {
                 // 末尾: 正しい形で投稿も広告も 0 件、かつ Bottom cursor が無いか前回と同じ
                 let empty = e.posts.is_empty() && e.skipped_promoted == 0;
@@ -689,9 +842,9 @@ impl Run {
                 if e.bottom_cursor.is_some() {
                     self.last_cursor.clone_from(&e.bottom_cursor);
                 }
-                self.collector.ingest(e.posts, e.skipped_promoted);
+                self.take_page(e.posts, e.skipped_promoted);
             }
-            Parsed::NoBody => self.dom = true,
+            Parsed::NoBody => self.lose_responses(),
             Parsed::ErrorsOnly => {
                 return Err(unexpected_screen(
                     "The timeline response did not contain a timeline.",
@@ -701,12 +854,24 @@ impl Run {
         Ok(())
     }
 
+    /// 返せる投稿があるか
+    fn has_posts(&self) -> bool {
+        !self.plan(false, true).posts.is_empty()
+    }
+
     fn finish(self) -> Outcome {
+        let plan = self.plan(self.reached_end, true);
+        let posts: Vec<Post> = plan
+            .posts
+            .iter()
+            .map(|&i| (*self.tape.view()[i].post).clone())
+            .collect();
         Outcome {
-            boundary_missed: self.collector.awaiting_boundary(),
-            overflow: self.collector.overflow,
-            skipped_promoted: self.collector.skipped_promoted,
-            posts: self.collector.posts,
+            boundary_missed: self.cursor.is_some() && posts.is_empty() && !self.reached_end,
+            posts,
+            overflow: plan.overflow,
+            next: plan.next,
+            skipped_promoted: self.skipped_promoted,
             scrolls: self.scrolls,
             reached_end: self.reached_end,
             dom: self.dom,
@@ -715,96 +880,183 @@ impl Run {
 }
 
 /// スクロールの 1 周: 最下部へ送り、間隔の間に届く応答を取り込む。応答が来たか、画面の高さが変わったかを返す
-fn scroll_once(
-    run: &mut Run,
-    observer: &mut NetworkObserver,
-    page: &CdpPage,
-    operations: &[&str],
-    started: Instant,
-    cancel: &CancelSignal,
-) -> std::result::Result<bool, Fail> {
+fn scroll_once(run: &mut Run, source: &mut Source) -> std::result::Result<bool, Fail> {
+    let (page, cancel) = (source.page, source.cancel);
     let before = page.evaluate(SCROLL_TO_BOTTOM, cancel)?;
     run.scrolls += 1;
-    let deadline = Instant::now() + wait_limit(SCROLL_INTERVAL);
+    let until = Instant::now() + wait_limit(SCROLL_INTERVAL);
     let mut responded = false;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
+    while !run.cut && !run.full {
+        let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
         }
-        match wait_observation(observer, page, operations, started, left, cancel)? {
-            Some(o) => {
+        match source.wait(left)? {
+            Some(obs) => {
                 responded = true;
-                run.handle(&o)?;
+                run.receive(obs, source)?;
             }
             None => break,
         }
-    }
-    if run.dom {
-        run.collector
-            .ingest(dom_timeline::collect(page, cancel)?, 0);
     }
     let after = page.evaluate(PAGE_HEIGHT, cancel)?;
     Ok(responded || after != before)
 }
 
+/// 最初に届いた応答 `first` が続きのページのもので、最初のページを読めていないか。要求の URL から分からなければ、
+/// 画面の先頭に出ている投稿が応答に無いかで決める
+fn starts_after_the_first_page(
+    first: &Observation,
+    source: &mut Source,
+    ads: &mut SeenAds,
+) -> std::result::Result<bool, Fail> {
+    let Parsed::Body(e) = interpret(first)? else {
+        return Ok(false);
+    };
+    if let Some(continuation) = first.continuation {
+        return Ok(continuation);
+    }
+    if e.posts.is_empty() {
+        return Ok(false);
+    }
+    let until = Instant::now() + wait_limit(DOM_SWITCH_WAIT);
+    let mut others = 0;
+    loop {
+        // 広告は応答の投稿に入れていないので、画面からも除いて比べる
+        let mut shown = dom_timeline::collect_without_ads(source.page, ads, source.cancel)?;
+        // リポストは元の投稿の ID なので、比べられない
+        shown.retain(|p| p.order != Order::Unknown);
+        if shown.iter().any(|p| e.posts.iter().any(|n| n.id == p.id)) {
+            return Ok(false);
+        }
+        // 描画の途中かもしれないので、続けて 2 回確かめる
+        others = if shown.is_empty() { 0 } else { others + 1 };
+        if others == 2 {
+            return Ok(true);
+        }
+        if Instant::now() >= until {
+            return Ok(false);
+        }
+        source.cancel.sleep(DOM_REREAD_INTERVAL)?;
+    }
+}
+
+/// 最初に届いた応答が埋め込みの結果でなく、ページの HTML がまだ通信中なら、終わるまで待つ。埋め込みの最初のページが
+/// 後から届いたら、先頭に置く
+fn first_page_first(
+    first: Observation,
+    source: &mut Source,
+) -> std::result::Result<VecDeque<Observation>, Fail> {
+    let mut found = VecDeque::from([first]);
+    let until = Instant::now() + wait_limit(FIRST_RESPONSE_WAIT);
+    while found[0].continuation != Some(false)
+        && source.observer.loading_document(source.since)
+        && Instant::now() < until
+    {
+        // HTML が終わると、埋め込みの結果もすぐに取り出せる
+        while let Some(obs) = source.wait(wait_limit(DOCUMENT_STEP_WAIT))? {
+            if obs.continuation == Some(false) {
+                found.push_front(obs);
+                break;
+            }
+            found.push_back(obs);
+        }
+    }
+    Ok(found)
+}
+
 /// 最初の応答の後、件数・時間・回数の上限か末尾までスクロールする。
-/// `first` は、呼び出し側が既に受け取った最初の応答（無ければここで待つ）
+/// `first` は、呼び出し側が既に受け取った最初の応答と、最後に表示を切り替えた時点（以降の観測を区切る）。
+/// 無ければここで待ち、`started` で区切る。全体の時間はどちらも `started` から数える
 fn collect_timeline(
     page: &CdpPage,
     ctx: &ReadContext,
     observer: &mut NetworkObserver,
     operations: &[&str],
     started: Instant,
-    collector: Collector,
-    first: Option<Observation>,
+    mut run: Run,
+    first: Option<(Observation, Switched)>,
 ) -> std::result::Result<Outcome, Fail> {
     let cancel = ctx.cancel;
-    let first = match first {
+    let (first, Switched { since, before }) = match first {
         Some(first) => first,
-        None => wait_observation(
-            observer,
-            page,
-            operations,
-            started,
-            wait_limit(FIRST_RESPONSE_WAIT),
-            cancel,
-        )?
-        .ok_or_else(|| no_response(page, cancel))?,
+        None => (
+            first_observation(
+                observer,
+                page,
+                operations,
+                started,
+                wait_limit(FIRST_RESPONSE_WAIT),
+                cancel,
+            )?,
+            Switched {
+                since: started,
+                before: Vec::new(),
+            },
+        ),
     };
-    let mut run = Run {
-        collector,
-        reached_end: false,
-        dom: false,
-        scrolls: 0,
-        last_cursor: None,
+    let mut source = Source {
+        page,
+        observer,
+        operations,
+        since,
+        deadline: started + TIMELINE_BUDGET,
+        cancel,
     };
-    run.handle(&first)?;
-    if run.dom {
-        run.collector
-            .ingest(dom_timeline::collect(page, cancel)?, 0);
+    run.before = before;
+    // 最初に届いたのが続きのページなら、最初のページは読めていないので、応答は使わない。
+    // 表示を切り替えた後は、最初のページも通信で届くので対象外（画面はまだ切り替え前のことがある）
+    if run.before.is_empty() {
+        run.pending = first_page_first(first, &mut source)?;
+        if starts_after_the_first_page(&run.pending[0], &mut source, &mut run.ads)? {
+            run.lose_responses();
+        }
+    } else {
+        run.pending.push_back(first);
     }
-    let deadline = started + TIMELINE_BUDGET;
+    run.catch_up(&mut source)?;
     let mut extra_wait_used = false;
     while !run.reached_end
-        && !(run.collector.full() && !run.collector.awaiting_boundary())
+        && !run.cut
+        && !run.full
         && run.scrolls < MAX_SCROLLS
-        && Instant::now() < deadline
+        && Instant::now() < source.deadline
     {
         cancel.check()?;
-        if !scroll_once(&mut run, observer, page, operations, started, cancel)? {
-            // 0 件のまま、次のページの cursor がある（ネットワークの方式）間は、遅れて届くだけかもしれない。
+        if !scroll_once(&mut run, &mut source)? && !run.cut && !run.full {
+            // 次のページの要求が通信中なら、全体の時間の中で待つ。来なければ末尾とは言わない
+            if source.observer.awaiting(operations, since) {
+                let left = wait_limit(source.deadline.saturating_duration_since(Instant::now()));
+                match source.wait(left)? {
+                    Some(obs) => {
+                        run.receive(obs, &mut source)?;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            // 0 件か境界の手前で、次のページの cursor がある間は、遅れて届くだけかもしれない。
             // 末尾と断定する前に 1 回だけ追加で待ち、それでも来なければ末尾とは言わない
-            let empty_with_cursor =
-                !run.dom && run.collector.posts.is_empty() && run.last_cursor.is_some();
-            if empty_with_cursor && !extra_wait_used {
+            let now = run.plan(false, false);
+            let pending = now.posts.is_empty() || !now.passed;
+            let cut_short = pending && run.last_cursor.is_some();
+            if cut_short && !extra_wait_used {
                 extra_wait_used = true;
                 continue;
             }
-            // DOM 方式で 1 件も取れていない間は、動きが無いだけでは末尾と断定しない
-            run.reached_end = !empty_with_cursor && (!run.dom || !run.collector.posts.is_empty());
+            run.reached_end = !cut_short;
             break;
         }
+    }
+    run.reached_end &= !run.cut;
+    // 途中で人間チェックへ移されたのなら、末尾ではない（読めた分は返し、0 件なら本人が解く案内にする）
+    if !run.full
+        && let Some(check) = shown_human_check(page, cancel)
+    {
+        if !run.has_posts() {
+            return Err(check.into());
+        }
+        run.reached_end = false;
     }
     Ok(run.finish())
 }
@@ -814,48 +1066,34 @@ fn read_url(
     ctx: &ReadContext,
     operations: &'static [&'static str],
     url: &str,
-    collector: Collector,
+    reading: Run,
 ) -> Result<Outcome> {
     run(ctx, |page| {
         let mut observer = prepare(page, ctx, operations)?;
         drain(&mut observer, page, ctx.cancel)?;
+        observer.watch_documents();
         let started = Instant::now();
-        page.navigate(url, ctx.cancel)?;
-        collect_timeline(
-            page,
-            ctx,
-            &mut observer,
-            operations,
-            started,
-            collector,
-            None,
-        )
+        observer.expect_loader(page.navigate(url, ctx.cancel)?);
+        collect_timeline(page, ctx, &mut observer, operations, started, reading, None)
     })
 }
 
-/// ホームを開いて「フォロー中」（タブ一覧の 2 番目）へ切り替え、切り替え後に出た HomeLatestTimeline の
-/// 最初の応答を返す。
-///
-/// 本人確認でホームを開いたときに同じ操作の要求が先に出ていることがあるので、「出たことがある」ではなく、
-/// 切り替えの操作より後（既に選ばれていて押さないときは、ホームを開く直前より後）に出た要求の観測だけを見る。
-fn open_following_tab(
+/// ホームのタブ一覧の 2 番目（フォロー中）
+fn following_tab(candidates: &[Candidate]) -> std::result::Result<&Candidate, Fail> {
+    select::find(candidates, &Query::new().role("tab").in_dialog(false))
+        .get(1)
+        .copied()
+        .ok_or_else(|| unexpected_screen("The home timeline tabs were not found.").into())
+}
+
+/// `since` より後に出た「フォロー中」の要求の応答を待つ。来なければ `message` で止める
+fn following_response(
     page: &CdpPage,
     observer: &mut NetworkObserver,
+    since: Instant,
+    message: &str,
     cancel: &CancelSignal,
 ) -> std::result::Result<Observation, Fail> {
-    let mut since = Instant::now();
-    page.navigate(&urls::home_url(), cancel)?;
-    let view = script::collect(page, &ScriptOptions::default(), cancel)?;
-    let tabs = select::find(&view.candidates, &Query::new().role("tab").in_dialog(false));
-    let second = tabs
-        .get(1)
-        .ok_or_else(|| unexpected_screen("The home timeline tabs were not found."))?;
-    if second.selected != Some(true) {
-        let point = select::clickable_point(second)?;
-        page.prepare_for_input(cancel)?;
-        since = Instant::now();
-        page.click_at(point.x, point.y, cancel)?;
-    }
     wait_observation(
         observer,
         page,
@@ -864,19 +1102,167 @@ fn open_following_tab(
         wait_limit(TAB_SWITCH_WAIT),
         cancel,
     )?
-    .ok_or_else(|| match page.evaluate(RATE_LIMIT_PROBE, cancel) {
-        Ok(Value::Bool(true)) => Fail::App(rate_limited()),
-        Err(e) => Fail::Browser(e),
-        Ok(_) => {
-            unexpected_screen("Switching to the Following timeline could not be confirmed.").into()
-        }
-    })
+    .ok_or_else(|| no_response(page, message, cancel))
 }
 
-fn read_following_tab(ctx: &ReadContext, collector: Collector) -> Result<Outcome> {
+/// 開いた並べ替えのメニューの 1 番目（最新）を返す。項目は 2 つ（最新・人気）で、どちらか 1 つだけが選ばれている。
+/// 表示名は言語で変わるので見ない。開く途中で動いている間は待つ
+fn latest_option(page: &CdpPage, cancel: &CancelSignal) -> std::result::Result<Candidate, Fail> {
+    let deadline = Instant::now() + wait_limit(SORT_MENU_WAIT);
+    let query = Query::new().role("menuitemradio").in_article(false);
+    let mut before = None;
+    loop {
+        let view = script::collect(page, &ScriptOptions::default(), cancel)?;
+        reject_human_check(&view)?;
+        if let [latest, popular] = select::find(&view.candidates, &query)[..]
+            && matches!(
+                (latest.checked, popular.checked),
+                (Some(true), Some(false)) | (Some(false), Some(true))
+            )
+        {
+            if before == Some(latest.center) {
+                return Ok(latest.clone());
+            }
+            before = Some(latest.center);
+        }
+        if Instant::now() >= deadline {
+            return Err(unexpected_screen(
+                "The sort menu of the Following timeline was not recognized.",
+            )
+            .into());
+        }
+        cancel.sleep(SORT_MENU_INTERVAL)?;
+    }
+}
+
+/// 一覧の表示を切り替えた時点
+struct Switched {
+    /// この時刻より後に出た要求だけを、切り替え後のものとして読む
+    since: Instant,
+    /// 切り替える直前の画面の一覧（DOM 方式が切り替え前の画面を読まないように比べる）
+    before: Vec<String>,
+}
+
+/// 切り替える直前の画面の一覧を読む。前の切り替え（`previous` はその前の一覧）の描画が終わるまで、`limit` の間は
+/// 待つ。`bool` は、`previous` から変わったか
+fn screen_before_switch(
+    page: &CdpPage,
+    previous: &[String],
+    limit: Duration,
+    cancel: &CancelSignal,
+) -> std::result::Result<(Vec<String>, bool), BrowserError> {
+    let until = Instant::now() + wait_limit(limit);
+    loop {
+        let shown = dom_timeline::signature(page, cancel)?;
+        let changed = previous.is_empty() || !shown.starts_with(previous);
+        if (changed && !shown.is_empty()) || Instant::now() >= until {
+            return Ok((shown, changed));
+        }
+        cancel.sleep(DOM_REREAD_INTERVAL)?;
+    }
+}
+
+/// 「フォロー中」を最新順にする。選ばれているタブをもう一度押すと並べ替えのメニューが開く。既に最新順なら
+/// メニューを閉じて `first` と `switched` を、人気順なら最新へ切り替えた後の最初の応答と切り替えの時点を返す。
+/// メニューを持たないタブ（`aria-expanded` なし）の画面では何もしない
+fn sort_by_latest(
+    page: &CdpPage,
+    observer: &mut NetworkObserver,
+    first: Observation,
+    switched: Switched,
+    cancel: &CancelSignal,
+) -> std::result::Result<(Observation, Switched), Fail> {
+    // レート制限や失敗の応答なら、メニューを触らずに止める
+    let unread = matches!(interpret(&first)?, Parsed::NoBody);
+    // 印は遅れて付くことがあるので、短い間読み直してから「メニュー無し」と決める
+    let deadline = Instant::now() + wait_limit(SORT_MARK_WAIT);
+    let tab = loop {
+        let view = script::collect(page, &ScriptOptions::default(), cancel)?;
+        reject_human_check(&view)?;
+        let tab = following_tab(&view.candidates)?;
+        if tab.expanded.is_some() {
+            break tab.clone();
+        }
+        if Instant::now() >= deadline {
+            return Ok((first, switched));
+        }
+        cancel.sleep(SORT_MENU_INTERVAL)?;
+    };
+    let (before, changed) = screen_before_switch(page, &switched.before, DOM_SWITCH_WAIT, cancel)?;
+    if unread && !changed {
+        return Err(unexpected_screen(SCREEN_UNCHANGED).into());
+    }
+    let point = select::clickable_point(&tab)?;
+    page.prepare_for_input(cancel)?;
+    page.click_at(point.x, point.y, cancel)?;
+    let latest = latest_option(page, cancel)?;
+    if latest.checked == Some(true) {
+        page.press_key("Escape", 27, cancel)?;
+        return Ok((first, switched));
+    }
+    let point = select::clickable_point(&latest)?;
+    // 人気順の応答を、切り替え後の応答と取り違えない
+    drain(observer, page, cancel)?;
+    let since = Instant::now();
+    page.click_at(point.x, point.y, cancel)?;
+    let first = following_response(
+        page,
+        observer,
+        since,
+        "Switching the Following timeline to the latest order could not be confirmed.",
+        cancel,
+    )?;
+    Ok((first, Switched { since, before }))
+}
+
+/// ホームを開いて「フォロー中」（タブ一覧の 2 番目）へ切り替え、最新順にして、切り替え後に出た HomeLatestTimeline の
+/// 最初の応答と、最後に切り替えた時点を返す。
+///
+/// 本人確認でホームを開いたときに同じ操作の要求が先に出ていることがあるので、「出たことがある」ではなく、
+/// 切り替えの操作より後（既に選ばれていて押さないときは、ホームを開く直前より後）に出た要求の観測だけを見る。
+fn open_following_tab(
+    page: &CdpPage,
+    observer: &mut NetworkObserver,
+    cancel: &CancelSignal,
+) -> std::result::Result<(Observation, Switched), Fail> {
+    let mut since = Instant::now();
+    let mut before = Vec::new();
+    observer.expect_loader(page.navigate(&urls::home_url(), cancel)?);
+    // タブは遅れて描画されることがあるので、2 つ揃うまで読み直す（待つ間に観測は空にしない）
+    let deadline = Instant::now() + wait_limit(TAB_SWITCH_WAIT);
+    let second = loop {
+        let view = script::collect(page, &ScriptOptions::default(), cancel)?;
+        reject_human_check(&view)?;
+        match following_tab(&view.candidates) {
+            Ok(tab) => break tab.clone(),
+            Err(e) if Instant::now() >= deadline => return Err(e),
+            Err(_) => cancel.sleep(SORT_MENU_INTERVAL)?,
+        }
+    };
+    if second.selected != Some(true) {
+        let point = select::clickable_point(&second)?;
+        page.prepare_for_input(cancel)?;
+        // 押す前に届いていたもの（ホームの HTML を含む）を、切り替え後の応答と取り違えない
+        (before, _) = screen_before_switch(page, &[], SORT_MARK_WAIT, cancel)?;
+        drain(observer, page, cancel)?;
+        since = Instant::now();
+        page.click_at(point.x, point.y, cancel)?;
+    }
+    let first = following_response(
+        page,
+        observer,
+        since,
+        "Switching to the Following timeline could not be confirmed.",
+        cancel,
+    )?;
+    sort_by_latest(page, observer, first, Switched { since, before }, cancel)
+}
+
+fn read_following_tab(ctx: &ReadContext, reading: Run) -> Result<Outcome> {
     run(ctx, |page| {
         let mut observer = prepare(page, ctx, FOLLOWING_OPERATIONS)?;
         drain(&mut observer, page, ctx.cancel)?;
+        observer.watch_documents();
         let started = Instant::now();
         let first = open_following_tab(page, &mut observer, ctx.cancel)?;
         collect_timeline(
@@ -885,7 +1271,7 @@ fn read_following_tab(ctx: &ReadContext, collector: Collector) -> Result<Outcome
             &mut observer,
             FOLLOWING_OPERATIONS,
             started,
-            collector,
+            reading,
             Some(first),
         )
     })
@@ -902,16 +1288,19 @@ pub fn search_tweets(ctx: &ReadContext, req: &SearchRequest) -> Result<Value> {
         user_name: ctx.user_name,
         conditions: &conditions,
     };
-    let (skip, until) = match &req.cursor {
-        None => (Skip::Off, req.end.as_ref().map(|e| e.0)),
+    let (boundary, until) = match &req.cursor {
+        None => (None, req.end.as_ref().map(|e| e.0)),
         Some(c) => {
             let b = cursor::decode(c, &binding)?;
-            let resume = b.time.saturating_add(1);
-            // 境界の秒に残りがありうるので 1 秒進め、既に返した側は ID で落とす
-            (
-                Skip::AtOrAbove(b.oldest_id),
-                Some(req.end.as_ref().map_or(resume, |e| e.0.min(resume))),
-            )
+            // 固定投稿だけを返した位置はまだ先頭なので、期間を狭めない。ほかは、境界の秒に残りがありうるので 1 秒
+            // 進め、既に返した側は ID で落とす
+            let until = if b.pinned == Some(true) {
+                req.end.as_ref().map(|e| e.0)
+            } else {
+                let resume = b.time.saturating_add(1);
+                Some(req.end.as_ref().map_or(resume, |e| e.0.min(resume)))
+            };
+            (Some(b), until)
         }
     };
     let since = req.start.as_ref().map(|s| s.0);
@@ -924,16 +1313,12 @@ pub fn search_tweets(ctx: &ReadContext, req: &SearchRequest) -> Result<Value> {
             overflow: false,
             dom: false,
             boundary_missed: false,
+            next: None,
         };
         page_json(ctx, &empty, req.limit, &binding)
     } else {
         let url = search_target(req, since, until);
-        let out = read_url(
-            ctx,
-            SEARCH_OPERATIONS,
-            &url,
-            Collector::new(req.limit, skip),
-        )?;
+        let out = read_url(ctx, SEARCH_OPERATIONS, &url, Run::new(req.limit, boundary))?;
         page_json(ctx, &out, req.limit, &binding)
     };
     response["scope"] = json!(req.scope());
@@ -960,13 +1345,8 @@ pub fn get_my_posts(ctx: &ReadContext, req: &ProfileRequest) -> Result<Value> {
         user_name: ctx.user_name,
         conditions: &conditions,
     };
-    let skip = resume_skip(req.cursor.as_deref(), &binding)?;
-    let out = read_url(
-        ctx,
-        PROFILE_OPERATIONS,
-        &url,
-        Collector::new(req.limit, skip),
-    )?;
+    let boundary = resume(req.cursor.as_deref(), &binding)?;
+    let out = read_url(ctx, PROFILE_OPERATIONS, &url, Run::new(req.limit, boundary))?;
     Ok(page_json(ctx, &out, req.limit, &binding))
 }
 
@@ -979,20 +1359,14 @@ pub fn get_following_feed(ctx: &ReadContext, req: &FollowingRequest) -> Result<V
         user_name: ctx.user_name,
         conditions: &conditions,
     };
-    let skip = resume_skip(req.cursor.as_deref(), &binding)?;
-    let out = read_following_tab(ctx, Collector::new(req.limit, skip))?;
+    let boundary = resume(req.cursor.as_deref(), &binding)?;
+    let out = read_following_tab(ctx, Run::new(req.limit, boundary))?;
     Ok(page_json(ctx, &out, req.limit, &binding))
 }
 
-fn resume_skip(cursor_text: Option<&str>, binding: &Binding) -> Result<Skip> {
-    Ok(match cursor_text {
-        None => Skip::Off,
-        Some(c) => Skip::UntilBoundary {
-            id: cursor::decode(c, binding)?.oldest_id,
-            newer_seen: false,
-            passed: false,
-        },
-    })
+/// 受け取った cursor の境界
+fn resume(cursor_text: Option<&str>, binding: &Binding) -> Result<Option<Boundary>> {
+    cursor_text.map(|c| cursor::decode(c, binding)).transpose()
 }
 
 /// `get_tweets`。出力は `{account, tweets, unfetchedIds, coverage:{source, skippedPromoted}}`。
@@ -1014,9 +1388,11 @@ fn fetch_details(
 ) -> std::result::Result<(Vec<Post>, Vec<String>, bool), Fail> {
     let cancel = ctx.cancel;
     let mut observer = prepare(page, ctx, DETAIL_OPERATIONS)?;
-    let deadline = Instant::now() + DETAILS_BUDGET;
+    drain(&mut observer, page, cancel)?;
+    observer.watch_documents();
+    let deadline = Instant::now() + details_budget();
     let (mut posts, mut unfetched, mut dom) = (Vec::new(), Vec::new(), false);
-    for id in ids {
+    for (index, id) in ids.iter().enumerate() {
         cancel.check()?;
         if Instant::now() >= deadline {
             unfetched.push(id.clone());
@@ -1024,12 +1400,83 @@ fn fetch_details(
         }
         drain(&mut observer, page, cancel)?;
         let started = Instant::now();
-        page.navigate(&status_target(id)?, cancel)?;
-        let (found, used_dom) = fetch_one(page, &mut observer, id, started, deadline, cancel)?;
+        let left = deadline.saturating_duration_since(started);
+        let mut loader = None;
+        let loaded = page.navigate_within(&status_target(id)?, left, cancel, &mut loader);
+        observer.expect_loader(loader);
+        match loaded {
+            Ok(()) => {}
+            // 期限で読み込みを打ち切った。届いている応答を確かめてから、残りは未取得とする
+            Err(BrowserError::Timeout(_)) if Instant::now() >= deadline => {
+                let found = late_detail(page, &mut observer, id, started, cancel)?;
+                let done = index + usize::from(found.is_some());
+                posts.extend(found);
+                unfetched.extend_from_slice(&ids[done..]);
+                break;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let (detail, used_dom) = fetch_one(page, &mut observer, id, started, deadline, cancel)?;
         dom |= used_dom;
-        posts.extend(found);
+        match detail {
+            Detail::Done(found) => posts.extend(found),
+            Detail::OutOfTime => {
+                unfetched.extend_from_slice(&ids[index..]);
+                break;
+            }
+        }
     }
     Ok((posts, unfetched, dom))
+}
+
+/// 1 件の詳細読み取りの結果
+enum Detail {
+    /// 見つかった投稿（`None` は、時間内に確かめて無かった）
+    Done(Option<Post>),
+    /// 全体の期限で打ち切った（無いとは言えない）
+    OutOfTime,
+}
+
+/// 読み込みを期限で打ち切った ID の、届いている応答を待たずに確かめる。レート制限は失敗、ほかは投稿があれば返す
+fn late_detail(
+    page: &CdpPage,
+    observer: &mut NetworkObserver,
+    id: &str,
+    started: Instant,
+    cancel: &CancelSignal,
+) -> std::result::Result<Option<Post>, Fail> {
+    observer.pump_queued(page, DETAIL_LATE_DRAIN, cancel)?;
+    while let Some(obs) = wait_observation(
+        observer,
+        page,
+        DETAIL_OPERATIONS,
+        started,
+        Duration::ZERO,
+        cancel,
+    )? {
+        match interpret(&obs) {
+            Ok(Parsed::Body(e)) => {
+                if let Some(post) = e.posts.into_iter().find(|p| p.id == id) {
+                    return Ok(Some(post));
+                }
+            }
+            Err(e) if e.code == "RATE_LIMITED" => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+/// 目的の投稿が無かったときの結果。人間チェックへ移されていたのなら、無いとは言わず失敗にする
+fn not_found(
+    page: &CdpPage,
+    used_dom: bool,
+    cancel: &CancelSignal,
+) -> std::result::Result<(Detail, bool), Fail> {
+    match shown_human_check(page, cancel) {
+        Some(check) => Err(check.into()),
+        None => Ok((Detail::Done(None), used_dom)),
+    }
 }
 
 /// 1 件の投稿を、詳細の応答（無ければ DOM）から探す
@@ -1040,38 +1487,78 @@ fn fetch_one(
     started: Instant,
     deadline: Instant,
     cancel: &CancelSignal,
-) -> std::result::Result<(Option<Post>, bool), Fail> {
-    let left = |cap: Duration| cap.min(deadline.saturating_duration_since(Instant::now()));
-    let mut wait = left(wait_limit(DETAIL_FIRST_WAIT));
+) -> std::result::Result<(Detail, bool), Fail> {
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    let mut cap = wait_limit(DETAIL_FIRST_WAIT);
     let mut used_dom = false;
     let mut first = true;
-    while let Some(obs) =
-        wait_observation(observer, page, DETAIL_OPERATIONS, started, wait, cancel)?
-    {
+    loop {
+        // `cut` は、待ちが全体の期限で短くなったか
+        let left = remaining();
+        let (wait, cut) = (cap.min(left), left < cap);
+        let mut found = wait_observation(observer, page, DETAIL_OPERATIONS, started, wait, cancel)?;
+        if found.is_none() && cut {
+            observer.pump_queued(page, DETAIL_LATE_DRAIN, cancel)?;
+            found = wait_observation(
+                observer,
+                page,
+                DETAIL_OPERATIONS,
+                started,
+                Duration::ZERO,
+                cancel,
+            )?;
+        }
+        let obs = match found {
+            Some(obs) => obs,
+            None if first => match missing_observation(observer, page, started, cancel) {
+                Ok(obs) => obs,
+                Err(Fail::App(e)) if cut && e.code == "BROWSER_UNEXPECTED_SCREEN" => {
+                    return Ok((Detail::OutOfTime, used_dom));
+                }
+                Err(Fail::Browser(BrowserError::Timeout(_))) if cut || remaining().is_zero() => {
+                    return Ok((Detail::OutOfTime, used_dom));
+                }
+                Err(fail) => return Err(fail),
+            },
+            None if cut => return Ok((Detail::OutOfTime, used_dom)),
+            None => return not_found(page, used_dom, cancel),
+        };
         match interpret(&obs)? {
             Parsed::Body(e) => {
                 if let Some(post) = e.posts.into_iter().find(|p| p.id == id) {
-                    return Ok((Some(post), used_dom));
+                    return Ok((Detail::Done(Some(post)), used_dom));
                 }
             }
             Parsed::NoBody => {
                 used_dom = true;
-                let found = dom_timeline::collect(page, cancel)?;
-                if let Some(post) = found.into_iter().find(|p| p.id == id) {
-                    return Ok((Some(post), true));
+                // 描画は応答より遅れうるので、短い間読み直す
+                let until = Instant::now() + wait_limit(DETAIL_SECOND_WAIT).min(remaining());
+                loop {
+                    let found = match dom_timeline::collect(page, cancel) {
+                        Err(BrowserError::Timeout(_)) if cut || remaining().is_zero() => {
+                            return Ok((Detail::OutOfTime, true));
+                        }
+                        found => found?,
+                    };
+                    if let Some(post) = found.into_iter().find(|p| p.id == id) {
+                        return Ok((Detail::Done(Some(post)), true));
+                    }
+                    if Instant::now() >= until {
+                        break;
+                    }
+                    cancel.sleep(DOM_REREAD_INTERVAL)?;
                 }
             }
             // 存在しない・削除済み・凍結など。この ID は「見つからない」として次へ進む
-            Parsed::ErrorsOnly => return Ok((None, used_dom)),
+            Parsed::ErrorsOnly => return not_found(page, used_dom, cancel),
         }
         first = false;
-        wait = left(wait_limit(DETAIL_SECOND_WAIT));
+        cap = wait_limit(DETAIL_SECOND_WAIT);
     }
-    if first {
-        return Err(no_response(page, cancel));
-    }
-    Ok((None, used_dom))
 }
+
+#[cfg(test)]
+mod sim;
 
 #[cfg(test)]
 mod tests {
@@ -1089,10 +1576,6 @@ mod tests {
         ids.iter().map(|i| post(i)).collect()
     }
 
-    fn ids(c: &Collector) -> Vec<&str> {
-        c.posts.iter().map(|p| p.id.as_str()).collect()
-    }
-
     fn observation(status: Option<u16>, body: Option<Value>, failed: bool) -> Observation {
         Observation {
             request_id: "1".into(),
@@ -1101,6 +1584,7 @@ mod tests {
             status,
             body,
             body_issue: None,
+            continuation: Some(false),
             failed,
             requested_at: Instant::now(),
             wall_time: None,
@@ -1476,117 +1960,8 @@ mod tests {
         }
     }
 
-    mod collector {
-        use super::*;
-
-        #[test]
-        fn duplicates_in_one_batch_are_dropped() {
-            let mut c = Collector::new(5, Skip::Off);
-            c.ingest(posts(&["5", "4", "4"]), 0);
-            assert_eq!(ids(&c), ["5", "4"]);
-        }
-
-        #[test]
-        fn a_post_seen_in_an_earlier_batch_is_dropped() {
-            let mut c = Collector::new(5, Skip::Off);
-            c.ingest(posts(&["5", "4"]), 0);
-            c.ingest(posts(&["3", "5"]), 0);
-            assert_eq!(ids(&c), ["5", "4", "3"]);
-        }
-
-        #[test]
-        fn posts_beyond_the_limit_are_dropped_and_reported_as_overflow() {
-            let mut c = Collector::new(2, Skip::Off);
-            c.ingest(posts(&["5", "4", "3"]), 0);
-            assert_eq!(
-                (ids(&c), c.overflow, c.full()),
-                (vec!["5", "4"], true, true)
-            );
-        }
-
-        #[test]
-        fn exactly_the_limit_is_not_an_overflow() {
-            let mut c = Collector::new(2, Skip::Off);
-            c.ingest(posts(&["5", "4"]), 0);
-            assert_eq!(
-                (ids(&c), c.overflow, c.full()),
-                (vec!["5", "4"], false, true)
-            );
-        }
-
-        #[test]
-        fn promoted_counts_add_up_across_batches() {
-            let mut c = Collector::new(2, Skip::Off);
-            c.ingest(posts(&["5"]), 1);
-            c.ingest(posts(&[]), 2);
-            assert_eq!(c.skipped_promoted, 3);
-        }
-
-        #[test]
-        fn a_search_resume_drops_the_boundary_and_newer_posts() {
-            let mut c = Collector::new(5, Skip::AtOrAbove("100".into()));
-            c.ingest(posts(&["101", "100", "99", "98"]), 0);
-            assert_eq!(ids(&c), ["99", "98"]);
-        }
-
-        #[test]
-        fn a_search_resume_compares_ids_numerically() {
-            // 文字列順では "99" > "100" になるが、99 は境界 100 より古い
-            let mut c = Collector::new(5, Skip::AtOrAbove("100".into()));
-            c.ingest(posts(&["99"]), 0);
-            assert_eq!(ids(&c), ["99"]);
-        }
-
-        fn until_100() -> Skip {
-            Skip::UntilBoundary {
-                id: "100".into(),
-                newer_seen: false,
-                passed: false,
-            }
-        }
-
-        #[test]
-        fn a_boundary_resume_waits_while_only_newer_posts_arrive() {
-            let mut c = Collector::new(5, until_100());
-            c.ingest(posts(&["130", "120"]), 0);
-            assert_eq!((c.posts.is_empty(), c.awaiting_boundary()), (true, true));
-        }
-
-        #[test]
-        fn a_boundary_resume_keeps_the_posts_after_the_boundary() {
-            let mut c = Collector::new(5, until_100());
-            c.ingest(posts(&["130", "120"]), 0);
-            c.ingest(posts(&["100", "90", "80"]), 0);
-            assert_eq!((ids(&c), c.awaiting_boundary()), (vec!["90", "80"], false));
-        }
-
-        #[test]
-        fn a_boundary_resume_restarts_at_the_first_older_post_when_the_boundary_is_gone() {
-            let mut c = Collector::new(5, until_100());
-            c.ingest(posts(&["130", "95", "90"]), 0);
-            assert_eq!(ids(&c), ["95", "90"]);
-        }
-
-        #[test]
-        fn a_pinned_old_post_at_the_top_is_not_taken_for_passing_the_boundary() {
-            let mut c = Collector::new(5, until_100());
-            c.ingest(posts(&["10", "130", "100", "90"]), 0);
-            assert_eq!(ids(&c), ["90"]);
-        }
-    }
-
     mod run_handle {
         use super::*;
-
-        fn new_run() -> Run {
-            Run {
-                collector: Collector::new(5, Skip::Off),
-                reached_end: false,
-                dom: false,
-                scrolls: 0,
-                last_cursor: None,
-            }
-        }
 
         fn page(entries: Value) -> Observation {
             body(json!({"data": {"timeline": {"instructions": [
@@ -1600,7 +1975,7 @@ mod tests {
 
         #[test]
         fn an_empty_page_with_a_new_bottom_cursor_is_not_the_end() {
-            let mut run = new_run();
+            let mut run = Run::new(5, None);
             run.handle(&page(cursor_entry("a"))).unwrap();
             assert_eq!(
                 (run.reached_end, run.last_cursor.as_deref()),
@@ -1610,7 +1985,7 @@ mod tests {
 
         #[test]
         fn an_empty_page_repeating_the_last_bottom_cursor_is_the_end() {
-            let mut run = new_run();
+            let mut run = Run::new(5, None);
             run.handle(&page(cursor_entry("a"))).unwrap();
             run.handle(&page(cursor_entry("a"))).unwrap();
             assert!(run.reached_end);
@@ -1618,7 +1993,7 @@ mod tests {
 
         #[test]
         fn an_empty_page_with_a_different_bottom_cursor_is_not_the_end() {
-            let mut run = new_run();
+            let mut run = Run::new(5, None);
             run.handle(&page(cursor_entry("a"))).unwrap();
             run.handle(&page(cursor_entry("b"))).unwrap();
             assert_eq!(
@@ -1629,44 +2004,111 @@ mod tests {
 
         #[test]
         fn an_empty_page_without_a_cursor_is_the_end() {
-            let mut run = new_run();
+            let mut run = Run::new(5, None);
             run.handle(&page(json!([]))).unwrap();
             assert!(run.reached_end);
         }
 
         #[test]
         fn a_page_with_a_post_is_not_the_end() {
-            let mut run = new_run();
+            let mut run = Run::new(5, None);
             let entry =
                 json!([{"__typename": "Tweet", "rest_id": "7", "legacy": {"full_text": "t"}}]);
             run.handle(&page(entry)).unwrap();
-            assert_eq!((run.reached_end, run.collector.posts.len()), (false, 1));
+            assert_eq!((run.reached_end, run.tape.count()), (false, 1));
         }
 
         #[test]
         fn a_page_with_only_an_ad_is_not_the_end() {
-            let mut run = new_run();
+            let mut run = Run::new(5, None);
             let entry = json!([{
                 "entryId": "promoted-1",
                 "content": {"__typename": "Tweet", "rest_id": "8", "legacy": {}}
             }]);
             run.handle(&page(entry)).unwrap();
-            assert_eq!(
-                (run.reached_end, run.collector.skipped_promoted),
-                (false, 1)
-            );
+            assert_eq!((run.reached_end, run.skipped_promoted), (false, 1));
+        }
+
+        #[test]
+        fn promoted_counts_add_up_across_batches() {
+            let mut run = Run::new(5, None);
+            run.take_page(Vec::new(), 1);
+            run.take_page(Vec::new(), 2);
+            assert_eq!(run.skipped_promoted, 3);
         }
 
         #[test]
         fn an_unrecognized_body_switches_to_the_dom_instead_of_ending() {
-            let mut run = new_run();
+            let mut run = Run::new(5, None);
             run.handle(&body(json!({"data": {}}))).unwrap();
             assert_eq!((run.reached_end, run.dom), (false, true));
         }
 
+        fn with_posts(ids: &[&str]) -> Observation {
+            let entries: Vec<Value> = ids
+                .iter()
+                .map(|id| json!({"__typename": "Tweet", "rest_id": id, "legacy": {"full_text": "t"}}))
+                .collect();
+            page(json!(entries))
+        }
+
+        fn ids(out: &Outcome) -> Vec<&str> {
+            out.posts.iter().map(|p| p.id.as_str()).collect()
+        }
+
+        #[test]
+        fn an_unreadable_page_returns_only_the_responses_before_it() {
+            for end in [false, true] {
+                let mut run = Run::new(9, None);
+                run.handle(&with_posts(&["9", "8", "7"])).unwrap();
+                if end {
+                    run.handle(&page(json!([]))).unwrap();
+                }
+                run.handle(&body(json!({"data": {}}))).unwrap();
+                assert!(run.cut && !run.dom);
+                let out = run.finish();
+                assert_eq!((ids(&out), out.dom), (vec!["9", "8", "7"], false));
+                assert!(!out.reached_end && out.next.is_some());
+            }
+        }
+
+        #[test]
+        fn responses_after_an_unreadable_first_page_are_not_mixed_with_the_screen() {
+            let mut run = Run::new(9, None);
+            for obs in [
+                body(json!({"data": {}})),
+                with_posts(&["5", "4"]),
+                page(json!([])),
+            ] {
+                run.handle(&obs).unwrap();
+            }
+            assert!(run.dom && !run.cut && !run.reached_end);
+            run.take_screen(posts(&["9", "8", "7"]), 0);
+            assert!(run.cut);
+            let out = run.finish();
+            assert_eq!((ids(&out), out.dom), (vec!["9", "8", "7"], true));
+            assert!(!out.reached_end && out.next.is_some());
+        }
+
+        #[test]
+        fn an_unreadable_page_before_the_position_does_not_end_the_list() {
+            let boundary = Boundary {
+                oldest_id: "8".into(),
+                order: Some("8".into()),
+                top: Some("9".into()),
+                pinned: Some(false),
+                ..Boundary::default()
+            };
+            let mut run = Run::new(9, Some(boundary));
+            run.handle(&with_posts(&["9", "8"])).unwrap();
+            run.handle(&body(json!({"data": {}}))).unwrap();
+            let out = run.finish();
+            assert!(out.posts.is_empty() && out.boundary_missed && !out.reached_end);
+        }
+
         #[test]
         fn an_errors_only_body_fails_the_read() {
-            let mut run = new_run();
+            let mut run = Run::new(5, None);
             let errors_only = body(json!({"errors":[{"code":131,"message":"x"}]}));
             assert_eq!(
                 run.handle(&errors_only).err().unwrap().code,
@@ -1676,7 +2118,7 @@ mod tests {
 
         #[test]
         fn a_rate_limited_response_fails_the_read() {
-            let mut run = new_run();
+            let mut run = Run::new(5, None);
             let limited = observation(Some(429), None, false);
             assert_eq!(run.handle(&limited).err().unwrap().code, "RATE_LIMITED");
         }
@@ -1694,6 +2136,10 @@ mod tests {
                 overflow,
                 dom: false,
                 boundary_missed: missed,
+                next: n.last().map(|id| Boundary {
+                    oldest_id: (*id).into(),
+                    ..Boundary::default()
+                }),
             }
         }
 
@@ -1825,29 +2271,6 @@ mod tests {
             let mut out = outcome(&["2"], true, false, false);
             out.dom = true;
             assert_eq!(page(&out, 20)["coverage"]["source"], "dom");
-        }
-    }
-
-    mod post_time {
-        use super::*;
-
-        #[test]
-        fn a_post_with_a_created_at() {
-            let mut p = post("1");
-            p.created_at = Some("Wed Oct 10 20:19:24 +0000 2018".into());
-            assert_eq!(post_time(&p), 1_539_202_764);
-        }
-
-        #[test]
-        fn a_post_without_a_created_at_uses_the_snowflake_id() {
-            assert_eq!(post_time(&post("1")), 1_288_834_974);
-        }
-
-        #[test]
-        fn a_created_at_that_does_not_parse_uses_the_snowflake_id() {
-            let mut p = post("1");
-            p.created_at = Some("yesterday".into());
-            assert_eq!(post_time(&p), 1_288_834_974);
         }
     }
 }

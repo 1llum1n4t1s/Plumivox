@@ -98,14 +98,14 @@ pub fn detect() -> BTreeSet<String> {
 pub fn detect_in(codex_dir: Option<&Path>, claude_dir: Option<&Path>) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     if let Some(bytes) = codex_dir.and_then(|dir| read_small(&dir.join("config.toml")))
-        && let Ok(text) = std::str::from_utf8(&bytes)
+        && let Ok(text) = std::str::from_utf8(super::without_bom(&bytes))
     {
         for plugin in codex_active_plugins(text) {
             found.insert(entry("codex", &plugin));
         }
     }
     if let Some(bytes) = claude_dir.and_then(|dir| read_small(&dir.join("settings.json"))) {
-        for plugin in claude_enabled_plugins(&bytes) {
+        for plugin in claude_enabled_plugins(super::without_bom(&bytes)) {
             found.insert(entry("claude", &plugin));
         }
     }
@@ -451,5 +451,12 @@ mod tests {
             BTreeSet::from([entry("codex", PLUGIN), entry("claude", PLUGIN)])
         );
         assert_eq!(tool_labels(&found), ["Claude Code", "Codex"]);
+        // 先頭の UTF-8 BOM は読み飛ばす。
+        for path in [codex.join("config.toml"), claude.join("settings.json")] {
+            let mut bytes = b"\xef\xbb\xbf".to_vec();
+            bytes.extend(fs::read(&path).unwrap());
+            fs::write(&path, bytes).unwrap();
+        }
+        assert_eq!(detect_in(Some(&codex), Some(&claude)), found);
     }
 }

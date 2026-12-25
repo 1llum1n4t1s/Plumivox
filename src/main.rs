@@ -99,16 +99,22 @@ fn main() {
             // ので、ここで Claude Code・Codex とログオン時の適用を登録する。Windows では、インストールフックの
             // 3秒の打ち切りで終わらなかった登録をここでもやり直す（登録済みなら状態ファイルを読むだけで終わる。
             // 管理外のビルドでは何もしない）。
-            plumivox::app_update::ensure_registered();
             if wants_welcome(
                 plumivox::app_update::is_managed(),
                 startup.first_run,
                 std::io::stdin().is_terminal(),
             ) {
+                // 案内は登録の結果を読むので、先に登録を終える。
+                plumivox::app_update::ensure_registered();
                 plumivox::app_update::welcome(startup.first_run);
                 true
             } else {
-                stdio()
+                // MCP の応答を登録の CLI で待たせない。.pkg の起動は stdin がすぐ EOF になるので、
+                // 登録を失わないよう終了前に完了を待つ。
+                let registering = std::thread::spawn(plumivox::app_update::ensure_registered);
+                let success = stdio();
+                let _ = registering.join();
+                success
             }
         }
         Mode::Stdio => stdio(),
@@ -145,7 +151,8 @@ fn main() {
                     "{}",
                     serde_json::to_string_pretty(&result).unwrap_or_default()
                 );
-                true
+                // 解除に失敗が残った（再実行が要る）場合は非 0 で終える。
+                result["status"] != "incomplete"
             }
             Err(error) => {
                 eprintln!("UNINSTALL_SETUP_FAILED: {error}");

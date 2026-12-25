@@ -642,10 +642,9 @@ fn kill_process_tree(process: &mut Child) {
     {
         use std::os::windows::process::CommandExt;
         // 子プロセスごと止める（taskkill は /T で木全体）。窓は出さない。PATH 検索に頼らずフルパスで起動する
-        let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-        let taskkill = Path::new(&system_root)
-            .join("System32")
-            .join("taskkill.exe");
+        let system_root = crate::config::absolute_dir(std::env::var_os("SystemRoot"))
+            .unwrap_or_else(|| "C:\\Windows".into());
+        let taskkill = system_root.join("System32").join("taskkill.exe");
         let _ = Command::new(taskkill)
             .args(["/PID", &process.id().to_string(), "/T", "/F"])
             .stdin(Stdio::null())

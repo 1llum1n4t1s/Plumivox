@@ -380,7 +380,7 @@ document.getElementById("shadowWrap").attachShadow({mode:"open"}).innerHTML="<bu
 
     /// 本物の Chrome で、手元の HTML だけを開いて当たり判定・名前・拒否を確かめる（x.com へは接続しない）。
     /// `PLUMIVOX_BROWSER_TEST_CHROME` に chrome.exe のパスを入れて、
-    /// `cargo test --locked --lib real_chrome_page_script -- --ignored --nocapture` で実行する
+    /// `cargo test --locked --lib real_chrome_ -- --ignored --nocapture`（3件）で実行する
     #[test]
     #[ignore = "needs a real Chrome (PLUMIVOX_BROWSER_TEST_CHROME)"]
     fn real_chrome_page_script() {
@@ -444,6 +444,143 @@ document.getElementById("shadowWrap").attachShadow({mode:"open"}).innerHTML="<bu
             "{:?}",
             plain.candidates
         );
+    }
+
+    /// testid の無い X の画面と同じ構造: 主メニュー・投稿欄・投稿ボタンだけを、もう一方の画面の testid で返す
+    #[test]
+    #[ignore = "needs a real Chrome (PLUMIVOX_BROWSER_TEST_CHROME)"]
+    fn real_chrome_untagged_screen_is_recognised() {
+        with_real_chrome("s9c", UNTAGGED_FIXTURE, inspect_untagged);
+    }
+
+    const UNTAGGED_FIXTURE: &str = r##"<!doctype html><meta charset="utf-8">
+<style>body{margin:0} a,button{display:inline-block;min-width:36px;height:30px}</style>
+<div data-rail-overflow=""><nav aria-label="Main menu" id="menu">
+<a href="/home" aria-label="Home">h</a><a href="/explore" aria-label="Search">e</a>
+<a href="/notifications" aria-label="Notifications">n</a><a href="/i/premium" aria-label="Premium">p</a>
+<a href="/compose/articles" aria-label="Articles">a</a><a href="/alice_1" aria-label="Profile" id="me">me</a>
+<button aria-label="More" aria-haspopup="menu">m</button></nav>
+<a href="/compose/post" id="sidebar-compose-post" aria-label="Post">+</a></div>
+<main><form><div data-composer="v1" id="composer"><a href="/alice_1">x</a>
+<textarea aria-label="What's happening?" style="width:300px;height:28px"></textarea>
+<button type="button" data-slot="xds-button" aria-label="Add media">i</button><input type="file" multiple style="width:1px;height:1px">
+<button type="button" data-slot="xds-menu-trigger" aria-haspopup="menu" aria-label="Everyone can reply">r</button>
+<button type="button" data-slot="xds-button" id="post" disabled><span>Go</span></button></div></form>
+<article id="quoting"><a href="/bob"><span dir="ltr">Bob reposted</span></a><a href="/mallory">m</a><a href="/mallory"><span dir="ltr">@mallory</span></a>
+<a href="/mallory/status/11">1h</a><article><a href="/carol"><span dir="ltr">@carol</span></a><a href="/carol/status/10">3h</a>
+<div dir="auto" lang="en">quoted text</div></article></article>
+<article><a href="/dave"><span dir="ltr">@dave</span></a><a href="/dave/status/12">2h</a>
+<div dir="auto" lang="en">own text</div></article>
+<article><a href="/frank"><span dir="ltr">@frank</span></a><a href="/frank/status/14">4h</a>
+<div role="link"><div dir="auto" lang="en">quoted only</div></div></article>
+<article style="position:absolute;top:5000px"><a href="/erin"><span dir="ltr">@erin</span></a><a href="/erin/status/13">1h</a>
+<div dir="auto" lang="en">off screen text</div></article>
+<div style="position:absolute;top:6000px" data-testid="placementTracking">
+<div data-testid="cellInnerDiv"><article><a href="/ad/status/21">1h</a><div data-testid="placementTracking">video</div></article></div>
+<div data-testid="cellInnerDiv"><div data-testid="placementTracking"><article><a href="/ad/status/22">1h</a></article></div></div>
+<div data-testid="cellInnerDiv"><div data-testid="top-impression-pixel"></div><article><a href="/ad/status/23">1h</a></article></div></div></main>
+<aside><a href="/bob" aria-label="Profile">bob</a></aside>"##;
+
+    fn inspect_untagged(page: &CdpPage, cancel: &CancelSignal) {
+        use crate::x::dom_timeline::ArticleText;
+        let options = ScriptOptions {
+            scroll_post_button: true,
+            ..ScriptOptions::default()
+        };
+        let look = |change: &str| {
+            page.evaluate(change, cancel).unwrap();
+            collect(page, &options, cancel).unwrap()
+        };
+        let count =
+            |view: &PageView, id: &str| view.candidates.iter().filter(|c| c.testid == id).count();
+        let only = |view: &PageView, id: &str| {
+            assert_eq!(count(view, id), 1, "{id}: {:?}", view.candidates);
+            let found = view.candidates.iter().find(|c| c.testid == id);
+            found.unwrap().clone()
+        };
+
+        let view = look("0");
+        assert_eq!(only(&view, "AppTabBar_Profile_Link").name, "Profile");
+        let button = only(&view, "tweetButtonInline");
+        assert!(button.disabled && button.in_composer, "{button:?}");
+        assert_eq!(view.post_buttons.len(), 1);
+
+        let view = look(
+            "document.querySelector('textarea').value='one\\n\\ntwo'; document.getElementById('post').disabled=false; 0",
+        );
+        let composer = only(&view, "tweetTextarea_0");
+        assert_eq!(composer.value.as_deref(), Some("one\n\ntwo"));
+        assert!(composer.in_composer && composer.hit, "{composer:?}");
+        assert_eq!(select::check_hit_target(&composer).map(|_| ()), Ok(()));
+        let button = only(&view, "tweetButtonInline");
+        assert!(!button.disabled && button.hit, "{button:?}");
+        assert_eq!(select::check_hit_target(&button).map(|_| ()), Ok(()));
+        // 汎用操作からは、testid の無い投稿ボタンも押せない（名前の表に無い語でも、付けた testid で拒否する）
+        assert!(select::check_click(&button).is_err(), "{button:?}");
+        assert_eq!(count(&view, "attachments"), 0);
+
+        // 添付のプレビューは数えられる
+        let view = look(
+            "var i=document.createElement('img');i.src=URL.createObjectURL(new Blob(['x']));i.style.cssText='width:40px;height:40px';document.getElementById('composer').append(i); 0",
+        );
+        assert!(only(&view, "attachments").in_attachments);
+
+        // 投稿ボタンらしいものが2つなら両方を返し、呼び出し側の「ちょうど1つ」で止まる
+        let view = look(
+            "document.getElementById('composer').append(document.getElementById('post').cloneNode(true)); 0",
+        );
+        assert_eq!(count(&view, "tweetButtonInline"), 2);
+
+        // 投稿者と本文は、入れ子の投稿のものと取り違えない（DOM 方式の予備が使う）
+        let authors: Vec<_> = view
+            .candidates
+            .iter()
+            .filter(|c| c.tag == "article")
+            .map(|c| c.author.as_deref())
+            .collect();
+        assert_eq!(
+            authors,
+            [
+                Some("@mallory"),
+                Some("@carol"),
+                Some("@dave"),
+                Some("@frank")
+            ]
+        );
+        // 本文は画面の外の article も返るので、候補とは順番でなく status の ID で突き合わせる
+        let contents = crate::x::dom_timeline::read_texts(page, cancel).unwrap();
+        // 広告の印: 動画の計測と、一覧全体の包み（21）は印にしない
+        let ads: Vec<_> = contents.iter().map(|c| c.ad).collect();
+        let none = [false; 6];
+        assert_eq!(ads, [&none[..], &[true, true]].concat());
+        let texts: Vec<_> = contents.iter().take(5).map(|c| &c.text).collect();
+        assert_eq!(
+            texts,
+            [
+                &ArticleText::Missing,
+                &ArticleText::Nested,
+                &ArticleText::Text("own text".into()),
+                // 引用の枠の中の文は、この投稿の本文にしない
+                &ArticleText::Missing,
+                &ArticleText::Text("off screen text".into())
+            ]
+        );
+        let found = crate::x::dom_timeline::articles(&view.candidates);
+        let posts = crate::x::dom_timeline::build_posts(&found, &contents);
+        assert!(
+            posts.iter().any(|p| p.id == "12" && p.text == "own text"),
+            "{posts:?}"
+        );
+
+        // 主メニューにユーザー名の形のリンクが2つ・0個なら、本人のリンクを決めない（メニューの外からも選ばない）
+        let view = look(
+            "var a=document.getElementById('me').cloneNode(true);a.id='other';a.href='/bob';document.getElementById('menu').append(a); 0",
+        );
+        assert_eq!(count(&view, "AppTabBar_Profile_Link"), 0);
+        let view = look(
+            "document.getElementById('me').remove();document.getElementById('other').remove(); 0",
+        );
+        assert_eq!(count(&view, "AppTabBar_Profile_Link"), 0);
     }
 
     fn with_real_chrome(dir: &str, fixture: &str, inspect: fn(&CdpPage, &CancelSignal)) {

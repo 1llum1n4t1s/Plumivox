@@ -105,6 +105,308 @@ pub async fn run(h: &mut Harness) -> Result<()> {
     failures(h).await?;
     accounts(h).await?;
     guard_and_cancel(h).await?;
+    delayed_screens(h).await?;
+    Ok(())
+}
+
+/// 遅れて届く・描画される画面と、時間の上限
+async fn delayed_screens(h: &mut Harness) -> Result<()> {
+    case!(h, "get_tweets keeps what it read when the time runs out", {
+        // (場面, 取れる数)。応答が無い・別の投稿の応答だけ・読み込みが終わらない（応答は無い・届く）・
+        // レート制限の確認が返らない
+        for (scene, kept) in [
+            ("detail-silent-503", 1),
+            ("detail-partial-503", 1),
+            ("detail-noload-503,detail-silent-503", 1),
+            ("detail-noload-503", 2),
+            ("detail-silent-503,detail-probe-silent", 1),
+        ] {
+            let env = one_account(h, scene)?;
+            let opts = Opts {
+                read_wait_ms: Some("20000"),
+                details_budget_ms: Some("2500"),
+                ..Opts::default()
+            };
+            let mut c = env.spawn(&opts).await?;
+            let v = call_ok(&c, "get_tweets", json!({"tweetIds":["502","503","504"]}))
+                .await
+                .context(scene)?;
+            let all = ["502", "503", "504"];
+            ids_are(&v, &all[..kept]).context(scene)?;
+            ensure!(v["unfetchedIds"] == json!(all[kept..]), "{scene}: {v}");
+            read_only(&env.trace("alice"))?;
+            close(&mut c).await?;
+        }
+        // 429 が届いて読み込みが終わらないときは、未取得ではなくレート制限
+        let env = one_account(h, "detail-noload-503,read-429")?;
+        let opts = Opts {
+            read_wait_ms: Some("20000"),
+            details_budget_ms: Some("2500"),
+            ..Opts::default()
+        };
+        let mut c = env.spawn(&opts).await?;
+        expect_code(
+            &c,
+            "get_tweets",
+            json!({"tweetIds":["503"]}),
+            "RATE_LIMITED",
+        )
+        .await?;
+        close(&mut c).await?;
+    });
+    case!(h, "A next page still loading is not reported as the end", {
+        let env = one_account(h, "read-stuck-next")?;
+        let mut c = env.spawn(&Opts::default()).await?;
+        for (tool, args) in all_tools() {
+            if tool == "get_tweets" {
+                continue;
+            }
+            let v = call_ok(&c, tool, args).await?;
+            ids_are(&v, &["900", "899", "898"])?;
+            ensure!(
+                v["coverage"]["reachedEnd"] == false
+                    && v["coverage"]["stoppedBy"] == "timeout"
+                    && v["nextCursor"].is_string(),
+                "A pending next page was reported as the end for {tool}: {v}"
+            );
+        }
+        close(&mut c).await?;
+    });
+    case!(
+        h,
+        "The DOM fallback matches texts by ID and waits for rendering",
+        {
+            let env = one_account(h, "read-dom")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(&c, "get_my_posts", json!({})).await?;
+            ids_are(&v, &["700"])?;
+            ensure!(
+                v["tweets"][0]["text"] == "window text" && v["coverage"]["source"] == "dom",
+                "The text of the visible post is missing: {v}"
+            );
+            close(&mut c).await?;
+            // DOM 方式でも、次のページの要求が通信中なら末尾とは言わない
+            let env = one_account(h, "read-dom,read-stuck-next")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(&c, "get_my_posts", json!({})).await?;
+            ids_are(&v, &["700"])?;
+            ensure!(
+                v["coverage"]["reachedEnd"] == false && v["coverage"]["stoppedBy"] == "timeout",
+                "A pending next page was reported as the end: {v}"
+            );
+            close(&mut c).await?;
+            // 最初のページを読めなければ、最初に見えている画面の分だけを返し、末尾とは言わない（描画の途中でも抜けない）。
+            // 続きは、応答を読めるときに同じ cursor で取れる
+            for (scene, source, shown) in [
+                ("", "dom", 2),
+                (",read-mixed-burst", "dom", 2),
+                // 画面の先頭の広告は返さずに数える（描き直しで印が外れても）
+                (",read-dom-promoted", "dom", 2),
+                // 2 ページ目だけを読めなければ、読めた応答の分だけを返す
+                (",read-mixed-second", "network", 3),
+            ] {
+                let env = one_account(h, &format!("read-dom,read-dom-mixed{scene}"))?;
+                let mut c = env.spawn(&Opts::default()).await?;
+                let first = call_ok(&c, "get_my_posts", json!({})).await?;
+                ids_are(&first, &ALL[..shown])?;
+                ensure!(
+                    first["coverage"]["source"] == source
+                        && first["coverage"]["reachedEnd"] == false
+                        && first["coverage"]["stoppedBy"] == "timeout"
+                        && first["hasNextPage"] == true
+                        && first["nextCursor"].is_string()
+                        && first["coverage"]["skippedPromoted"]
+                            == u8::from(scene == ",read-dom-promoted")
+                        && (0..shown)
+                            .all(|i| (first["tweets"][i]["text"] == "window text")
+                                == (source == "dom")),
+                    "{scene}: The unread posts were not reported: {first}"
+                );
+                // 続きを読む回は、画面とのつながりを確かめられないので、画面の投稿を返さない
+                let args = json!({"cursor": first["nextCursor"]});
+                let v = call_ok(&c, "get_my_posts", args.clone()).await?;
+                ids_are(&v, &[])?;
+                ensure!(
+                    v["hasNextPage"] == true
+                        && v["nextCursor"].is_null()
+                        && v["coverage"]["reachedEnd"] == false
+                        && v["coverage"]["tweetContinuationUnavailableReason"] == "scroll_limit",
+                    "{scene}: An unreadable page was reported as the end: {v}"
+                );
+                env.scene("alice", "")?;
+                let v = call_ok(&c, "get_my_posts", args).await?;
+                ids_are(&v, &ALL[shown..])?;
+                ensure!(v["nextCursor"].is_null(), "The list went back: {v}");
+                close(&mut c).await?;
+            }
+            let env = one_account(h, "detail-dom-late")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(&c, "get_tweets", json!({"tweetIds":["502"]})).await?;
+            ids_are(&v, &["502"])?;
+            ensure!(v["coverage"]["source"] == "dom", "{v}");
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "A long list with a pinned post continues without loss",
+        {
+            let env = one_account(h, "read-pinned-long")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let first = call_ok(&c, "get_my_posts", json!({"limit": 50})).await?;
+            let second = call_ok(
+                &c,
+                "get_my_posts",
+                json!({"limit": 50, "cursor": first["nextCursor"]}),
+            )
+            .await?;
+            // 固定した 850 を先頭に返し、本来の位置では返さない
+            let mut all = vec!["850".to_string()];
+            all.extend(
+                (831..=900)
+                    .rev()
+                    .filter(|n| *n != 850)
+                    .map(|n| n.to_string()),
+            );
+            let all: Vec<&str> = all.iter().map(String::as_str).collect();
+            ids_are(&first, &all[..50])?;
+            ids_are(&second, &all[50..])?;
+            ensure!(second["nextCursor"].is_null(), "{second}");
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "The DOM fallback does not read the screen before the Following switch",
+        {
+            for sort in ["", ",following-sort-popular"] {
+                let env = one_account(h, &format!("read-dom,read-dom-stale{sort}"))?;
+                let mut c = env.spawn(&Opts::default()).await?;
+                let v = call_ok(&c, "get_following_feed", json!({}))
+                    .await
+                    .with_context(|| format!("sort: {sort}"))?;
+                ids_are(&v, &["700"])?;
+                close(&mut c).await?;
+            }
+            for sort in ["", ",following-sort-popular"] {
+                let env = one_account(h, &format!("read-dom,read-dom-stuck{sort}"))?;
+                let mut c = env.spawn(&Opts::default()).await?;
+                expect_code(
+                    &c,
+                    "get_following_feed",
+                    json!({}),
+                    "BROWSER_UNEXPECTED_SCREEN",
+                )
+                .await?;
+                close(&mut c).await?;
+            }
+        }
+    );
+    case!(
+        h,
+        "Late Following tabs and sort menu marks are waited for",
+        {
+            for scene in [
+                "following-tabs-late",
+                "following-sort-popular,following-sort-late",
+            ] {
+                let env = one_account(h, scene)?;
+                let mut c = env.spawn(&Opts::default()).await?;
+                let v = call_ok(&c, "get_following_feed", json!({}))
+                    .await
+                    .context(scene)?;
+                ids_are(&v, &ALL)?;
+                close(&mut c).await?;
+            }
+        }
+    );
+    case!(
+        h,
+        "Requests in flight when the Following view is switched are not read",
+        {
+            for scene in [
+                "following-inflight",
+                "following-sort-popular,following-sort-inflight",
+            ] {
+                let env = one_account(h, scene)?;
+                let mut c = env.spawn(&Opts::default()).await?;
+                let v = call_ok(&c, "get_following_feed", json!({}))
+                    .await
+                    .context(scene)?;
+                ids_are(&v, &ALL)?;
+                close(&mut c).await?;
+            }
+        }
+    );
+    case!(
+        h,
+        "A human check that appears after the account check is reported as such",
+        {
+            let env = one_account(h, "human-check-after-home")?;
+            for (tool, args) in all_tools() {
+                let on_tab = tool == "get_following_feed";
+                env.scene(
+                    "alice",
+                    if on_tab {
+                        "human-check-on-tab"
+                    } else {
+                        "human-check-after-home"
+                    },
+                )?;
+                let mut c = env.spawn(&Opts::default()).await?;
+                let e = call_err(&c, tool, args).await?;
+                ensure!(
+                    e["code"] == "HUMAN_CHECK_REQUIRED"
+                        && e["browserSession"].is_null()
+                        && e["nextStep"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("login_account")),
+                    "Unexpected result for {tool}: {e}"
+                );
+                close(&mut c).await?;
+            }
+            // 読み始めた後に移ったのなら、読めた分を返し、末尾とは言わない
+            env.scene("alice", "human-check-on-scroll")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(&c, "get_my_posts", json!({})).await?;
+            ids_are(&v, &ALL[..3])?;
+            ensure!(
+                v["coverage"]["stoppedBy"] == "timeout" && v["hasNextPage"] == true,
+                "A human check was taken for the end: {v}"
+            );
+            // 続きの境界まで読み飛ばしている間（0 件）に移ったのなら、空の成功にしない
+            let cursor = v["nextCursor"].clone();
+            let more = call_err(&c, "get_my_posts", json!({"cursor": cursor})).await?;
+            ensure!(
+                more["code"] == "HUMAN_CHECK_REQUIRED",
+                "Unexpected result: {more}"
+            );
+            // 0 件で次のページの cursor がある間に移った場合も、同じ
+            env.scene("alice", "human-check-on-scroll,read-empty-stuck")?;
+            let empty = call_err(&c, "get_my_posts", json!({})).await?;
+            ensure!(
+                empty["code"] == "HUMAN_CHECK_REQUIRED",
+                "Unexpected result: {empty}"
+            );
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "Requests of the page before the navigation are not read",
+        {
+            let env = one_account(h, "read-stale-loader")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            for (tool, args) in all_tools() {
+                if tool == "get_tweets" || tool == "get_following_feed" {
+                    continue;
+                }
+                let v = call_ok(&c, tool, args).await?;
+                ids_are(&v, &ALL)?;
+            }
+            close(&mut c).await?;
+        }
+    );
     Ok(())
 }
 
@@ -248,6 +550,109 @@ async fn reading(h: &mut Harness) -> Result<()> {
             no_guard(&env)?;
             scan_state(&env, &[])?;
             close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "On the new screen the first page is read from the HTML and the rest from api.x.com",
+        {
+            let env = one_account(h, "read-relay,read-promoted")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            for (tool, args) in [
+                ("get_my_posts", json!({})),
+                ("search_tweets", json!({"keyword":"fake phrase"})),
+                ("get_following_feed", json!({})),
+            ] {
+                let v = call_ok(&c, tool, args).await.context(tool)?;
+                ids_are(&v, &ALL)?;
+                let first = &v["tweets"][0];
+                ensure!(
+                    v["coverage"]["source"] == "network"
+                        && v["coverage"]["stoppedBy"] == "end"
+                        && v["coverage"]["skippedPromoted"] == 1
+                        && first["text"] == "page text 900"
+                        && first["author"]["userName"] == "carol"
+                        && first["createdAt"] == "Wed Oct 10 20:19:24 +0000 2018"
+                        && first["isReply"] == false,
+                    "Unexpected result of {tool}: {v}"
+                );
+            }
+            let v = call_ok(&c, "get_tweets", json!({"tweetIds":["502","503"]})).await?;
+            ids_are(&v, &["502", "503"])?;
+            ensure!(v["coverage"]["source"] == "network", "{v}");
+            close(&mut c).await?;
+            // 「フォロー中」が最初から選ばれていれば、押さずにホームの HTML の最初のページから読む
+            env.scene("alice", "read-relay,following-selected")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(&c, "get_following_feed", json!({})).await?;
+            ids_are(&v, &ALL)?;
+            close(&mut c).await?;
+            // 前の投稿のページに遅れて出た errors だけの詳細を、次の投稿の結果と取り違えない
+            env.scene("alice", "read-relay,detail-late")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(&c, "get_tweets", json!({"tweetIds":["502","503"]})).await?;
+            ids_are(&v, &["502", "503"])?;
+            close(&mut c).await?;
+            // HTML 自体が 429 なら、時間切れまで待たずレート制限として止める
+            env.scene("alice", "read-relay,read-429")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            for (tool, args) in [
+                ("get_my_posts", json!({})),
+                ("get_tweets", json!({"tweetIds":["502"]})),
+            ] {
+                expect_code(&c, tool, args, "RATE_LIMITED").await?;
+            }
+            read_only(&env.trace("alice"))?;
+            no_guard(&env)?;
+            scan_state(&env, &[])?;
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "A next page that arrives before an unreadable first page does not hide the first page",
+        {
+            for lost in [
+                "read-first-lost",
+                "read-first-changed",
+                "read-first-lost,read-first-post",
+                "read-first-changed,read-first-post",
+                // 広告の印は、最初のページかを確かめる間だけ付いている
+                "read-first-lost,read-first-post,read-dom-promoted",
+                "read-first-late",
+                "read-first-late,read-first-post",
+            ] {
+                // HTML が後から届くなら応答だけで読み、届かなければ、最初に見えている画面の分だけを返す
+                let (source, shown) = if lost.starts_with("read-first-late") {
+                    ("network", ALL.len())
+                } else {
+                    ("dom", 2)
+                };
+                let env = one_account(h, &format!("read-relay,following-selected,{lost}"))?;
+                let mut c = env.spawn(&Opts::default()).await?;
+                for (tool, args) in [
+                    ("get_my_posts", json!({})),
+                    ("search_tweets", json!({"keyword":"fake phrase"})),
+                    ("get_following_feed", json!({})),
+                ] {
+                    let ads = lost.ends_with("read-dom-promoted");
+                    if ads && tool != "get_my_posts" {
+                        continue;
+                    }
+                    let v = call_ok(&c, tool, args).await.context(tool)?;
+                    ids_are(&v, &ALL[..shown])?;
+                    ensure!(v["coverage"]["skippedPromoted"] == u8::from(ads), "{v}");
+                    ensure!(
+                        v["coverage"]["source"] == source
+                            && v["hasNextPage"] == (source == "dom")
+                            && (0..shown)
+                                .all(|i| (v["tweets"][i]["text"] == "window text")
+                                    == (source == "dom")),
+                        "{lost} {tool}: {v}"
+                    );
+                }
+                close(&mut c).await?;
+            }
         }
     );
     case!(h, "search_tweets opens the search page with the period", {
@@ -697,6 +1102,53 @@ async fn failures(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
+    case!(h, "get_following_feed always reads the latest order", {
+        // (場面, 押す回数, Escape を送るか)。人気順ならメニューで最新を選び、最新順ならメニューを閉じるだけ
+        for (scene, clicks, escaped) in [
+            ("following-sort-popular", 3, false),
+            (
+                "read-relay,following-selected,following-sort-popular",
+                2,
+                false,
+            ),
+            ("following-sort-latest", 2, true),
+        ] {
+            let env = one_account(h, scene)?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(&c, "get_following_feed", json!({})).await?;
+            ids_are(&v, &ALL)?;
+            let trace = env.trace("alice");
+            let count = |method: &str, kind: &str| {
+                trace
+                    .iter()
+                    .filter(|e| e["method"] == method && e["params"]["type"] == kind)
+                    .count()
+            };
+            ensure!(
+                count("Input.dispatchMouseEvent", "mousePressed") == clicks
+                    && (count("Input.dispatchKeyEvent", "rawKeyDown") == 1) == escaped,
+                "Unexpected input in {scene}"
+            );
+            close(&mut c).await?;
+        }
+        // メニューが開かなければ、人気順のまま返さずに止める
+        let env = one_account(h, "following-sort-stuck")?;
+        let mut c = env.spawn(&Opts::default()).await?;
+        let e = expect_code(
+            &c,
+            "get_following_feed",
+            json!({}),
+            "BROWSER_UNEXPECTED_SCREEN",
+        )
+        .await?;
+        ensure!(
+            e["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("sort menu")),
+            "The sort menu was not the failing step: {e}"
+        );
+        close(&mut c).await?;
+    });
     case!(
         h,
         "Missing, expired or wrong sign-in stops every read tool",

@@ -842,6 +842,8 @@ pub(crate) enum Status {
     Interrupted,
     /// 読めない・形式が不正（次の投稿の取得で状態を作り直す。冷却は付かない）。
     Unreadable,
+    /// この版より新しい形式の状態（書き換えず、投稿は `guard_state_reset` で拒否する。`clear` か版の更新で戻る）。
+    Newer,
 }
 
 /// 1ユーザー名分の状態の一覧用データ。
@@ -900,8 +902,15 @@ fn entry_of(path: PathBuf, loaded: Result<Loaded>, locked: bool, now: u64) -> En
         updated_at: None,
         history: Vec::new(),
     };
-    let Ok(Loaded::State(state)) = loaded else {
-        return empty(Status::Unreadable);
+    let state = match loaded {
+        Ok(Loaded::State(state)) => state,
+        Ok(Loaded::Newer) => {
+            return Entry {
+                reason: Some("guard_state_reset".to_owned()),
+                ..empty(Status::Newer)
+            };
+        }
+        _ => return empty(Status::Unreadable),
     };
     let paused = state.active_cooldown(now);
     let (status, reason) = match (locked, paused, state.in_flight.is_some()) {
@@ -1468,6 +1477,9 @@ mod tests {
         assert_eq!(pause.reason, "guard_state_reset");
         assert_eq!(pause.until, NOW + 1 + 15 * MIN);
         assert_eq!(fs::read(&path).unwrap(), body);
+        let entry = &list_at(&temp, NOW + 1).unwrap()[0];
+        assert_eq!(entry.status, Status::Newer);
+        assert_eq!(entry.reason.as_deref(), Some("guard_state_reset"));
     }
 
     #[test]

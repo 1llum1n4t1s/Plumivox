@@ -13,7 +13,7 @@ use crate::browser::cancel::CancelSignal;
 use crate::browser::page::CdpPage;
 use crate::browser::script::{self, PageView, ScriptOptions};
 use crate::error::AppError;
-use crate::x::urls::is_x_host;
+use crate::x::urls::{is_x_host, page_area};
 
 /// プロフィールリンクの testid
 pub const PROFILE_LINK_TESTID: &str = "AppTabBar_Profile_Link";
@@ -155,6 +155,10 @@ pub fn profile_in_use_next_step() -> String {
 /// `SESSION_REQUIRED`・`ACCOUNT_MISMATCH`・`HUMAN_CHECK_REQUIRED` の `nextStep` を、設定名入りの文に置き換える。
 /// `BROWSER_PROFILE_IN_USE` には、`nextStep` が無ければ付ける。ほかの失敗は変えない
 pub fn name_login_account(error: &mut AppError, account: &str) {
+    // 投稿を押した後の案内（`outcome` の `ACCOUNT_MISMATCH` など）は、呼び直しを促す文へ置き換えない
+    if error.details["postAttempted"] == true {
+        return;
+    }
     let next_step = match error.code.as_str() {
         "SESSION_REQUIRED" => login_next_step(Some(account), false),
         "ACCOUNT_MISMATCH" => login_next_step(Some(account), true),
@@ -187,6 +191,24 @@ pub fn account_mismatch() -> AppError {
     .with_details(json!({ "nextStep": login_next_step(None, true) }))
 }
 
+/// X が人間チェック（`/account/access`）を求めている。何も送っていない（準備段階の失敗なので記録も冷却もしない）。
+/// 解くのは本人だけで、自動操作で通さない
+pub fn human_check_required() -> AppError {
+    AppError::new(
+        "HUMAN_CHECK_REQUIRED",
+        "X is asking for a human check on this account. Nothing was sent.",
+    )
+    .with_details(json!({ "nextStep": human_check_next_step(None) }))
+}
+
+pub(crate) fn reject_human_check(view: &PageView) -> Result<(), AppError> {
+    if page_area(&view.page.host, &view.page.path) == "humanCheck" {
+        Err(human_check_required())
+    } else {
+        Ok(())
+    }
+}
+
 fn unexpected_screen() -> AppError {
     AppError::new(
         "BROWSER_UNEXPECTED_SCREEN",
@@ -206,6 +228,7 @@ pub fn observe_session(
     let deadline = Instant::now() + wait;
     loop {
         let view = script::collect(page, &ScriptOptions::default(), cancel)?;
+        reject_human_check(&view)?;
         let state = classify(&view, expected_user);
         if state != SessionState::Pending {
             return Ok((state, view));
@@ -221,6 +244,7 @@ pub fn observe_session(
 /// 別のアカウントは `ACCOUNT_MISMATCH`、それ以外（未ログイン・判定できない）は `SESSION_REQUIRED`。
 /// 止まったタブを再開する前の確認に使う（途中でアカウントが切り替わっていないか）
 pub fn require_ready(view: &PageView, expected_user: &str) -> Result<(), AppError> {
+    reject_human_check(view)?;
     match classify(view, expected_user) {
         SessionState::Ready => Ok(()),
         SessionState::Mismatch => Err(account_mismatch()),
@@ -309,6 +333,20 @@ mod tests {
             assert!(login_next_step(Some("main"), false).contains("(account: \"main\")"));
             assert!(login_next_step(Some("a\"b"), false).contains("(account: \"a\\\"b\")"));
             assert!(!login_next_step(None, false).contains("(account:"));
+        }
+
+        #[test]
+        fn a_next_step_after_the_click_is_not_replaced() {
+            let mut error = AppError::new("ACCOUNT_MISMATCH", "wrong author")
+                .with_details(json!({ "postAttempted": true, "nextStep": "keep" }));
+            name_login_account(&mut error, "main");
+            assert_eq!(error.details["nextStep"], json!("keep"));
+        }
+
+        #[test]
+        fn a_human_check_screen_fails_the_ready_check_at_once() {
+            let error = require_ready(&at("/account/access"), "a").unwrap_err();
+            assert_eq!(error.code, "HUMAN_CHECK_REQUIRED");
         }
 
         #[test]

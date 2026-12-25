@@ -54,6 +54,7 @@ fn candidates() -> Vec<PathBuf> {
                 list.push(PathBuf::from(root).join(tail));
             }
         }
+        list = absolute_only(list);
     }
     #[cfg(target_os = "macos")]
     {
@@ -62,8 +63,34 @@ fn candidates() -> Vec<PathBuf> {
         if let Some(home) = std::env::var_os("HOME") {
             list.push(PathBuf::from(home).join("Applications").join(tail));
         }
+        list = absolute_only(list);
     }
     list
+}
+
+/// 絶対パスの候補だけにする（空や相対の環境変数から作った候補は、作業フォルダーのファイルを指すので使わない）
+#[cfg(any(
+    test,
+    all(not(feature = "test-fixture"), any(windows, target_os = "macos"))
+))]
+fn absolute_only(list: Vec<PathBuf>) -> Vec<PathBuf> {
+    list.into_iter().filter(|p| p.is_absolute()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidates_made_from_empty_or_relative_variables_are_dropped() {
+        let absolute = std::env::temp_dir().join("chrome.exe");
+        let list = vec![
+            PathBuf::from("").join("chrome.exe"),
+            PathBuf::from("relative").join("chrome.exe"),
+            absolute.clone(),
+        ];
+        assert_eq!(absolute_only(list), vec![absolute]);
+    }
 }
 
 #[cfg(all(windows, not(feature = "test-fixture")))]

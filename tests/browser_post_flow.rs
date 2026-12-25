@@ -14,7 +14,7 @@ use std::sync::Once;
 use plumivox::browser::cancel::CancelSignal;
 use plumivox::browser::host::BrowserHost;
 use plumivox::x::compose::{ValidatedPost, validate};
-use plumivox::x::post::{PostRequest, PostRun, publish};
+use plumivox::x::post::{PostDeadline, PostRequest, PostRun, publish};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -103,6 +103,7 @@ fn run_scene_with(
     let run = publish(
         &host,
         &PostRequest {
+            deadline: PostDeadline::start(std::time::Instant::now()),
             rejection: None,
             user_name: USER,
             post: &post,
@@ -346,6 +347,79 @@ fn a_post_created_by_another_account_is_account_mismatch_with_the_id_and_is_reco
     assert!(scene.run.record);
     assert_eq!(scene.post_clicks(), 1);
     assert_no_secrets(&scene);
+}
+
+#[test]
+fn a_multiline_post_sends_enter_for_each_line_break_and_clicks_once() {
+    let text = "one\n\ntwo";
+    let scene = run_scene_with("post-ok", &CancelSignal::never(), |_| {
+        validate(&json!({"text": text})).unwrap()
+    });
+    scene.run.result.as_ref().expect("the post should succeed");
+    let enters = calls(&scene.trace, "Input.dispatchKeyEvent")
+        .iter()
+        .filter(|c| c["params"]["key"] == "Enter" && c["params"]["type"] == "keyDown")
+        .count();
+    assert_eq!(enters, 2);
+    assert_eq!(scene.post_clicks(), 1);
+}
+
+#[test]
+fn a_human_check_at_the_account_check_stops_at_once_without_a_click() {
+    let scene = run_scene("human-check");
+    let error = scene.error();
+    assert_eq!(error.code, "HUMAN_CHECK_REQUIRED");
+    assert_eq!(error.details["postAttempted"], false);
+    assert_eq!(error.details["stage"], "browser_prepare");
+    assert!(error.details["nextStep"].is_string());
+    assert!(!scene.run.record);
+    assert!(scene.run.kept.is_none());
+    assert_eq!(scene.post_clicks(), 0);
+}
+
+#[test]
+fn a_post_button_that_moved_before_the_click_is_not_pressed() {
+    let scene = run_scene("post-button-shifts");
+    let error = scene.error();
+    assert_eq!(error.code, "BROWSER_UNEXPECTED_SCREEN");
+    assert_eq!(error.details["postAttempted"], false);
+    assert!(!scene.run.record);
+    assert_eq!(scene.post_clicks(), 0);
+}
+
+#[test]
+fn a_composer_that_moved_is_not_clicked() {
+    // 移動の前からずれている場面と、マウスを運んだ後にずれる場面
+    for scenario in ["composer-covered", "composer-shifts-late"] {
+        let scene = run_scene(scenario);
+        let error = scene.error();
+        assert_eq!(error.code, "BROWSER_UNEXPECTED_SCREEN", "{scenario}");
+        assert_eq!(error.details["postAttempted"], false, "{scenario}");
+        assert!(!scene.run.record, "{scenario}");
+        assert!(
+            calls(&scene.trace, "Input.dispatchMouseEvent")
+                .iter()
+                .all(|c| c["params"]["type"] != "mousePressed"),
+            "{scenario}: clicked"
+        );
+    }
+}
+
+#[test]
+fn a_human_check_during_the_upload_stops_at_once_as_an_image_failure() {
+    let scene = run_scene_with("human-check-on-upload", &CancelSignal::never(), |s| {
+        png_post(s, 1)
+    });
+    let error = scene.error();
+    assert_eq!(error.code, "HUMAN_CHECK_REQUIRED");
+    assert_eq!(error.details["stage"], "image_upload");
+    assert_eq!(error.details["postAttempted"], false);
+    assert_eq!(error.details["uploadAttempts"], 1);
+    // 画像は送ったので「何も送っていない」とは言わない
+    assert!(error.message.ends_with("The post was not sent."));
+    assert!(scene.run.record);
+    assert!(scene.run.kept.is_none());
+    assert_eq!(scene.post_clicks(), 0);
 }
 
 #[test]

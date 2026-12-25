@@ -1,6 +1,6 @@
-//! 投稿の結果判定（純粋関数）。判定元は `CreateTweet` の応答。
+//! 投稿の結果判定（純粋関数）。判定元は `POST_OPERATIONS`（`CreateTweet` と長文の投稿）の応答。
 //!
-//! - 成功: 2xx で `data.create_tweet.tweet_results.result.rest_id` が数字（`tweet.rest_id` の包みも読む）。
+//! - 成功: 2xx で `data.create_tweet`（長文は `data.notetweet_create`）の `tweet_results.result.rest_id` が数字（`tweet.rest_id` の包みも読む）。
 //!   または、本文が読めない 2xx の後に、自分の `/status/<数字>` を含むトースト（`confirmedBy: "toast"`）。
 //!   ID が数字なら `errors[]` が併存していても成功とする（ID が確認できた投稿を失敗にしない）。
 //! - 拒否: 2xx で `errors[]` がある（`API_REJECTED`）。4xx（`API_HTTP_ERROR`）。どちらも `xRejected: true`。
@@ -72,9 +72,23 @@ fn numeric(s: &str) -> bool {
     !s.is_empty() && s.len() <= 30 && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// `CreateTweet` の応答本文から投稿の ID を取り出す（数字でなければ `None`）
-pub fn created_tweet_id(body: &Value) -> Option<String> {
-    let result = &body["data"]["create_tweet"]["tweet_results"]["result"];
+/// 投稿を作る GraphQL の操作名。`CreateTweet` 以外は、X の新しい画面が投稿の作成として扱う名前
+pub const POST_OPERATIONS: &[&str] = &[
+    "CreateTweet",
+    "CreateNoteTweet",
+    "createTweetNoteTweetMutation",
+];
+
+/// 作られた投稿の入れ物（`tweet_results.result`）。長文（加重 280 文字超）の応答は `notetweet_create` に入る
+fn created_result(body: &Value) -> Option<&Value> {
+    ["create_tweet", "notetweet_create"]
+        .iter()
+        .map(|field| &body["data"][field]["tweet_results"]["result"])
+        .find(|result| result.is_object())
+}
+
+/// 作られた投稿の入れ物から投稿の ID を取り出す（数字でなければ `None`）
+fn created_tweet_id(result: &Value) -> Option<String> {
     [&result["rest_id"], &result["tweet"]["rest_id"]]
         .into_iter()
         .filter_map(Value::as_str)
@@ -82,11 +96,10 @@ pub fn created_tweet_id(body: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// `CreateTweet` の応答本文から、作られた投稿の投稿者のユーザー名を取り出す。
+/// 作られた投稿の入れ物から、投稿者のユーザー名を取り出す。
 /// 読む場所: `core.user_results.result.legacy.screen_name`・`core.user_results.result.core.screen_name`・
 /// `core.screen_name`（`tweet` の包みの中も読む）。どれも無ければ `None`
-pub fn created_tweet_author(body: &Value) -> Option<String> {
-    let result = &body["data"]["create_tweet"]["tweet_results"]["result"];
+fn created_tweet_author(result: &Value) -> Option<String> {
     [result, &result["tweet"]]
         .into_iter()
         .flat_map(|tweet| {
@@ -131,8 +144,11 @@ pub fn judge(
     match obs.status {
         Some(status @ 200..=299) => match &obs.body {
             Some(body) => {
-                if let Some(tweet_id) = created_tweet_id(body) {
-                    if created_tweet_author(body)
+                let result = created_result(body);
+                if let Some((result, tweet_id)) =
+                    result.and_then(|r| created_tweet_id(r).map(|id| (r, id)))
+                {
+                    if created_tweet_author(result)
                         .is_some_and(|author| !author.eq_ignore_ascii_case(user_name))
                     {
                         return Verdict::WrongAuthor { tweet_id };
@@ -280,6 +296,7 @@ mod tests {
             status,
             body,
             body_issue: None,
+            continuation: None,
             failed,
             requested_at: Instant::now(),
             wall_time: None,
@@ -315,6 +332,33 @@ mod tests {
         fn a_created_post_with_a_numeric_id() {
             let ok = obs(Some(200), Some(created("123")), false);
             assert_eq!(judge(true, Some(&ok), None, USER), posted("123"));
+        }
+
+        /// 長文の投稿の応答（`author` の投稿）
+        fn long_post(author: &str) -> Observation {
+            let created = json!({"tweet_results":{"result":{"rest_id":"55",
+                "core":{"user_results":{"result":{"core":{"screen_name":author}}}}}}});
+            obs(
+                Some(200),
+                Some(json!({"data":{"notetweet_create": created}})),
+                false,
+            )
+        }
+
+        #[test]
+        fn a_long_post_by_the_same_author() {
+            assert_eq!(
+                judge(true, Some(&long_post("Alice")), None, USER),
+                posted("55")
+            );
+        }
+
+        #[test]
+        fn a_long_post_by_another_author() {
+            assert!(matches!(
+                judge(true, Some(&long_post("bob")), None, USER),
+                Verdict::WrongAuthor { .. }
+            ));
         }
 
         #[test]

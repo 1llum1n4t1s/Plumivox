@@ -19,6 +19,9 @@ use super::cdp::{CdpClient, DEFAULT_TIMEOUT};
 
 type Result<T> = std::result::Result<T, BrowserError>;
 
+/// 遷移の load イベントを待つ上限
+const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// `Network.enable` で Chrome が保持する応答本文の合計の上限（バイト）
 const NETWORK_TOTAL_BUFFER: u64 = 100 * 1024 * 1024;
 /// 応答 1 件の本文の上限（バイト。10MiB）
@@ -355,23 +358,57 @@ impl CdpPage {
         Ok(())
     }
 
-    /// URL へ移動し、load イベントを待つ
-    pub fn navigate(&self, url: &str, cancel: &CancelSignal) -> Result<()> {
+    /// URL へ移動し、load イベントを待つ。遷移先の文書の loaderId を返す（返らなければ `None`）
+    pub fn navigate(&self, url: &str, cancel: &CancelSignal) -> Result<Option<String>> {
+        let mut loader = None;
+        self.navigate_by(url, None, cancel, &mut loader)?;
+        Ok(loader)
+    }
+
+    /// `navigate` の、コマンドの応答と load の待ちを合わせて `limit` までに短くする版。
+    /// loaderId は、load が時間切れでも返せるように `loader` へ入れる
+    pub fn navigate_within(
+        &self,
+        url: &str,
+        limit: Duration,
+        cancel: &CancelSignal,
+        loader: &mut Option<String>,
+    ) -> Result<()> {
+        self.navigate_by(url, Instant::now().checked_add(limit), cancel, loader)
+    }
+
+    fn navigate_by(
+        &self,
+        url: &str,
+        until: Option<Instant>,
+        cancel: &CancelSignal,
+        loader: &mut Option<String>,
+    ) -> Result<()> {
         self.run_navigation(
             || {
                 let res = self.send(
                     "Page.navigate",
                     Some(json!({ "url": url })),
-                    DEFAULT_TIMEOUT,
+                    until.map_or(DEFAULT_TIMEOUT, |u| {
+                        DEFAULT_TIMEOUT.min(u.saturating_duration_since(Instant::now()))
+                    }),
                     cancel,
                 )?;
                 match res.get("errorText").and_then(Value::as_str) {
                     Some(err) if !err.is_empty() => {
                         Err(BrowserError::Cdp(format!("could not open the page: {err}")))
                     }
-                    _ => Ok(()),
+                    _ => {
+                        *loader = res
+                            .get("loaderId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        Ok(())
+                    }
                 }
             },
+            NAVIGATION_TIMEOUT,
+            until,
             cancel,
         )
     }
@@ -388,6 +425,8 @@ impl CdpPage {
                 )
                 .map(|_| ())
             },
+            NAVIGATION_TIMEOUT,
+            None,
             cancel,
         )
     }
@@ -397,6 +436,8 @@ impl CdpPage {
     fn run_navigation(
         &self,
         start: impl FnOnce() -> Result<()>,
+        limit: Duration,
+        until: Option<Instant>,
         cancel: &CancelSignal,
     ) -> Result<()> {
         // 先に待ち始めてから遷移を送る（イベントの取りこぼし防止）
@@ -410,7 +451,8 @@ impl CdpPage {
 
         start()?;
 
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + limit;
+        let deadline = until.map_or(deadline, |u| u.min(deadline));
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {

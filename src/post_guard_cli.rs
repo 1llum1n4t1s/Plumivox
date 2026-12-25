@@ -102,6 +102,7 @@ fn state_name(status: Status) -> &'static str {
         Status::Sending => tr("cli.post_guard.state.sending"),
         Status::Interrupted => tr("cli.post_guard.state.interrupted"),
         Status::Unreadable => tr("cli.post_guard.state.unreadable"),
+        Status::Newer => tr("cli.post_guard.state.newer"),
     }
 }
 
@@ -141,7 +142,7 @@ fn write_entry(entry: &Entry, out: &mut dyn Write) {
             )
         );
     }
-    if entry.status != Status::Unreadable {
+    if !matches!(entry.status, Status::Unreadable | Status::Newer) {
         let _ = writeln!(
             out,
             "{}",

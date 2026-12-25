@@ -27,18 +27,19 @@ pub fn resolve_secrets_path(explicit: Option<PathBuf>) -> PathBuf {
     // Nodeのos.homedir()と同じWindows環境変数の優先順位を維持する。
     // dirs::home_dir()単体はKnown Folderを返し、USERPROFILEを参照しない。
     let home = if cfg!(windows) {
-        std::env::var_os("USERPROFILE")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
+        absolute_dir(std::env::var_os("USERPROFILE"))
             .or_else(dirs::home_dir)
             .unwrap_or_default()
     } else {
         dirs::home_dir().unwrap_or_default()
     };
-    let local_app_data = std::env::var_os("LOCALAPPDATA")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    let local_app_data = absolute_dir(std::env::var_os("LOCALAPPDATA"));
     default_secrets_path(&home, local_app_data, cfg!(target_os = "macos"))
+}
+
+/// 環境変数の場所。絶対パスのときだけ使う（空文字・相対パスは未設定と同じ。起動した場所で指す先が変わらないように）
+pub(crate) fn absolute_dir(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.map(PathBuf::from).filter(|path| path.is_absolute())
 }
 
 /// 環境変数・引数の指定が無いときの既定の場所。旧 `dev/Secret/secrets.json` があればそれを優先する。

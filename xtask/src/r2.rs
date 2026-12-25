@@ -10,6 +10,8 @@ use std::{
 
 pub(crate) const MAX_FILE: usize = 256 * 1024 * 1024;
 const MAX_MANIFEST: usize = 16 * 1024;
+/// 一覧（ListObjectsV2 の XML）の上限。
+const MAX_LISTING: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -281,6 +283,24 @@ impl Store {
             (200, body) => Ok(Some(body)),
             (404, _) => Ok(None),
             _ => Err("R2からの取得に失敗しました（認証・権限・接続を確認してください）".into()),
+        }
+    }
+
+    /// `prefix` 配下の一覧（S3 ListObjectsV2 の XML）を取得する。切り詰め・形式の判定は呼び出し側が行う。
+    /// 問い合わせはキー名の昇順に並べ、値は事前にエンコードして、SigV4 の正規化と一致させる。
+    pub(crate) fn list_objects(&self, prefix: &str) -> Result<String> {
+        let query = format!("?list-type=2&prefix={}", prefix.replace('/', "%2F"));
+        match self.exchange(&query, "", MAX_LISTING)? {
+            (200, body) => Ok(String::from_utf8(body)?),
+            _ => Err("R2の一覧取得に失敗しました（List権限・接続を確認してください）".into()),
+        }
+    }
+
+    /// オブジェクトを1つ削除する。成功（200・204）以外は失敗にする。
+    pub(crate) fn delete_object(&self, key: &str) -> Result {
+        match self.exchange(key, "request = \"DELETE\"\n", 4096)?.0 {
+            200 | 204 => Ok(()),
+            _ => Err("R2からの削除に失敗しました（Delete権限・接続を確認してください）".into()),
         }
     }
 

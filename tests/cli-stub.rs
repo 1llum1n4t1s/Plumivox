@@ -159,6 +159,9 @@ fn main() {
                 eprintln!("invalid scope");
                 std::process::exit(2);
             };
+            if let Some(delay) = faults["remove_delay_ms"].as_u64() {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
             if rest.len() != 1 || fail("remove") {
                 1
             } else if registry

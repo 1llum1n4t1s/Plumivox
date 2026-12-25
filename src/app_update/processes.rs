@@ -11,6 +11,9 @@ use std::path::PathBuf;
 /// macOS の既定の APFS も大小を区別しないため、同じ正規化で安全側（多めに数える側）へ倒れる）。
 fn normalize(path: &Path) -> String {
     let text = path.to_string_lossy().replace('\\', "/");
+    if let Some(share) = text.strip_prefix("//?/UNC/") {
+        return format!("//{share}").to_ascii_lowercase();
+    }
     text.strip_prefix("//?/")
         .unwrap_or(&text)
         .to_ascii_lowercase()
@@ -31,15 +34,21 @@ pub fn is_under(root: &Path, candidate: &Path) -> bool {
 pub fn others_in(root: &Path, own_pid: u32) -> std::io::Result<Vec<u32>> {
     #[cfg(any(windows, target_os = "macos"))]
     {
-        // macOS の proc_pidpath はリンクを解決した実体のパスを返す。導入先のパスにリンク（/var → /private/var
-        // など）が含まれていると前方一致が外れ、「誰も動いていない」と誤って適用してしまうため、実体へ揃える。
-        #[cfg(target_os = "macos")]
-        let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        #[cfg(target_os = "macos")]
-        let root = canonical.as_path();
+        // プロセスの実行ファイルのパスは、リンク（ジャンクション、macOS の /var → /private/var など）を解決した
+        // 実体で返ることがある。導入先のパスのままだと前方一致が外れ、「誰も動いていない」と誤って適用して
+        // しまうため、元のパスと実体の両方で照合する（解決できなければ元のパスだけ）。逆に、短い名前
+        // （C:\Users\RUNNER~1 など）で起動したプロセスは短い名前のまま返るので、プロセスの側も実体に直して照合する。
+        let canonical = std::fs::canonicalize(root).ok();
         Ok(list_processes()?
             .into_iter()
-            .filter(|(pid, image)| *pid != own_pid && is_under(root, image))
+            .filter(|(pid, image)| {
+                *pid != own_pid
+                    && (is_under(root, image)
+                        || canonical.as_deref().is_some_and(|c| {
+                            is_under(c, image)
+                                || std::fs::canonicalize(image).is_ok_and(|real| is_under(c, &real))
+                        }))
+            })
             .map(|(pid, _)| pid)
             .collect())
     }
@@ -151,6 +160,9 @@ fn list_processes() -> std::io::Result<Vec<(u32, PathBuf)>> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    use crate::app_update::windows_junction;
+
     #[test]
     fn root_matching_is_directory_aware_and_case_insensitive() {
         let root = Path::new(r"C:\Users\a\AppData\Local\PlumivoxApp");
@@ -187,6 +199,70 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// 短い名前（8.3 形式）のパス。短い名前を作らないドライブでは元のまま
+    #[cfg(windows)]
+    fn short_path(path: &Path) -> PathBuf {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut buffer = vec![0u16; 32 * 1024];
+        // SAFETY: wide は 0 終端で、buffer は渡した長さだけ書き込める。
+        let length = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(
+                wide.as_ptr(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+            )
+        } as usize;
+        assert!(length > 0 && length < buffer.len());
+        PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]))
+    }
+
+    /// 導入先がジャンクション経由で、プロセスが短い名前で起動していても見落とさない。
+    #[cfg(windows)]
+    #[test]
+    fn a_process_is_found_through_a_junction_root() {
+        let base = crate::app_update::tests::scratch("procs-junction");
+        let real = base.join("real");
+        std::fs::create_dir_all(real.join("current")).unwrap();
+        let link = base.join("link");
+        windows_junction::directory_junction(&link, &real).unwrap();
+        let system = std::env::var_os("SystemRoot").unwrap();
+        let ping = Path::new(&system).join("System32").join("PING.EXE");
+        let copy = real.join("current").join("ping.exe");
+        std::fs::copy(&ping, &copy).unwrap();
+        use std::os::windows::process::CommandExt;
+        let mut child = std::process::Command::new(short_path(&copy))
+            .creation_flags(0x0800_0000)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let found = (0..50).any(|_| {
+            let found = others_in(&link, std::process::id())
+                .unwrap()
+                .contains(&child.id());
+            if !found {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            found
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        // ジャンクションだけを先に外し、後片付けがリンクの先をたどらないようにする。
+        std::fs::remove_dir(&link).unwrap();
+        assert!(found, "the process behind the junction was not detected");
+    }
+
+    #[test]
+    fn extended_unc_paths_match_the_plain_form() {
+        assert!(is_under(
+            Path::new(r"\\server\share\app"),
+            Path::new(r"\\?\UNC\server\share\app\current\x.exe")
+        ));
     }
 
     /// 導入先の配下から動いている別プロセス（別セッションの MCP の代わり）を検出する。

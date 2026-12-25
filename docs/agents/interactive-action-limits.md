@@ -7,8 +7,12 @@
 Xへ何かを送る・変える・移る操作は押させず入れさせない。判定は`select.rs`の`check_click`・`check_type`・`check_key`・`check_location`に集め、操作の直前に集めた画面へ掛ける。押す点は「覆われていない中心」だけで、当たり判定が読めない（iframe・shadow root越し）場合も押さない。拒否は`BROWSER_ACTION_FORBIDDEN`（場所の違反は`BROWSER_OFFSITE`）で返し、何も実行しない。
 
 - **押せない要素**：
-  - `data-testid`が`tweetButton`・`tweetButtonInline`・`reply`・`retweet`・`unretweet`・`retweetConfirm`・`unretweetConfirm`・`like`・`unlike`・`bookmark`・`removeBookmark`・`confirmationSheetConfirm`・`userActions`・`caret`、`*-follow`・`*-unfollow`、DM関係、アカウント切り替え・追加・ログアウトの入口（`SideNav_AccountSwitcher_Button`など）。
+  - `data-testid`が`tweetButton`・`tweetButtonInline`・`reply`・`retweet`・`unretweet`・`retweetConfirm`・`unretweetConfirm`・`like`・`unlike`・`bookmark`・`removeBookmark`・`confirmationSheetConfirm`・`userActions`・`caret`、`*-follow`・`*-unfollow`・`*-subscribe`・`*-unsubscribe`、DM関係、アカウント切り替え・追加・ログアウトの入口（`SideNav_AccountSwitcher_Button`など）。
   - ボタン名が投稿・返信・リポスト・いいね・ブックマーク・削除・フォロー・ブロック・ミュート・送信・購読・アカウント切り替え・ログアウトを表すもの（9言語の名前表）。
+  - 名前に`@`を含むボタン・`menuitem`・`menuitemradio`・`menuitemcheckbox`・`option`は、どこにあっても押せない（相手を対象にした操作やアカウントの項目のため）。ダイアログ・シートの中のリンクも同じ。
+  - 名前が通知の設定を表すもの（9言語の語の部分一致。`role="link"`の、通知のページへのリンクは可）。
+  - 上の名前の判定は、ボタン・`switch`・`checkbox`・`radio`・`option`・メニューの項目に掛ける。一覧を切り替えるだけの`tab`（「いいね」など）には掛けない。
+  - メニューの項目（`menuitem`・`menuitemradio`・`menuitemcheckbox`）は、リンクと閉じる系の名前だけ許す。プロフィールの「More」の先にある「リポストを表示しない」・報告・リストへの追加などは名前の表で網羅できないため。
   - `article[data-testid=tweet]`の中のボタンすべて。投稿欄の中のボタン（入力欄は可）。ダイアログ・シートの中は閉じる系のボタンだけ許す。移動先が許可外のリンク。
 - **キー**：`Escape`・`Tab`・`Shift+Tab`・矢印4つ・`PageUp`・`PageDown`・`Home`・`End`だけ。`Enter`と修飾キーの組み合わせ（`Ctrl+Enter`を含む）は不可。
 - **入力**：refが指す`textbox`・`contenteditable`・`searchbox`だけ、512文字まで。入力欄に当たっていなければ拒否する。パスワードや秘密を入れさせない（ツール説明にも書く）。

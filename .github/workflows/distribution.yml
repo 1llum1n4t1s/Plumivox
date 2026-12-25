@@ -17,8 +17,10 @@ name: Distribution
 #   velopack を needs: windows で直列にし、windows の test-e2e が成功した後でだけ配信へ進める。
 # - workflow_run は既定ブランチの ref で動き、版タグ限定の Environment に拒否されるため使わない。
 # - main の手動起動（workflow_dispatch）は unix の macOS の非公開成果物だけを作る。windows と velopack は版タグ以外では動かない。
-# - 公開済みの版を同じ v<版> で再実行しても、版付きの成果物は新規作成のみで照合に失敗するため、
-#   公開バケットは何も変わらない（docs/distribution.md）。
+# - 公開済みの版を同じ v<版> で再実行しても、版付きの成果物は新規作成のみで照合が通る（内容が同じ）か失敗するだけで、
+#   公開バケットは変わらない。公開済みより古い版は、旧版の成果物が清掃で消えていても、最初の PUT より前に
+#   velopack-publish が拒否する。意図したロールバックだけ、版タグからの手動起動の allow_older（既定 false）で許す
+#   （docs/distribution.md）。
 # - CI の手順は Rust（cargo xtask）で行い、PowerShell スクリプトを使わない（AGENTS.md）。
 # - 署名用 Secrets（SIGILUNE_*）は windows の署名 step と velopack の梱包 step だけへ渡し、その step では cargo を
 #   動かさない（依存 crate の build script に Secrets を見せないため）。R2 の Secrets は保存・配信の step だけへ渡す。
@@ -32,6 +34,11 @@ on:
     # 版タグだけ。移動タグや v1.2.3-rc では起動しない（GitHub のタグフィルタは glob）。
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
+    inputs:
+      allow_older:
+        description: '公開済みより古い版の配信（ロールバック）を許す。版タグからの手動起動でだけ使う（既定では拒否）'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -39,6 +46,7 @@ permissions:
 concurrency:
   group: plumivox-release
   cancel-in-progress: false
+  queue: max
 
 jobs:
   guard:
@@ -404,5 +412,9 @@ jobs:
           PLUMIVOX_UPDATES_R2_BUCKET: ${{ vars.PLUMIVOX_UPDATES_R2_BUCKET }}
           PLUMIVOX_UPDATES_R2_ACCESS_KEY_ID: ${{ secrets.PLUMIVOX_UPDATES_R2_ACCESS_KEY_ID }}
           PLUMIVOX_UPDATES_R2_SECRET_ACCESS_KEY: ${{ secrets.PLUMIVOX_UPDATES_R2_SECRET_ACCESS_KEY }}
+          ALLOW_OLDER: ${{ inputs.allow_older }}
         run: |
-          "$RUNNER_TEMP/plumivox-tools/xtask.exe" velopack-publish --packages "$(cygpath -w "$RUNNER_TEMP/plumivox-setup/packages")" --channel win
+          # 公開済みより古い版は、手動起動の allow_older が true のときだけ配信する（既定は最初の PUT より前に拒否）。
+          flags=()
+          if [ "$ALLOW_OLDER" = "true" ]; then flags+=(--allow-older); fi
+          "$RUNNER_TEMP/plumivox-tools/xtask.exe" velopack-publish --packages "$(cygpath -w "$RUNNER_TEMP/plumivox-setup/packages")" --channel win "${flags[@]}"

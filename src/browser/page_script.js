@@ -25,7 +25,8 @@ function (opts) {
   var MARGIN = num(o.scrollMargin, 0, 400, 160);
 
   var SELECTOR =
-    "a[href], button, input, textarea, select, [role], [data-testid], [contenteditable], h1, h2, h3, article, dialog";
+    "a[href], button, input, textarea, select, [role], [data-testid], [contenteditable], h1, h2, h3, article, dialog, " +
+    '[data-composer] img[src^="blob:"], [data-composer] video';
   var NAME_FROM_CONTENT = {
     button: 1, link: 1, heading: 1, tab: 1, menuitem: 1, option: 1, checkbox: 1, radio: 1,
     switch: 1, alert: 1, status: 1, dialog: 1, alertdialog: 1, tooltip: 1
@@ -54,6 +55,12 @@ function (opts) {
   var height = window.innerHeight || document.documentElement.clientHeight || 0;
   var authors = new Map();
   var hitCache = new Map();
+
+  // X serves some accounts a screen without data-testid. The few controls the fixed steps need are recognised there by
+  // structure and reported under the test id they have on the other screen, so every rule on the Rust side applies as is.
+  var knownIds = new Map();
+  var untaggedComposers = [];
+  recogniseUntaggedControls();
 
   // Probe mode: only re-read what is on top at one point (used right before a click). Nothing else is collected.
   if (o.probe && typeof o.probe.x === "number" && typeof o.probe.y === "number") {
@@ -117,9 +124,68 @@ function (opts) {
     return null;
   }
 
+  function testidOf(el) {
+    return el.getAttribute("data-testid") || knownIds.get(el) || "";
+  }
+
+  // Each part is used only when the page has no tagged counterpart. Ambiguity is never resolved here: a doubtful profile
+  // link stays unknown, and doubtful composers are all reported, so the "exactly one" checks on the Rust side stop.
+  function recogniseUntaggedControls() {
+    if (!document.querySelector('[data-testid="AppTabBar_Profile_Link"]')) {
+      var profile = untaggedProfileLink();
+      if (profile) knownIds.set(profile, "AppTabBar_Profile_Link");
+    }
+    if (document.querySelector('[data-testid^="tweetTextarea_"]')) return;
+    var composers = document.querySelectorAll("[data-composer]");
+    for (var i = 0; i < composers.length; i++) {
+      var root = composers[i];
+      var areas = root.querySelectorAll("textarea");
+      if (root.closest("article") || areas.length === 0) continue;
+      var buttons = Array.from(root.querySelectorAll("button")).filter(isPostButton);
+      if (buttons.length === 0) continue;
+      for (var a = 0; a < areas.length; a++) knownIds.set(areas[a], "tweetTextarea_0");
+      for (var b = 0; b < buttons.length; b++) knownIds.set(buttons[b], "tweetButtonInline");
+      var previews = root.querySelectorAll('img[src^="blob:"], video');
+      for (var p = 0; p < previews.length; p++) knownIds.set(previews[p], "attachments");
+      untaggedComposers.push(root);
+    }
+  }
+
+  // In the untagged composer the post button is the only one named by its text; the others are icons with aria-label.
+  function isPostButton(button) {
+    return !button.hasAttribute("aria-label") && !button.hasAttribute("aria-haspopup") && !!oneLine(button.textContent);
+  }
+
+  // The signed-in user's link in the main menu: the one navigation that links to home, explore and notifications, and
+  // the one link in it whose path is a bare user name. Anything else (none, several) gives null.
+  function untaggedProfileLink() {
+    var menus = Array.from(document.querySelectorAll('nav, [role="navigation"]')).filter(function (nav) {
+      return (
+        !nav.closest('main, [role="main"], article, [role="dialog"]') &&
+        !nav.querySelector("article") &&
+        !!nav.querySelector('a[href="/home"]') &&
+        !!nav.querySelector('a[href="/explore"]') &&
+        !!nav.querySelector('a[href="/notifications"]')
+      );
+    });
+    if (menus.length !== 1) return null;
+    var links = Array.from(menus[0].querySelectorAll("a[href]")).filter(function (a) {
+      var m = /^\/([A-Za-z0-9_]{1,15})\/?$/.exec(a.getAttribute("href"));
+      return !!m && !/^(home|explore|notifications|messages|search|settings|compose|jobs|i)$/i.test(m[1]);
+    });
+    return links.length === 1 ? links[0] : null;
+  }
+
+  function postButtonsIn(root) {
+    return Array.from(root.querySelectorAll("button, [data-testid]")).filter(function (el) {
+      var id = testidOf(el);
+      return id === "tweetButton" || id === "tweetButtonInline";
+    });
+  }
+
   // The post composer root = the nearest ancestor of a compose text area that also holds a post button.
   function findComposerRoots() {
-    var roots = [];
+    var roots = untaggedComposers.slice();
     var areas = document.querySelectorAll('[data-testid^="tweetTextarea_"]');
     for (var a = 0; a < areas.length; a++) {
       var node = areas[a].parentElement;
@@ -139,7 +205,7 @@ function (opts) {
   function scrollPostButtonIntoView() {
     var found = [];
     for (var r = 0; r < composerRoots.length; r++) {
-      var list = composerRoots[r].querySelectorAll('[data-testid="tweetButton"],[data-testid="tweetButtonInline"]');
+      var list = postButtonsIn(composerRoots[r]);
       for (var b = 0; b < list.length; b++) {
         if (found.indexOf(list[b]) < 0) found.push(list[b]);
       }
@@ -214,11 +280,21 @@ function (opts) {
     return false;
   }
 
-  // "@name" of the article's author, taken from the User-Name block's profile link.
+  // "@name" of the article's author, taken from the User-Name block's profile link. Screens without testids have
+  // no such block: there it is the first profile link of this article (not of a nested one) with an ltr name whose
+  // user also owns a status link of this article (a "reposted by" heading does not).
   function authorOf(article) {
     if (!article) return null;
     if (authors.has(article)) return authors.get(article);
     var link = article.querySelector('[data-testid="User-Name"] a[href^="/"]');
+    var names = link ? [] : article.querySelectorAll('a[href^="/"] span[dir="ltr"]');
+    for (var i = 0; i < names.length && !link; i++) {
+      var own = names[i].closest("a");
+      var user = own.getAttribute("href");
+      if (own.closest("article") !== article || !/^\/[A-Za-z0-9_]{1,15}$/.test(user)) continue;
+      var statuses = article.querySelectorAll('a[href^="' + user + '/status/"]');
+      for (var s = 0; s < statuses.length && !link; s++) if (statuses[s].closest("article") === article) link = own;
+    }
     var m = link ? /^\/([A-Za-z0-9_]{1,15})(?:[/?#]|$)/.exec(link.getAttribute("href") || "") : null;
     var author = m ? "@" + m[1] : null;
     authors.set(article, author);
@@ -270,7 +346,7 @@ function (opts) {
     var opaque = topTag === "iframe" || topTag === "frame" || topTag === "object" || topTag === "embed" || !!top.shadowRoot;
     var el = top.closest(OPERABLE) || top;
     var tag = el.tagName.toLowerCase();
-    var testid = el.getAttribute("data-testid") || "";
+    var testid = testidOf(el);
     var role = roleOf(el);
     var inArticle = tag !== "article" && !!el.closest("article");
     var href = hrefParts(el);
@@ -369,7 +445,7 @@ function (opts) {
     var tag = el.tagName.toLowerCase();
     var type = tag === "input" ? lower(el, "type") || "text" : "";
     if (type === "hidden") return null;
-    var testid = el.getAttribute("data-testid") || "";
+    var testid = testidOf(el);
     var role = roleOf(el);
     if (!role && !testid) return null;
 
@@ -400,7 +476,7 @@ function (opts) {
     var hit = !!top && (top === el || el.contains(top));
     var coveredBy = null;
     if (!hit && top) {
-      coveredBy = { tag: top.tagName.toLowerCase(), testid: top.getAttribute("data-testid") || "", role: roleOf(top) };
+      coveredBy = { tag: top.tagName.toLowerCase(), testid: testidOf(top), role: roleOf(top) };
     }
     var hitTarget = hit ? hitTargetAt(cx, cy) : null;
     var hasArticle = holdsArticle(el, tag, inArticle);
@@ -439,7 +515,7 @@ function (opts) {
       inAlert: !!el.closest('[role="alert"]'),
       inSheet: !!el.closest('[data-testid="sheetDialog"]'),
       inComposer: inComposer(el),
-      inAttachments: !!el.closest('[data-testid="attachments"]')
+      inAttachments: knownIds.get(el) === "attachments" || !!el.closest('[data-testid="attachments"]')
     };
   }
 }

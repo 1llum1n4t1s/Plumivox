@@ -21,8 +21,8 @@
 //   スクロールされると出る）、`button-stuck`（`button-offscreen` と一緒に使う。要求を受けてもスクロールされない）、
 //   `button-rescroll`（`button-offscreen` と一緒に使う。スクロールは要求した呼び出しの間だけで、求めない収集では戻る）。
 //   `bottom-bar`（窓の下端に固定のバー `BottomBar` があり、余白 100px 未満のスクロールだと投稿ボタンが覆われる）。
-//   `hashtag-wall`（本文が #… で終わると、候補と透明な全画面の壁が出て投稿ボタンを覆い、Escape で消える）、
-//   `hashtag-wall-stuck`（同じだが Escape でも閉じない）。
+//   `hashtag-wall`（本文が #… で終わると、候補と透明な全画面の壁が出て投稿ボタンを覆い、Escape で消える。
+//   開いている間の Enter は候補の選択になる）、`hashtag-wall-stuck`（同じだが Escape でも閉じない）。
 //   `<user-data-dir>/fake-no-scroll.txt` ができた後に `scrollPostButton` を受けたら、その呼び出しを失敗にする
 // - S7 の場面: `post-hold`（クリックの後、`<user-data-dir>/fake-release.txt` ができるまで応答のイベントを保留する。
 //   送信中の別プロセス・プロセスの強制終了の試験用）、`slow-home[=ms]`（`Page.navigate` の応答を遅らせる。クリック前に
@@ -42,7 +42,22 @@
 //   `read-errors-only`（200 で errors だけの本文）・`read-data-empty`（200 で `{"data":{}}`）・
 //   `read-empty-first`（先頭が空で Bottom cursor あり、次のページに投稿）・`read-empty-late`（同じだが、最初のスクロールでは応答が無く、次のスクロールで届く）・`read-empty-stuck`（同じだが、次のページは来ない）・`read-429`（HTTP 429・コード 88）・`read-silent`（応答なし）・`read-rate-screen`（応答なしで「Rate limit exceeded」の画面）・
 //   `detail-missing`（詳細に目的の投稿が無い）・`following-stale`（本人確認のホームの読み込みで、古い HomeLatestTimeline が先に出る）・
-//   `following-stale-broken`（同じく先に出るが、タブを押しても切り替わらない）。応答の本文は `fake-cookie` などを含まない
+//   `following-stale-broken`（同じく先に出るが、タブを押しても切り替わらない）・`read-relay`（testid の無い新しい画面の形。
+//   一覧と詳細の最初の 1 ページは HTML に埋め込まれ、続きと「フォロー中」は api.x.com の新しい操作名・新しい形の応答で届く）・
+//   `read-first-lost`・`read-first-changed`・`read-first-late`（`read-relay` と併せる。HTML の本文が取れない・埋め込みが
+//   見つからない・HTML の読み込みが後に終わる、のどれかで、続きのページの応答が先に届く。前の 2 つは、画面に投稿
+//   900・899 が見える）・`read-first-post`（それらと併せる。続きの要求が POST）・
+//   `following-selected`（`read-relay` と併せる。ホームで「フォロー中」が最初から選ばれ、最初の 1 ページが HTML に入る）・
+//   `following-sort-popular`（「フォロー中」のタブが並べ替えのメニューを持ち、最初は人気順（投稿 111 だけ）。メニューで最新を選ぶと
+//   既定の一覧が出る）・`following-sort-latest`（同じメニューで、最初から最新順）・`following-sort-stuck`（人気順のまま、メニューが
+//   開かない）・`detail-late`（`read-relay` と併せる。詳細の HTML の後に、無関係な要求 60 件と errors だけの TweetDetail が続く）。応答の本文は `fake-cookie` などを含まない
+// - 読み取りの遅れ・期限の場面: `detail-silent-503`・`detail-partial-503`・`detail-noload-503`・`read-stuck-next`・
+//   `read-stale-loader`・`following-tabs-late`・`following-sort-late`・`read-dom`・`read-dom-stale`・`read-dom-stuck`・`read-dom-mixed`・`detail-dom-late`
+//   ・`following-inflight`・`following-sort-inflight`（切り替えの前の要求が、切り替え後の応答より後に終わる）・
+//   `detail-probe-silent`（「Rate limit exceeded」の確認に応答しない）
+//   `read-mixed-second`・`read-mixed-burst`（`read-dom,read-dom-mixed` と併せる。2 ページ目の本文だけを読めない・画面を
+//   1 回読んだ後に残りの投稿が描画される）・`read-dom-promoted`（同じく併せるか、`read-first-lost` と併せる。画面の先頭に広告が出る）・`read-pinned-long`（固定投稿つきの 70 件）
+//   （内容は `docs/design/fake-chrome-scenarios.md`）
 // - S9 の場面: `unexpected-dialog`（どのページにも、閉じるまで覆い（ダイアログ）が出る。「Not now」の座標のクリックか
 //   Escape で閉じる。覆いの中に、名前が Post のボタン・設定へのリンク・外部リンク・メールアドレスと password の値を持つ欄が
 //   ある）、`dialog-once`（同じ覆いを、最初の `/home` の読み込みの間だけ出す）、`back-offsite`（履歴の1つ前が外部サイト）。`Page.getNavigationHistory` は履歴を2件返す
@@ -55,6 +70,9 @@
 //   イベントを 5000 要求×3 件出す）、`upload-unobserved`（添付の枠だけが増え、upload.x.com のイベントは出ない）
 // - 投稿欄が消える場面（クリック後に投稿欄と投稿ボタンが画面から消える）: `composer-vanish`（`/home` のまま）、
 //   `composer-to-compose`（`/compose/post` へ移る）、`composer-to-account`（`/account/access` へ移る）
+// - testid の無い画面の場面: `untagged-ui`（投稿欄が `textarea` で、CreateTweet は api.x.com へ出る）、
+//   `post-note`（`untagged-ui` と併せる。長文の投稿の操作名と応答の欄になる）、
+//   `two-post-buttons`（投稿ボタンの候補は1つだが、ページ全体では窓の外にもう1つある）、`untagged-preview`（投稿欄に、頼んでいない画像のプレビューが付いている）
 // - アカウントの取り違えの場面: `account-menu`（ホームに、アカウントの切り替えのボタン・切り替え先のメニュー項目・
 //   `/account/switch` と `/logout` へのリンクを足す）、`switch-after-typing`（投稿欄に文字が入った後、プロフィールのリンクが
 //   別のアカウントになる）、`post-other-author`（CreateTweet の応答の投稿者が別のアカウント）
@@ -62,6 +80,14 @@
 //   それを含む枠（`cellInnerDiv`）、押す点に like が来るボタン（`ixCovered`）・iframe が来るボタン（`ixOpaque`）、
 //   `<user-data-dir>/fake-shift-hit.txt` ができた後に押す点へ like が来るボタン（`ixShift`）、日本語名の禁止ボタン
 //   （「いいね」「ポストする」）を足す。覆いには、投稿を含む覆いの名前・閉じる系でないボタン（Continue）・閉じるボタン（Close）を足す
+// - 改行と押す直前の確認の場面: `Input.dispatchKeyEvent` の Enter の `keyDown` は、フォーカスのある投稿欄へ改行を入れる
+//   （`untagged-ui` では入れない）。`human-check`（どのページも `/account/access` になり、候補は無い）、
+//   `post-button-shifts`（投稿ボタンの当たり判定の取り直しで、別の要素（like）が返る）、`composer-covered`（投稿欄の
+//   当たり判定の取り直しで、常に like が返る）・`composer-shifts-late`（投稿欄へマウスを運んだ後だけ like が返る）
+// - 途中で人間チェックへ移る場面（以後の画面は `/account/access` で候補なし）: `human-check-on-upload`（画像を選んだ後）・
+//   `human-check-after-home`（ホームは正常で、次の移動（検索・プロフィール・詳細）が移る）・
+//   `human-check-on-tab`（ホームの「フォロー中」のタブを押した後）・`human-check-on-scroll`（一覧を送った後）
+// - `close-lingers`（`Target.closeTarget` で閉じたタブが、次の `Target.getTargets` に 1 回だけ残る）
 // - 取り残し防止に、`PLUMIVOX_FAKE_CHROME_MAX_SECONDS`（既定 120 秒）で自分から終わる
 // - Windows ではコンソール窓を出さない
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -110,6 +136,8 @@ struct State {
     page: PageModel,
     /// `/home` へ移った回数（`following-stale` の「最初のホームだけ古い応答が出る」の基準）
     home_navs: u32,
+    /// `close-lingers`: 閉じたが、次の `Target.getTargets` に 1 回だけ残るタブ
+    closing: Vec<Target>,
 }
 
 /// 開いているページ（最後に使われたもの 1 つ）の模倣の状態
@@ -139,8 +167,24 @@ struct PageModel {
     held: Vec<Value>,
     /// 保留したイベントを出すときの sessionId
     held_session: Option<Value>,
+    /// `following-inflight`・`following-sort-inflight`: 切り替えの前から通信中の要求の、残りのイベント
+    inflight: Vec<Value>,
     /// 読み取りの一覧（S8）
     read: ReadModel,
+    /// 「フォロー中」のタブを押して選んだか
+    following: bool,
+    /// `following-sort-*`: 並べ替えのメニューが開いているか・メニューで最新を選んだか
+    sort_open: bool,
+    sort_chosen: bool,
+    /// `Page.navigate` の後に `page_view` を返した回数（遅れて描画される場面の基準）
+    views: std::cell::Cell<u32>,
+    /// `read-dom-stale`: ホームの画面に出ている投稿と、表示が変わった後にそれを答えた回数
+    dom_shown: std::cell::Cell<Option<&'static str>>,
+    dom_lag: std::cell::Cell<u32>,
+    /// マウスを投稿欄の上へ運んだか（`composer-shifts-late`）
+    composer_hovered: bool,
+    /// 人間チェックの画面へ移された（`human-check-after-home`・`human-check-on-tab`）
+    human_check: bool,
 }
 
 /// 読み取りのページが読み込む一覧。続きの応答はスクロールのたびに 1 ページずつ出す
@@ -149,6 +193,10 @@ struct ReadModel {
     operation: &'static str,
     pages: Vec<Vec<u64>>,
     next: usize,
+    /// 画面の先頭に見えている投稿の番号（0 なら一覧の始め。`read-dom-mixed`）
+    shown: usize,
+    /// `read-mixed-burst` の残りの投稿が描画されたか
+    burst: std::cell::Cell<bool>,
 }
 
 /// 投稿欄・投稿ボタンの位置（ビューポート座標。クリックの判定に使う）
@@ -157,6 +205,9 @@ const POST_BUTTON_RECT: [f64; 4] = [600.0, 200.0, 80.0, 40.0];
 /// ホームのタブ（1 番目「おすすめ」・2 番目「フォロー中」）
 const FOR_YOU_TAB_RECT: [f64; 4] = [100.0, 60.0, 200.0, 40.0];
 const FOLLOWING_TAB_RECT: [f64; 4] = [320.0, 60.0, 200.0, 40.0];
+/// 「フォロー中」の並べ替えのメニュー（1 番目「最新」・2 番目「人気」）
+const SORT_LATEST_RECT: [f64; 4] = [340.0, 104.0, 180.0, 40.0];
+const SORT_POPULAR_RECT: [f64; 4] = [340.0, 146.0, 180.0, 40.0];
 /// `unexpected-dialog` の「Not now」ボタン（押すと覆いが閉じる）
 const DIALOG_DISMISS_RECT: [f64; 4] = [500.0, 420.0, 100.0, 30.0];
 /// 広告の項目を表す印（投稿 ID として使わない）
@@ -165,6 +216,8 @@ const PROMOTED: u64 = 1;
 const CURSOR: u64 = 2;
 /// 応答を出さないスクロールを表す印（ページの項目が `[SILENT]` だけのとき、何も出さずに次へ進む）
 const SILENT: u64 = 3;
+/// この印を足した ID は、固定投稿の項目になる
+const PINNED: u64 = 1 << 40;
 
 type Shared = Arc<Mutex<State>>;
 
@@ -238,6 +291,7 @@ fn main() {
         scenarios: scenarios.clone(),
         page: PageModel::default(),
         home_navs: 0,
+        closing: Vec::new(),
     }));
     write_trace(&state.lock().expect("state"));
 
@@ -568,6 +622,15 @@ fn serve_cdp(mut ws: WebSocket<TcpStream>, state: &Shared) {
                 std::thread::sleep(Duration::from_millis(delay));
             }
         }
+        // `detail-probe-silent`: 「Rate limit exceeded」の確認に応答しない
+        if method == "Runtime.evaluate"
+            && state.lock().expect("state").has("detail-probe-silent")
+            && command["params"]["expression"]
+                .as_str()
+                .is_some_and(|e| e.contains("rate limit exceeded"))
+        {
+            continue;
+        }
         let (outcome, closing, events) = handle_command(state, &command, &method);
         let mut response = match outcome {
             Ok(result) => json!({ "id": command["id"], "result": result }),
@@ -651,16 +714,19 @@ fn handle_command(
                 Err("No target with given id found".to_string())
             }
         }
-        "Target.getTargets" => Ok(json!({
-            "targetInfos": state.targets.iter().map(|t| json!({
-                "targetId": t.id,
-                "type": "page",
-                "title": "",
-                "url": t.url,
-                "attached": false,
-                "canAccessOpener": false,
-            })).collect::<Vec<_>>()
-        })),
+        "Target.getTargets" => {
+            let closing = std::mem::take(&mut state.closing);
+            Ok(json!({
+                "targetInfos": state.targets.iter().chain(&closing).map(|t| json!({
+                    "targetId": t.id,
+                    "type": "page",
+                    "title": "",
+                    "url": t.url,
+                    "attached": false,
+                    "canAccessOpener": false,
+                })).collect::<Vec<_>>()
+            }))
+        }
         "Target.getTargetInfo" => match state.targets.iter().find(|t| t.id == text("targetId")) {
             Some(t) => Ok(json!({ "targetInfo": {
                     "targetId": t.id, "type": "page", "title": "", "url": t.url,
@@ -671,11 +737,24 @@ fn handle_command(
         "Target.closeTarget" => {
             let wanted = text("targetId").to_string();
             let before = state.targets.len();
+            if state.has("close-lingers")
+                && let Some(at) = state.targets.iter().position(|t| t.id == wanted)
+            {
+                let target = state.targets.remove(at);
+                state.closing.push(target);
+            }
             state.targets.retain(|t| t.id != wanted);
             Ok(json!({ "success": state.targets.len() != before }))
         }
         "Page.navigate" => {
-            let url = text("url").to_string();
+            let mut url = text("url").to_string();
+            // `human-check-after-home`: ホームを開いた後の、ほかのページへの移動は人間チェックの画面になる
+            let redirected = state.has("human-check-after-home")
+                && state.home_navs > 0
+                && path_of(&url) != "/home";
+            if redirected {
+                url = "https://x.com/account/access".to_string();
+            }
             let session_target = command["sessionId"]
                 .as_str()
                 .and_then(|s| s.strip_prefix("SESSION-"))
@@ -689,17 +768,40 @@ fn handle_command(
                 path: path_of(&url),
                 next_request: state.page.next_request,
                 bodies: std::mem::take(&mut state.page.bodies),
+                human_check: redirected,
                 ..PageModel::default()
             };
-            events.push(json!({ "method": "Page.loadEventFired", "params": { "timestamp": 1.0 } }));
+            // `detail-noload-503`: 投稿 503 のページは読み込みが終わらない
+            if !(state.has("detail-noload-503") && state.page.path == "/i/status/503") {
+                events.push(
+                    json!({ "method": "Page.loadEventFired", "params": { "timestamp": 1.0 } }),
+                );
+            }
             events.extend(open_read_page(&mut state, &url));
-            Ok(json!({ "frameId": "frame-1" }))
+            if state.has("read-stale-loader") {
+                Ok(json!({ "frameId": "frame-1", "loaderId": "loader-new" }))
+            } else {
+                Ok(json!({ "frameId": "frame-1" }))
+            }
         }
         "Runtime.evaluate" => {
             let expression = text("expression");
-            if expression.contains("scrollTo") {
+            if expression.contains("window.scrollY <= 0") {
+                // 画面が一覧の始めにあるか
+                let value = state.page.read.shown == 0;
+                Ok(json!({ "result": { "type": "boolean", "value": value } }))
+            } else if expression.contains("scrollTo") {
+                // 最下部へ送ると、画面には一覧の終わりの方が見える
+                if state.has("read-dom-mixed") {
+                    state.page.read.shown = 4;
+                }
                 // スクロール: 一覧の続きの応答を 1 ページ出す
-                events = next_read_page(&mut state);
+                if state.has("human-check-on-scroll") {
+                    state.page.path = "/account/access".to_string();
+                    state.page.human_check = true;
+                } else {
+                    events = next_read_page(&mut state);
+                }
                 Ok(json!({ "result": { "type": "undefined" } }))
             } else if expression.contains("rate limit exceeded") {
                 // 「Rate limit exceeded」の画面か
@@ -716,6 +818,11 @@ fn handle_command(
                 } else {
                     Ok(json!({ "result": { "type": "object", "objectId": "file-input" } }))
                 }
+            } else if expression.contains("querySelectorAll(\"article\")") {
+                // DOM 方式の本文の読み取り。`read-dom` は、投稿ではない article（候補には出ない）を先頭に足す
+                let value = dom_contents(&state);
+                advance_dom(&state);
+                Ok(json!({ "result": { "type": "object", "value": value } }))
             } else if expression == "document" {
                 Ok(json!({ "result": { "type": "object", "objectId": "document-1" } }))
             } else {
@@ -731,7 +838,11 @@ fn handle_command(
             if scroll && state.user_data_dir.join("fake-no-scroll.txt").exists() {
                 break 'call Err("scrollPostButton was requested where it must not be".to_string());
             }
-            if state.has("button-offscreen") && !state.has("button-stuck") {
+            // 当たり判定の取り直し（`probe`）は収集ではないので、スクロールの位置を変えない
+            if params["arguments"][0]["value"]["probe"].is_null()
+                && state.has("button-offscreen")
+                && !state.has("button-stuck")
+            {
                 if state.has("button-rescroll") {
                     // `button-rescroll`: スクロールは、要求した呼び出しの間だけ有効。次に求めない収集では元の位置へ戻る
                     state.page.scrolled = scroll;
@@ -763,6 +874,10 @@ fn handle_command(
                 };
                 view["postButtons"] = json!([{ "top": top, "bottom": bottom }]);
             }
+            if scroll && state.has("two-post-buttons") {
+                view["postButtons"] =
+                    json!([{ "top": 200.0, "bottom": 240.0 }, { "top": 1100.0, "bottom": 1140.0 }]);
+            }
             let probe = params["arguments"][0]["value"]["probe"].clone();
             let value = if probe.is_object() {
                 // 押す直前の当たり判定の取り直し: その点を含む候補（無ければ null）
@@ -777,6 +892,20 @@ fn handle_command(
                 let shifted = state.user_data_dir.join("fake-shift-hit.txt").exists();
                 let hit = match found {
                     Some(c) if shifted && c["testid"] == "ixShift" => like_hit(),
+                    Some(c)
+                        if state.has("post-button-shifts")
+                            && c["testid"] == "tweetButtonInline" =>
+                    {
+                        like_hit()
+                    }
+                    Some(c)
+                        if c["testid"] == "tweetTextarea_0"
+                            && (state.has("composer-covered")
+                                || (state.has("composer-shifts-late")
+                                    && state.page.composer_hovered)) =>
+                    {
+                        like_hit()
+                    }
                     Some(c) => c["hitTarget"].clone(),
                     None => Value::Null,
                 };
@@ -794,6 +923,15 @@ fn handle_command(
             Ok(json!({}))
         }
         "Input.dispatchMouseEvent" => {
+            if text("type") == "mouseMoved"
+                && inside(
+                    COMPOSER_RECT,
+                    params["x"].as_f64().unwrap_or(-1.0),
+                    params["y"].as_f64().unwrap_or(-1.0),
+                )
+            {
+                state.page.composer_hovered = true;
+            }
             if text("type") == "mousePressed" {
                 let x = params["x"].as_f64().unwrap_or(-1.0);
                 let y = params["y"].as_f64().unwrap_or(-1.0);
@@ -821,19 +959,50 @@ fn handle_command(
                     events = click_post_button(&mut state);
                     state.page.held_session = command.get("sessionId").cloned();
                 }
+                if state.page.sort_open && inside(SORT_LATEST_RECT, x, y) {
+                    state.page.sort_open = false;
+                    state.page.sort_chosen = true;
+                    events = open_following(&mut state);
+                }
                 if state.page.path == "/home"
                     && inside(FOLLOWING_TAB_RECT, x, y)
                     && !state.has("following-stale-broken")
                 {
-                    events = open_following(&mut state);
+                    if state.has("human-check-on-tab") {
+                        state.page.path = "/account/access".to_string();
+                        state.page.human_check = true;
+                    } else if has_sort_menu(&state) && following_shown(&state) {
+                        // 選ばれているタブをもう一度押すと、読み込まずにメニューが開く
+                        state.page.sort_open = !state.has("following-sort-stuck");
+                        if state.has("following-sort-inflight") {
+                            events = start_inflight(&mut state);
+                        }
+                    } else {
+                        state.page.following = true;
+                        events = open_following(&mut state);
+                    }
                 }
             }
             Ok(json!({}))
         }
         "Input.dispatchKeyEvent" => {
+            if text("key") == "Enter"
+                && text("type") == "keyDown"
+                && state.page.focused
+                && !state.has("untagged-ui")
+            {
+                // 候補が開いている間の Enter は、改行ではなく候補の選択になる
+                let picked = suggestions_open(&state);
+                state
+                    .page
+                    .composer
+                    .push_str(if picked { "Picked " } else { "\n" });
+                state.page.typeahead_closed = false;
+            }
             // Escape は覆いを閉じる
             if text("key") == "Escape" && text("type") == "rawKeyDown" {
                 state.page.dialog_dismissed = true;
+                state.page.sort_open = false;
                 if !state.has("hashtag-wall-stuck") {
                     state.page.typeahead_closed = true;
                 }
@@ -968,9 +1137,115 @@ fn element(idx: usize, tag: &str, testid: &str, role: &str, rect: [f64; 4]) -> V
     })
 }
 
+/// `hashtag-wall` の場面で、本文が #… で終わり、候補が開いているか
+fn suggestions_open(state: &State) -> bool {
+    let page = &state.page;
+    let tag_end = page
+        .composer
+        .rsplit(char::is_whitespace)
+        .next()
+        .is_some_and(|w| w.starts_with('#') && w.len() > 1);
+    (state.has("hashtag-wall") || state.has("hashtag-wall-stuck"))
+        && tag_end
+        && !page.typeahead_closed
+}
+
+/// HTML に埋め込まれた最初のページを読めず、続きのページの応答が先に届く場面か
+fn first_page_lost(state: &State) -> bool {
+    ["read-first-lost", "read-first-changed"]
+        .iter()
+        .any(|scene| state.has(scene))
+}
+
+/// DOM 方式の場面で画面に出る投稿の ID（`read-dom` は一覧に 700、`detail-dom-late` は 3 回目の収集から開いた投稿）
+fn dom_posts(state: &State) -> Vec<String> {
+    let detail = state.page.path.strip_prefix("/i/status/");
+    if state.has("read-dom-mixed") || first_page_lost(state) && detail.is_none() {
+        // 一覧の始めなら 900・899、一番下なら 896・895 が見える
+        let top = 900 - state.page.read.shown;
+        if state.has("read-mixed-burst") && !state.page.read.burst.get() {
+            return vec![top.to_string()];
+        }
+        if state.has("read-dom-promoted") {
+            return vec!["555".to_string(), top.to_string(), (top - 1).to_string()];
+        }
+        return vec![top.to_string(), (top - 1).to_string()];
+    }
+    if state.has("read-dom") {
+        let shown = state.page.dom_shown.get();
+        return vec![shown.unwrap_or_else(|| dom_target(state)).to_string()];
+    }
+    detail
+        .filter(|_| state.has("detail-dom-late") && state.page.views.get() >= 3)
+        .map(str::to_string)
+        .into_iter()
+        .collect()
+}
+
+/// `read-dom` の画面に、描画が終われば出る投稿。`read-dom-stale` のホームは「おすすめ」600・人気順 650・最新 700
+fn dom_target(state: &State) -> &'static str {
+    let lags = state.has("read-dom-stale") || state.has("read-dom-stuck");
+    if !lags || state.page.path != "/home" {
+        "700"
+    } else if !following_shown(state) {
+        "600"
+    } else if has_sort_menu(state) && !sorted_by_latest(state) {
+        "650"
+    } else {
+        "700"
+    }
+}
+
+/// `read-dom-stale` の描画の遅れ: 表示を切り替えた後も、2 回読まれるまで前の投稿のまま（`read-dom-stuck` なら最後まで）
+fn advance_dom(state: &State) {
+    let page = &state.page;
+    let target = dom_target(state);
+    if page.dom_shown.get().is_none_or(|shown| shown == target) {
+        page.dom_shown.set(Some(target));
+        page.dom_lag.set(0);
+    } else if !state.has("read-dom-stuck") {
+        page.dom_lag.set(page.dom_lag.get() + 1);
+        if page.dom_lag.get() >= 2 {
+            page.dom_shown.set(Some(target));
+            page.dom_lag.set(0);
+        }
+    }
+}
+
+/// DOM 方式の本文の読み取りの戻り値
+fn dom_contents(state: &State) -> Value {
+    let article =
+        |path: String, text: &str| json!({ "nested": false, "links": [path], "text": text });
+    let mut out = Vec::new();
+    // 投稿ではない article（status へのリンクが無い）
+    if state.has("read-dom") && !state.has("read-dom-mixed") {
+        out.push(json!({ "nested": false, "links": [], "text": "off screen text" }));
+    }
+    for (i, id) in dom_posts(state).into_iter().enumerate() {
+        let mut shown = article(format!("/carol/status/{id}"), "window text");
+        // `read-dom-promoted`: 先頭は広告。印は最初に読まれたときだけ付いている
+        let first = !state.page.read.burst.get();
+        shown["ad"] = json!(state.has("read-dom-promoted") && i == 0 && first);
+        out.push(shown);
+    }
+    // `read-mixed-burst`: 1 回読んだ後に、残りの投稿が描画される。`read-dom-promoted`: 広告の印が外れる
+    state.page.read.burst.set(true);
+    Value::Array(out)
+}
+
 /// `page_script.js` の戻り値の形（`{v:1, page, candidates}`）で、場面に応じた画面を返す
 fn page_view(state: &State) -> Value {
+    let checked_on_upload = state.has("human-check-on-upload") && state.page.attachments > 0;
+    if state.has("human-check") || state.page.human_check || checked_on_upload {
+        return json!({
+            "v": 1,
+            "page": { "host": "x.com", "path": "/account/access", "width": 1280, "height": 800, "ready": "complete" },
+            "truncated": false,
+            "candidates": [],
+        });
+    }
     let page = &state.page;
+    page.views.set(page.views.get() + 1);
     let mut candidates: Vec<Value> = Vec::new();
     let signed_out = state.has("login-wall");
     let path = if signed_out {
@@ -1002,15 +1277,61 @@ fn page_view(state: &State) -> Value {
         if !state.has("no-profile-link") {
             candidates.push(profile);
         }
-        if page.path == "/home" {
+        for (i, id) in dom_posts(state).into_iter().enumerate() {
+            let top = 300.0 + 100.0 * i as f64;
+            let mut article = element(
+                candidates.len(),
+                "article",
+                "",
+                "",
+                [100.0, top, 400.0, 100.0],
+            );
+            article["author"] = json!("@carol");
+            candidates.push(article);
+            let mut link = element(
+                candidates.len(),
+                "a",
+                "",
+                "link",
+                [110.0, top + 10.0, 40.0, 20.0],
+            );
+            link["inArticle"] = json!(true);
+            link["hrefPath"] = json!(format!("/carol/status/{id}"));
+            candidates.push(link);
+        }
+        // `following-tabs-late`: ホームのタブは 2 回目の収集から出る
+        if page.path == "/home" && !(state.has("following-tabs-late") && page.views.get() < 2) {
             // ホームのタブ（1 番目が選ばれている「おすすめ」、2 番目が「フォロー中」）
-            for (rect, selected) in [(FOR_YOU_TAB_RECT, true), (FOLLOWING_TAB_RECT, false)] {
+            let following = following_shown(state);
+            for (rect, selected) in [
+                (FOR_YOU_TAB_RECT, !following),
+                (FOLLOWING_TAB_RECT, following),
+            ] {
                 let mut tab = element(candidates.len(), "div", "", "tab", rect);
                 tab["selected"] = json!(selected);
+                // `following-sort-late`: メニューの印は 3 回目の収集から付く
+                if has_sort_menu(state)
+                    && !(state.has("following-sort-late") && page.views.get() < 3)
+                {
+                    tab["expanded"] = json!(selected && page.sort_open);
+                }
                 candidates.push(tab);
             }
+            if page.sort_open {
+                let latest = sorted_by_latest(state);
+                for (rect, checked) in [(SORT_LATEST_RECT, latest), (SORT_POPULAR_RECT, !latest)] {
+                    let mut item = element(candidates.len(), "div", "", "menuitemradio", rect);
+                    item["checked"] = json!(checked);
+                    candidates.push(item);
+                }
+            }
         }
-        let mut composer = element(1, "div", "tweetTextarea_0", "textbox", COMPOSER_RECT);
+        let composer_tag = if state.has("untagged-ui") {
+            "textarea"
+        } else {
+            "div"
+        };
+        let mut composer = element(1, composer_tag, "tweetTextarea_0", "textbox", COMPOSER_RECT);
         composer["value"] = json!(page.composer);
         composer["valueLength"] = json!(page.composer.chars().count());
         composer["focused"] = json!(page.focused);
@@ -1024,15 +1345,7 @@ fn page_view(state: &State) -> Value {
         // `button-offscreen`: スクロールされるまで、投稿ボタンは窓の外にあって候補に出ない
         // `hashtag-wall`（`hashtag-wall-stuck` は Escape で閉じない）: 本文が #… で終わると、候補（listbox・typeaheadResult）と、
         // 外側クリック用の透明な全画面の要素（testid・role 無し。position:fixed）が出て、投稿ボタンを覆う
-        let tag_end = page
-            .composer
-            .rsplit(|c: char| c.is_whitespace())
-            .next()
-            .is_some_and(|w| w.starts_with('#') && w.len() > 1);
-        let wall = (state.has("hashtag-wall") || state.has("hashtag-wall-stuck"))
-            && tag_end
-            && !page.typeahead_closed;
-        if wall {
+        if suggestions_open(state) {
             button["hit"] = json!(false);
             button["coveredBy"] = json!({ "tag": "div", "testid": "", "role": "" });
             let mut listbox = element(
@@ -1080,6 +1393,20 @@ fn page_view(state: &State) -> Value {
             // page_script.js の `closest` は要素自身も含むので、入れ物自身も true
             box_["inAttachments"] = json!(true);
             candidates.push(box_);
+        }
+        // `untagged-preview`: testid の無い画面の投稿欄に、頼んでいない画像のプレビューが付いている（`page_script.js` が
+        // プレビュー自身に `attachments` を付けて返す形）
+        if state.has("untagged-preview") {
+            let mut preview = element(
+                candidates.len(),
+                "img",
+                "attachments",
+                "img",
+                [100.0, 300.0, 100.0, 100.0],
+            );
+            preview["inComposer"] = json!(true);
+            preview["inAttachments"] = json!(true);
+            candidates.push(preview);
         }
         // `attachments-outside`: 投稿欄の外（タイムラインの投稿など）にも、入れ物と画像の枠がある
         if state.has("attachments-outside") {
@@ -1293,6 +1620,25 @@ fn account_menu_elements(start: usize) -> Vec<Value> {
     let logout = push("a", "", "link", "Exit", [320.0, 730.0, 100.0, 20.0]);
     out[switch]["hrefPath"] = json!("/account/switch");
     out[logout]["hrefPath"] = json!("/logout");
+    // 覆いの外の、`@` を含むボタンと購読の testid のボタン
+    let mut push = |testid: &str, name: &str, rect: [f64; 4]| {
+        let mut e = element(start + out.len(), "button", testid, "button", rect);
+        e["name"] = json!(name);
+        out.push(e);
+    };
+    push("", "Card of @bob_card", [460.0, 700.0, 100.0, 20.0]);
+    push("99-subscribe", "Perks", [460.0, 730.0, 100.0, 20.0]);
+    push("", "Turn on notifications", [460.0, 670.0, 100.0, 20.0]);
+    // プロフィールの「More」の先にある、相手への設定の項目
+    let mut hide = element(
+        start + out.len(),
+        "div",
+        "",
+        "menuitem",
+        [580.0, 700.0, 120.0, 20.0],
+    );
+    hide["name"] = json!("Turn off reposts");
+    out.push(hide);
     out
 }
 
@@ -1387,8 +1733,13 @@ fn next_request_id(state: &mut State) -> String {
 
 /// 一覧の応答の本文（`TimelineAddEntries` の項目に投稿を並べる。`PROMOTED` は広告の項目）
 fn timeline_body(ids: &[u64]) -> Value {
+    let pinned = ids
+        .iter()
+        .find(|id| **id & PINNED != 0)
+        .map(|id| id & !PINNED);
     let entries: Vec<Value> = ids
         .iter()
+        .filter(|id| **id & PINNED == 0)
         .map(|id| {
             if *id == CURSOR {
                 json!({ "entryId": "cursor-bottom-1", "content": {
@@ -1399,28 +1750,93 @@ fn timeline_body(ids: &[u64]) -> Value {
                     "tweet_results": { "result": { "__typename": "Tweet", "rest_id": "5000",
                         "legacy": { "full_text": "ad text" } } } } } })
             } else {
-                json!({ "entryId": format!("tweet-{id}"), "content": { "itemContent": {
-                    "tweet_results": { "result": {
-                        "__typename": "Tweet",
-                        "rest_id": id.to_string(),
-                        "core": { "user_results": { "result": { "__typename": "User", "rest_id": "501",
-                            "core": { "screen_name": "carol", "name": "Carol" } } } },
-                        "legacy": {
-                            "created_at": "Wed Oct 10 20:19:24 +0000 2018",
-                            "full_text": format!("page text {id}"),
-                            "is_quote_status": false,
-                        } } } } } })
+                tweet_entry(*id)
             }
         })
         .collect();
-    json!({ "data": { "timeline": { "instructions": [
-        { "type": "TimelineAddEntries", "entries": entries }
-    ] } } })
+    let mut instructions = vec![json!({ "type": "TimelineAddEntries", "entries": entries })];
+    if let Some(id) = pinned {
+        instructions.push(json!({ "type": "TimelinePinEntry", "entry": tweet_entry(id) }));
+    }
+    json!({ "data": { "timeline": { "instructions": instructions } } })
+}
+
+fn tweet_entry(id: u64) -> Value {
+    json!({ "entryId": format!("tweet-{id}"), "content": { "itemContent": {
+        "tweet_results": { "result": tweet_entry_result(id) } } } })
+}
+
+fn tweet_entry_result(id: u64) -> Value {
+    json!({
+        "__typename": "Tweet",
+        "rest_id": id.to_string(),
+        "core": { "user_results": { "result": { "__typename": "User", "rest_id": "501",
+            "core": { "screen_name": "carol", "name": "Carol" } } } },
+        "legacy": {
+            "created_at": "Wed Oct 10 20:19:24 +0000 2018",
+            "full_text": format!("page text {id}"),
+            "is_quote_status": false,
+        }
+    })
+}
+
+/// 一覧の応答の本文を、新しい画面の形（snake_case の欄・`details`）に書き換える
+fn relay_body(old: &Value) -> Value {
+    match old {
+        Value::Array(items) => items.iter().map(relay_body).collect(),
+        Value::Object(map) if map.contains_key("rest_id") && map.contains_key("legacy") => json!({
+            "__typename": "Tweet",
+            "rest_id": map["rest_id"],
+            "core": map.get("core"),
+            "details": { "created_at_ms": 1_539_202_764_000_i64, "full_text": map["legacy"]["full_text"] },
+            "legacy": { "conversation_id_str": map["rest_id"] },
+        }),
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, value)| {
+                let key = match key.as_str() {
+                    "entryId" => "entry_id",
+                    "cursorType" => "cursor_type",
+                    "promotedMetadata" => "promoted_metadata",
+                    other => other,
+                };
+                (key.to_string(), relay_body(value))
+            })
+            .collect(),
+        other => other.clone(),
+    }
+}
+
+/// `read-relay`: ページの HTML（一覧の最初の応答が、開始と完了の組で埋め込まれている）の Network イベント
+fn relay_document(state: &mut State, url: &str, operation: &str, body: &Value) -> Vec<Value> {
+    // JS の文字列リテラル（JSON の文字列の書き方に、`<` の書き換えを足したもの）
+    let literal = |text: &str| json!(text).to_string().replace('<', "\\x3C");
+    let key = literal("fakeQuery{\"count\":20}");
+    let value = literal(&relay_body(body).to_string());
+    let html = format!(
+        "<!DOCTYPE html><html><body><p>page</p>\
+         <script>$_TSR.router=[$R[1]={{kind:0,requestId:0,key:\"v\",name:\"viewerQuery\"}},\
+         $R[2]={{kind:0,requestId:3,key:{key},name:\"{operation}\"}}]</script>\
+         <script>($R=>$R[3].next($R[4]={{kind:1,requestId:3,key:{key},\
+         result:$R[5]={{kind:0,value:{value}}}}}))($R[\"tsr\"])</script></body></html>"
+    );
+    let id = next_request_id(state);
+    let status = if state.has("read-429") { 429 } else { 200 };
+    state.page.bodies.insert(id.clone(), html);
+    let mut events = network_events(&id, url, "GET", Some(status));
+    events[0]["params"]["type"] = json!("Document");
+    events
 }
 
 /// 場面ごとの一覧のページ（スクロールで 1 ページずつ出る）
 fn read_pages(state: &State) -> Vec<Vec<u64>> {
-    if state.has("read-zero") || state.has("read-errors-only") || state.has("read-data-empty") {
+    if state.page.path == "/home" && has_sort_menu(state) && !sorted_by_latest(state) {
+        // 人気順の一覧（最新順の結果に混ざってはならない）
+        vec![vec![111], vec![110], vec![]]
+    } else if state.has("read-zero")
+        || state.has("read-errors-only")
+        || state.has("read-data-empty")
+    {
         vec![vec![]]
     } else if state.has("read-empty-late") {
         // 先頭ページは空で Bottom cursor があり、最初のスクロールでは応答が無く（SILENT）、次のスクロールで投稿が届く
@@ -1428,6 +1844,16 @@ fn read_pages(state: &State) -> Vec<Vec<u64>> {
     } else if state.has("read-empty-stuck") {
         // 先頭ページは空で Bottom cursor があり、次のページは来ない
         vec![vec![CURSOR]]
+    } else if state.has("read-pinned-long") {
+        // 70 件を 10 件ずつ。固定した 850 は、本来の位置にも出る
+        let ids: Vec<u64> = (831..=900).rev().collect();
+        let mut pages: Vec<Vec<u64>> = ids.chunks(10).map(<[u64]>::to_vec).collect();
+        pages[0].insert(0, 850 | PINNED);
+        pages.push(vec![]);
+        pages
+    } else if state.has("read-stuck-next") {
+        // 次のページは要求だけが出て終わらない（`next_read_page`）
+        vec![vec![900, 899, 898]]
     } else if state.has("read-empty-first") {
         // 先頭ページは空で Bottom cursor があり、次のページに投稿がある
         vec![vec![CURSOR], vec![900, 899, 898], vec![]]
@@ -1438,10 +1864,27 @@ fn read_pages(state: &State) -> Vec<Vec<u64>> {
     }
 }
 
+/// `read-dom-mixed` で本文を読めるページか。既定は 2 ページ目から、`read-mixed-second` は 2 ページ目だけ読めない
+fn readable_page(state: &State) -> bool {
+    (state.page.read.next == 2) != state.has("read-mixed-second") || state.page.read.next > 2
+}
+
 /// 一覧の応答 1 つ分の Network イベント（`read-429` なら HTTP 429）。要求ヘッダーに Cookie を持たせてある
 fn read_response(state: &mut State, operation: &str, body: Value) -> Vec<Value> {
     let id = next_request_id(state);
-    let url = format!("https://x.com/i/api/graphql/fakeQuery/{operation}");
+    let relay = state.has("read-relay");
+    let url = if relay {
+        format!("https://api.x.com/graphql/fakeQuery/{operation}")
+    } else {
+        format!("https://x.com/i/api/graphql/fakeQuery/{operation}")
+    };
+    // 2 ページ目からの要求は、本物と同じく `variables` に `cursor` を持つ
+    let url = if state.page.read.next > 1 {
+        format!("{url}?variables=%7B%22count%22%3A20%2C%22cursor%22%3A%22fake%22%7D")
+    } else {
+        url
+    };
+    let body = if relay { relay_body(&body) } else { body };
     let (status, body) = if state.has("read-429") {
         (
             429,
@@ -1453,7 +1896,10 @@ fn read_response(state: &mut State, operation: &str, body: Value) -> Vec<Value> 
             200,
             json!({ "errors": [{ "code": 131, "message": "fake x error text" }] }),
         )
-    } else if state.has("read-data-empty") {
+    } else if state.has("read-data-empty")
+        || state.has("detail-dom-late")
+        || state.has("read-dom") && !(state.has("read-dom-mixed") && readable_page(state))
+    {
         (200, json!({ "data": {} }))
     } else {
         (200, body)
@@ -1473,13 +1919,23 @@ fn open_read_page(state: &mut State, url: &str) -> Vec<Value> {
             // 本人確認のホームの読み込みで、「フォロー中」の応答が先に出ていた（切り替えとは無関係）
             return read_response(state, "HomeLatestTimeline", timeline_body(&[111]));
         }
-        return Vec::new();
+        if !state.has("following-selected") {
+            if state.has("following-inflight") {
+                return start_inflight(state);
+            }
+            return Vec::new();
+        }
     }
     if state.has("read-silent") || state.has("read-rate-screen") {
         return Vec::new();
     }
     let single = path.strip_prefix('/').filter(|rest| !rest.contains('/'));
-    let operation = if path == "/search" {
+    let relay = state.has("read-relay");
+    let operation = if path == "/home" {
+        "HomeLatestTimelineQuery"
+    } else if path == "/search" && relay {
+        "SearchByRawQuery"
+    } else if path == "/search" {
         "SearchTimeline"
     } else if path.starts_with("/i/status/") {
         "TweetDetail"
@@ -1493,34 +1949,130 @@ fn open_read_page(state: &mut State, url: &str) -> Vec<Value> {
     if operation == "TweetDetail" {
         // 詳細は 1 回の応答に、開いた投稿（`detail-missing` なら別の投稿）を載せる
         let id: u64 = path.trim_start_matches("/i/status/").parse().unwrap_or(2);
-        let shown = if state.has("detail-missing") { 2 } else { id };
+        // `detail-silent-503`: 投稿 503 は応答が来ない。`detail-partial-503`: 別の投稿の応答だけが来る
+        if state.has("detail-silent-503") && id == 503 {
+            return Vec::new();
+        }
+        let missing = state.has("detail-missing") || (state.has("detail-partial-503") && id == 503);
+        let shown = if missing { 2 } else { id };
+        if relay {
+            let mut events = relay_document(state, url, operation, &timeline_body(&[shown]));
+            if state.has("detail-late") {
+                for _ in 0..60 {
+                    let noise = next_request_id(state);
+                    let url = "https://pbs.twimg.com/media/noise.jpg";
+                    events.extend(network_events(&noise, url, "GET", Some(200)));
+                }
+                events.extend(read_response(
+                    state,
+                    operation,
+                    json!({"errors": [{"code": 34}]}),
+                ));
+            }
+            return events;
+        }
         return read_response(state, operation, timeline_body(&[shown]));
     }
     state.page.read = ReadModel {
         operation,
         pages: read_pages(state),
         next: 0,
+        shown: 0,
+        burst: std::cell::Cell::new(false),
     };
-    next_read_page(state)
+    if relay {
+        let first = timeline_body(&state.page.read.pages[0]);
+        state.page.read.next = 1;
+        let mut events = relay_document(state, url, operation, &first);
+        if first_page_lost(state) || state.has("read-first-late") {
+            let id = events[0]["params"]["requestId"].as_str().unwrap_or("");
+            let mut finished = Vec::new();
+            if state.has("read-first-late") {
+                // HTML の読み込みが、続きのページの応答より後に終わる
+                finished.extend(events.pop());
+            } else if state.has("read-first-changed") {
+                // 埋め込みの形が変わって、結果が見つからない
+                let html = "<!DOCTYPE html><html><body></body></html>".to_string();
+                state.page.bodies.insert(id.to_string(), html);
+            } else {
+                // Chrome が HTML の本文を破棄した
+                state.page.bodies.remove(id);
+            }
+            let mut next = next_read_page(state);
+            if state.has("read-first-post") {
+                next[0]["params"]["request"]["method"] = json!("POST");
+            }
+            events.extend(next);
+            events.extend(finished);
+        }
+        return events;
+    }
+    let mut events = Vec::new();
+    if state.has("read-stale-loader") {
+        // 遷移前の文書（別の loaderId）が出した同じ操作の要求が、遷移の確定前に混ざる
+        events = read_response(state, operation, timeline_body(&[111]));
+        events[0]["params"]["loaderId"] = json!("loader-old");
+    }
+    events.extend(next_read_page(state));
+    events
 }
 
-/// 「フォロー中」のタブを押した: HomeLatestTimeline の最初の応答
+/// ホームで「フォロー中」が選ばれているか
+fn following_shown(state: &State) -> bool {
+    state.has("following-selected") || state.page.following
+}
+
+/// 「フォロー中」のタブが並べ替えのメニューを持つ画面か
+fn has_sort_menu(state: &State) -> bool {
+    ["popular", "latest", "stuck"]
+        .iter()
+        .any(|kind| state.has(&format!("following-sort-{kind}")))
+}
+
+fn sorted_by_latest(state: &State) -> bool {
+    state.has("following-sort-latest") || state.page.sort_chosen
+}
+
+/// 「フォロー中」のタブを押した・並べ替えを変えた: HomeLatestTimeline の最初の応答
 fn open_following(state: &mut State) -> Vec<Value> {
     if state.has("read-silent") || state.has("read-rate-screen") {
         return Vec::new();
     }
     state.page.read = ReadModel {
-        operation: "HomeLatestTimeline",
+        operation: if state.has("read-relay") {
+            "HomeLatestTimelineQuery"
+        } else {
+            "HomeLatestTimeline"
+        },
         pages: read_pages(state),
         next: 0,
+        shown: 0,
+        burst: std::cell::Cell::new(false),
     };
-    next_read_page(state)
+    let mut events = next_read_page(state);
+    // 切り替えの前から通信中だった要求は、切り替え後の応答より後に終わる
+    events.append(&mut state.page.inflight);
+    events
+}
+
+/// 切り替えの前の一覧（投稿 111 だけ）の要求を出し、完了は次の切り替えまで保留する
+fn start_inflight(state: &mut State) -> Vec<Value> {
+    let mut events = read_response(state, "HomeLatestTimeline", timeline_body(&[111]));
+    state.page.inflight = events.split_off(1);
+    events
 }
 
 /// 一覧の次のページの応答（もう無ければ何も出さない）
 fn next_read_page(state: &mut State) -> Vec<Value> {
     let read = &state.page.read;
     let Some(ids) = read.pages.get(read.next).cloned() else {
+        if state.has("read-stuck-next") && read.next == 1 {
+            let operation = read.operation;
+            state.page.read.next += 1;
+            let id = next_request_id(state);
+            let url = format!("https://x.com/i/api/graphql/fakeQuery/{operation}");
+            return network_events(&id, &url, "GET", None);
+        }
         return Vec::new();
     };
     let operation = read.operation;
@@ -1609,9 +2161,20 @@ fn click_post_button(state: &mut State) -> Vec<Value> {
         return Vec::new();
     }
     let id = next_request_id(state);
-    let url = "https://x.com/i/api/graphql/fakeQuery/CreateTweet";
-    let created =
-        json!({"data":{"create_tweet":{"tweet_results":{"result":{"rest_id":"1234567890"}}}}});
+    let note = state.has("post-note");
+    let url = if note {
+        "https://api.x.com/graphql/fakeQuery/createTweetNoteTweetMutation"
+    } else if state.has("untagged-ui") {
+        "https://api.x.com/graphql/fakeQuery/CreateTweet"
+    } else {
+        "https://x.com/i/api/graphql/fakeQuery/CreateTweet"
+    };
+    let field = if note {
+        "notetweet_create"
+    } else {
+        "create_tweet"
+    };
+    let created = json!({"data":{field:{"tweet_results":{"result":{"rest_id":"1234567890"}}}}});
     let (status, body): (Option<u16>, Option<Value>) = if state.has("post-noresponse") {
         (None, None)
     } else if state.has("post-226") {

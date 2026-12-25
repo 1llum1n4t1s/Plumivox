@@ -23,9 +23,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 fn home() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    crate::config::absolute_dir(std::env::var_os("USERPROFILE"))
         .or_else(dirs::home_dir)
         .unwrap_or_default()
 }

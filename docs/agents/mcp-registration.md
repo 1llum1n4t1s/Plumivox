@@ -4,9 +4,10 @@ Setup（Velopack）が Claude Code・Codex へ`plumivox`を登録する処理（
 
 ## 登録
 
-- `plumivox`登録（`--stdio`付き）は Plumivox のもの。公式CLI（`claude mcp add --scope user`・`codex mcp add`）で登録し、設定ファイルを直接書き換えない。登録前に`mcp get plumivox`で確かめ、この実行ファイルを指す登録は触らず、別の場所（旧プラグインの`dist`など）を指す同名の登録だけを remove → add で置き換える。
+- `plumivox`登録（`--stdio`付き）は Plumivox のもの。公式CLI（`claude mcp add --scope user`・`codex mcp add`）で登録し、設定ファイルを直接書き換えない。登録前に`mcp get plumivox`で確かめ、この実行ファイルを指す登録は触らず、別の場所（旧プラグインの`dist`など）を指す同名の登録だけを remove → add で置き換える。`mcp get`の出力では、パスの前後が行頭・行末・空白・引用符（前側は`\\?\`も可）の出現だけを自分とみなす。状態ファイルと Run 値の導入先は実体を解決して比べ（解決できなければ Windows は大小・区切りを揃えた字面）、同じ実体の別の綴りを導入の移動とみなさない。`mcp get`の出力との照合には、実体を解決したパスと、状態ファイルの登録時のパス（同じ実体のときだけ）も使う。
+- `mcp get`の非0終了は、出力が`No MCP server named "plumivox"`（claude）・`No MCP server named 'plumivox'`（codex）・`No MCP server found with name: plumivox`（古い claude）のときだけ「登録なし」とする。それ以外は、登録では`add`を試み、解除では失敗に数える。CLI の出力は診断ログや応答へ出さない。
 - ログオン時の Run 値`<packId> Update`（`"<SystemRoot>\System32\conhost.exe" --headless "<exe>" --update-apply`）は、別の導入を指す値を上書き・削除しない。
-- アンインストールと`--uninstall-setup --apply`は自分を指す登録だけを外し、データフォルダーは残す。`off`でも解除は行う。
+- アンインストールと`--uninstall-setup --apply`は自分を指す登録だけを外し、データフォルダーは残す。`off`でも解除は行う。`--uninstall-setup --apply`は CLI 1回30秒で、解除に失敗が残れば（CLI が無い・登録が無い・別の登録を残した場合は含めない）`status: incomplete`・終了コード1。アンインストールフックは3秒・終了コード0のまま。
 - 旧プラグイン（`plumivox@<マーケットプレイス>`）が有効なままかは`src/app_update/legacy.rs`が両 CLI の設定を読み取りだけで検知して警告する（診断ログ・起動時の案内・状態ファイルの`legacyPlugins`）。設定は自動で書き換えない。
 
 ## Toolport 判定

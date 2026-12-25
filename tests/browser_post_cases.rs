@@ -787,6 +787,14 @@ async fn posting(h: &mut Harness) -> Result<()> {
                     && e["nextStep"].is_string(),
                 "Unexpected result: {e}"
             );
+            // 投稿済みの案内は、呼び直しを促す文に置き換わらない
+            ensure!(
+                e["nextStep"].as_str().is_some_and(|s| {
+                    s.contains("Do not call post_tweet again")
+                        && !s.contains("call this tool again")
+                }),
+                "The next step was replaced: {e}"
+            );
             no_fakes(&e.to_string())?;
             ensure!(post_clicks(&env.trace("alice")) == 1, "Expected one click");
             env.scene("alice", "post-ok")?;
@@ -836,6 +844,88 @@ async fn posting(h: &mut Harness) -> Result<()> {
                 ensure!(v["tweetId"].is_string(), "No post after {scene}: {v}");
                 close(&mut c).await?;
             }
+        }
+    );
+    case!(
+        h,
+        "A post that cannot be ready within its time limit stops without a click",
+        {
+            let env = one_account(h)?;
+            env.scene("alice", "slow-home=5000")?;
+            let mut c = env
+                .spawn(&Opts {
+                    guard_minute_ms: Some(MINUTE_MS),
+                    click_limit_ms: Some("2000"),
+                    ..Opts::default()
+                })
+                .await?;
+            let e = call_err(&c, "post_tweet", text_args("out of time")).await?;
+            ensure!(
+                e["code"] == "BROWSER_TIMEOUT"
+                    && e["postAttempted"] == false
+                    && e["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("nothing was posted")),
+                "Unexpected result: {e}"
+            );
+            ensure!(post_clicks(&env.trace("alice")) == 0, "Clicked");
+            close(&mut c).await?;
+
+            // 画像を送った後の期限切れは、画像の段階の失敗のまま（stage・uploadAttempts を保つ）
+            let env = one_account(h)?;
+            env.scene("alice", "upload-stall")?;
+            let mut c = env
+                .spawn(&Opts {
+                    guard_minute_ms: Some(MINUTE_MS),
+                    click_limit_ms: Some("8000"),
+                    ..Opts::default()
+                })
+                .await?;
+            let args = json!({"text": "stalled image", "images": [env.png]});
+            let e = call_err(&c, "post_tweet", args).await?;
+            ensure!(
+                e["code"] == "IMAGE_UPLOAD_FAILED"
+                    && e["stage"] == "image_upload"
+                    && e["uploadAttempts"] == 1
+                    && e["postAttempted"] == false
+                    && e["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("time limit")),
+                "Unexpected result: {e}"
+            );
+            ensure!(post_clicks(&env.trace("alice")) == 0, "Clicked");
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "A human check stops the post and the reads at once with the sign-in next step",
+        {
+            let env = one_account(h)?;
+            env.scene("alice", "human-check")?;
+            let mut c = env
+                .spawn(&Opts {
+                    guard_minute_ms: Some(MINUTE_MS),
+                    ..Opts::default()
+                })
+                .await?;
+            for (tool, args) in [
+                ("check_session", json!({})),
+                ("get_my_posts", json!({})),
+                ("post_tweet", text_args("human check")),
+            ] {
+                let e = call_err(&c, tool, args).await?;
+                ensure!(
+                    e["code"] == "HUMAN_CHECK_REQUIRED"
+                        && e["browserSession"].is_null()
+                        && e["nextStep"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("login_account") && s.contains("\"main\"")),
+                    "Unexpected result for {tool}: {e}"
+                );
+            }
+            ensure!(post_clicks(&env.trace("alice")) == 0, "Clicked");
+            close(&mut c).await?;
         }
     );
     case!(
@@ -1031,6 +1121,72 @@ async fn image_upload(h: &mut Harness) -> Result<()> {
             let trace = env.trace("alice");
             ensure!(post_clicks(&trace) == 1, "Unexpected click count");
             close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "On the screen without test IDs a multi-line post is sent once and never presses Enter",
+        {
+            let env = one_account(h)?;
+            env.scene("alice", "post-ok,untagged-ui")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(&c, "post_tweet", json!({"text": "one\n\ntwo"})).await?;
+            ensure!(v["tweetId"].is_string(), "No post ID: {v}");
+            let trace = env.trace("alice");
+            ensure!(post_clicks(&trace) == 1, "Unexpected click count");
+            ensure!(
+                !trace
+                    .iter()
+                    .any(|e| e["method"] == "Input.dispatchKeyEvent"
+                        && e["params"]["key"] == "Enter"),
+                "Enter was pressed in the text area"
+            );
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "On the screen without test IDs a long post is confirmed by its own operation",
+        {
+            let env = one_account(h)?;
+            env.scene("alice", "post-ok,untagged-ui,post-note")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(&c, "post_tweet", json!({"text": "long post"})).await?;
+            ensure!(v["tweetId"] == "1234567890", "No post ID: {v}");
+            ensure!(post_clicks(&env.trace("alice")) == 1);
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "The screen without test IDs stops before the click on images, stray previews and a second post button",
+        {
+            let env = one_account(h)?;
+            let image = json!({"text": "with image", "images": [path_str(&env.png)]});
+            let text = json!({"text": "text only"});
+            for (scene, args) in [
+                ("post-ok,untagged-ui", image),
+                ("post-ok,untagged-ui,untagged-preview", text.clone()),
+                ("post-ok,untagged-ui,two-post-buttons", text),
+            ] {
+                // 場面は偽Chromeの起動時に決まるので、場面ごとに起動し直す
+                env.scene("alice", scene)?;
+                let mut c = env.spawn(&Opts::default()).await?;
+                let e = call_err(&c, "post_tweet", args)
+                    .await
+                    .with_context(|| format!("scene {scene}"))?;
+                ensure!(
+                    e["code"] == "BROWSER_UNEXPECTED_SCREEN" && e["postAttempted"] == false,
+                    "Unexpected result for {scene}: {e}"
+                );
+                let trace = env.trace("alice");
+                ensure!(post_clicks(&trace) == 0, "A post was clicked: {scene}");
+                ensure!(
+                    !trace.iter().any(|e| e["method"] == "DOM.setFileInputFiles"),
+                    "A file was chosen: {scene}"
+                );
+                close(&mut c).await?;
+            }
         }
     );
     case!(
@@ -1248,6 +1404,27 @@ async fn post_button(h: &mut Harness) -> Result<()> {
             ensure!(
                 escapes(&trace) == 1,
                 "Expected one Escape: {}",
+                escapes(&trace)
+            );
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "A line ending in a hashtag closes the suggestions before Enter, so the text is typed as given",
+        {
+            let env = one_account(h)?;
+            env.scene("alice", "post-ok,hashtag-wall")?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let text = "first #ClaudeCode\nplain\n#two\n\nlast";
+            let v = call_ok(&c, "post_tweet", json!({"text": text})).await?;
+            ensure!(v["tweetId"].is_string(), "No post ID: {v}");
+            let trace = env.trace("alice");
+            ensure!(post_clicks(&trace) == 1, "Expected exactly one click");
+            // #… で終わる2行の改行の前に1回ずつと、入力の直後に1回
+            ensure!(
+                escapes(&trace) == 3,
+                "Expected three Escapes: {}",
                 escapes(&trace)
             );
             close(&mut c).await?;

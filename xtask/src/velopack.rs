@@ -11,9 +11,13 @@
 //!   （CI では署名用 Secrets を渡す step で cargo・build script を動かさないため、先の step のビルド物を渡す）。
 //! - `velopack-publish`: 公開バケット `plumivox-updates` の `velopack/` へ置く。版付きの成果物は新規作成のみ
 //!   （既存なら内容を照合し、違えば失敗）、固定名（最新を指す Setup・`releases.<channel>.json` など）は
-//!   置き換え、`releases.<channel>.json` を最後に置く。
+//!   置き換え、`releases.<channel>.json` を最後に置く。全て成功した後に旧版を清掃する（`prune.rs`。
+//!   最新と直前の 1 版を残す。失敗は警告にとどめ、配信は成功のまま）。公開済みより古い版は、`--allow-older`
+//!   が無ければ最初の PUT より前に拒否する。
 //! - `test-setup-velopack-e2e`: テスト用 packId で未署名の 9.0.0・9.0.1 を梱包し、
 //!   `tests/setup_velopack_e2e.rs` を起動する（本物の導入・登録・Run キーの値には触れない）。
+mod prune;
+
 use crate::{
     Result, cargo_build, cargo_build_package, quiet,
     r2::{MAX_FILE, PutMode, Store},
@@ -314,28 +318,58 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// nupkg の中の名前を確かめ、署名を検査すべき PE（.exe・.dll）の名前を返す。アプリの
-/// `src/app_update/trust.rs` と同じ条件（曖昧な名前の拒否、主実行ファイルと Squirrel.exe がちょうど1つずつ）。
+/// `src/app_update/trust.rs` と同じ条件（曖昧な名前と Velopack の展開で別の意味になる名前の拒否、
+/// 主実行ファイル・Squirrel.exe・ルートの nuspec がちょうど1つずつ）。
 pub(crate) fn package_pe_names(names: &[String]) -> Result<Vec<String>> {
-    let (mut main, mut updater) = (0, 0);
+    let (mut main, mut updater, mut nuspec) = (0, 0, 0);
     let mut pes = Vec::new();
     for name in names {
-        if name.contains(['\\', ':'])
-            || name.starts_with('/')
-            || name.split('/').any(|part| part == "..")
+        let lower = name.to_ascii_lowercase();
+        let last = name.split('/').count() - 1;
+        let ambiguous = name.contains(['\\', ':', '~'])
+            || !name.is_ascii()
+            || name.split('/').enumerate().any(|(index, part)| {
+                (part.is_empty() && (index != last || last == 0))
+                    || part.ends_with(['.', ' '])
+                    || part.chars().any(char::is_control)
+            });
+        // Velopack は固定されていない `lib[\\/][^\\/]*[\\/]` の最初の一致を取り除いて書き出す。
+        let misplaced_lib = name.match_indices("lib/").any(|(index, found)| {
+            name[index + found.len()..].contains('/')
+                && !(index == 0 && name.starts_with("lib/app/"))
+        });
+        let is_updater = lower.ends_with("squirrel.exe");
+        let is_nuspec = lower.ends_with(".nuspec");
+        if ambiguous
+            || misplaced_lib
+            || lower.ends_with("__symlink")
+            || (is_updater && name != "lib/app/Squirrel.exe")
+            // stub は vpk が題名から名付ける（`pack` の本番とテスト用の題名）。
+            || (lower.ends_with("_executionstub.exe")
+                && ![
+                    "lib/app/Plumivox_ExecutionStub.exe",
+                    "lib/app/Plumivox Velopack Test_ExecutionStub.exe",
+                ]
+                .iter()
+                .any(|stub| name.eq_ignore_ascii_case(stub)))
+            || (is_nuspec && (name.contains('/') || !name.ends_with(".nuspec")))
         {
             return Err(format!("nupkgに許可されない名前があります: {name}").into());
         }
-        let lower = name.to_ascii_lowercase();
         if lower.ends_with(".exe") || lower.ends_with(".dll") {
             pes.push(name.clone());
         }
         main += usize::from(name.eq_ignore_ascii_case("lib/app/plumivox.exe"));
-        updater += usize::from(name.eq_ignore_ascii_case("lib/app/Squirrel.exe"));
+        updater += usize::from(is_updater);
+        nuspec += usize::from(is_nuspec);
     }
     if main != 1 || updater != 1 {
         return Err(
             "nupkgにはlib/app/plumivox.exeとlib/app/Squirrel.exeがちょうど1つずつ必要です".into(),
         );
+    }
+    if nuspec != 1 {
+        return Err("nupkgにはルートの.nuspecがちょうど1つ必要です".into());
     }
     Ok(pes)
 }
@@ -529,6 +563,8 @@ struct PublishOptions {
     channel: String,
     pack_id: String,
     dry_run: bool,
+    /// 公開済みより古い版の配信（ロールバック）を許す。既定では、公開済みの版より古い版は何も置かずに拒否する。
+    allow_older: bool,
 }
 
 impl PublishOptions {
@@ -536,7 +572,7 @@ impl PublishOptions {
         let options = parse_options(
             args,
             &["--packages", "--channel", "--pack-id"],
-            &["--dry-run"],
+            &["--dry-run", "--allow-older"],
         )?;
         let value = |name: &str| options.get(name).cloned().flatten();
         let parsed = Self {
@@ -547,6 +583,7 @@ impl PublishOptions {
             channel: value("--channel").unwrap_or_else(|| "win".into()),
             pack_id: value("--pack-id").unwrap_or_else(|| PROD_PACK_ID.into()),
             dry_run: options.contains_key("--dry-run"),
+            allow_older: options.contains_key("--allow-older"),
         };
         if !parsed
             .channel
@@ -673,8 +710,19 @@ fn publish(options: &PublishOptions) -> Result {
         return Err(format!("{UPDATE_ENV_PREFIX}BUCKETは{UPDATE_BUCKET}にしてください").into());
     }
     let store = Store::from_env_prefix(UPDATE_ENV_PREFIX)?;
+    // 最初の PUT より前に、公開済みより古い版の再配信（旧版の再実行）を拒否する。旧版の成果物は清掃で消えているため、
+    // 版付きの照合で止まらず、固定名の Setup と一覧が旧版へ置き換わってしまう。
+    prune::ensure_not_older(&store, options)?;
     publish_uploads(&store, &options.packages, &uploads)?;
     println!("https://{UPDATE_BUCKET}.kagayoi.com/{FEED_PREFIX} へ公開しました");
+    // 旧版の清掃は配信の全工程に成功した後にだけ行う。補助の処理なので、失敗しても配信は成功のままにする。
+    match prune::prune(&store, options) {
+        Ok(0) => println!("旧版の清掃: 削除する対象はありません"),
+        Ok(count) => println!("旧版の清掃: {count}件を削除しました"),
+        Err(error) => {
+            eprintln!("警告: 旧版の清掃を行いませんでした（配信は成功しています）: {error}")
+        }
+    }
     Ok(())
 }
 
@@ -1134,6 +1182,65 @@ mod tests {
                     "lib/app/native.DLL"
                 ]
             );
+        }
+
+        #[test]
+        fn names_with_unsafe_elements_are_refused() {
+            // src/app_update/trust.rs と同じ例の表。
+            for bad in [
+                "lib/app/..\\x.exe",
+                "lib/../plumivox.exe",
+                "C:/x.exe",
+                "/abs.exe",
+                "lib\\app\\plumivox.exe",
+                "lib/app//x.exe",
+                "lib//app/x",
+                "lib/app/./x",
+                "lib/app/.",
+                "lib/app/..",
+                "lib/app/x.exe.",
+                "lib/app/x.exe ",
+                "lib/app. /x",
+                "lib/app /x",
+                "lib/app/x\n",
+                "lib/app/x\0y",
+                "",
+                "lib/app/dir//",
+                "lib/app/link.__symlink",
+                "lib/app/link.__SYMLINK",
+                "lib/app/dir__symlink",
+                "lib/app/SQ8B64~1.VER",
+                "lib/app/\u{e9}.txt",
+                "lib/app/dir/__symlink",
+                "x.exlib/a/e",
+                "notes/lib/app/x",
+                "lib/app/x.exlib/a/e",
+                "lib/app/lib/x/y",
+                "lib/other/plumivox.exe",
+                "xlib/app/x",
+                "Squirrel.exe",
+                "lib/app/aSquirrel.exe",
+                "tools/SQUIRREL.EXE",
+                "lib/app/b.nuspec",
+                "B.NUSPEC",
+                "lib/app/Update_ExecutionStub.exe",
+                "Update_ExecutionStub.exe",
+            ] {
+                let mut names = base();
+                names.push(bad.into());
+                assert!(package_pe_names(&names).is_err(), "{bad:?}");
+            }
+            let mut names = base();
+            names.push("lib/app/dir/".into());
+            package_pe_names(&names).unwrap();
+        }
+
+        #[test]
+        fn the_manifest_must_appear_exactly_once() {
+            assert!(package_pe_names(&base()[1..]).is_err());
+            let mut names = base();
+            names.push("Other.nuspec".into());
+            assert!(package_pe_names(&names).is_err());
         }
 
         #[test]
@@ -1621,6 +1728,27 @@ mod tests {
         }
     }
 
+    mod publish_options {
+        use super::*;
+
+        fn parse(extra: &[&str]) -> PublishOptions {
+            let packages = work_text();
+            let mut args = vec!["--packages", packages.as_str()];
+            args.extend(extra);
+            PublishOptions::parse(&strings(&args)).unwrap()
+        }
+
+        #[test]
+        fn an_older_version_is_refused_by_default() {
+            assert!(!parse(&[]).allow_older);
+        }
+
+        #[test]
+        fn the_flag_allows_an_older_version() {
+            assert!(parse(&["--allow-older"]).allow_older);
+        }
+    }
+
     mod publish {
         use super::*;
 
@@ -1631,6 +1759,7 @@ mod tests {
                 channel: "win".into(),
                 pack_id: PROD_PACK_ID.into(),
                 dry_run: true,
+                allow_older: false,
             });
             fs::remove_dir_all(directory).unwrap();
             result

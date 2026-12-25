@@ -10,7 +10,7 @@
 //! - 解除は、この実行ファイルを指す登録だけを外す（別の場所を指す登録は保つ）。
 //! - CLI は PATH 上の実行ファイルだけを探す（Windows は `.exe` だけ。スクリプトのラッパーは使わない）。
 //! - どの呼び出しも時間制限付き（[`crate::app_update::process::run`]）。Velopack のフックからは1回3秒、
-//!   フック以外（`--update-apply`・引数なしの起動・stdio の背景スレッド）では30秒。
+//!   フック以外（`--update-apply`・`--uninstall-setup --apply`・引数なしの起動・stdio の背景スレッド）では30秒。
 //!   失敗は例外にせず、結果を文字列で返す（フックの失敗でインストールや更新を止めないため）。
 use crate::app_update::process::{self, RunError};
 use std::{
@@ -47,8 +47,11 @@ fn cli_timeout() -> Duration {
     Duration::from_millis(CLI_TIMEOUT_MS.load(Ordering::SeqCst))
 }
 
-/// CLI を1回実行する。終了コード 0 なら標準出力を Some、非 0 なら None。起動できない・時間切れは Err。
-fn run_cli<S: AsRef<OsStr>>(cli: &Path, args: &[S]) -> Result<Option<String>, RunError> {
+/// 終了した CLI の結果。`Ok` は終了コード 0 の標準出力、`Err` は非 0 のときの出力。
+type Exited = Result<String, String>;
+
+/// CLI を1回実行する。起動できない・時間切れは Err。
+fn run_cli<S: AsRef<OsStr>>(cli: &Path, args: &[S]) -> Result<Exited, RunError> {
     let mut command = Command::new(cli);
     command.args(args);
     // macOS の Setup 版は、インストーラーの `open` やログイン時の launchd から最小限の PATH で起動される
@@ -65,8 +68,8 @@ fn run_cli<S: AsRef<OsStr>>(cli: &Path, args: &[S]) -> Result<Option<String>, Ru
         }
     }
     match process::run(command, cli_timeout(), OUTPUT_LIMIT) {
-        Ok(stdout) => Ok(Some(String::from_utf8_lossy(&stdout).into_owned())),
-        Err(RunError::Failed) => Ok(None),
+        Ok(stdout) => Ok(Ok(String::from_utf8_lossy(&stdout).into_owned())),
+        Err(RunError::Failed(output)) => Ok(Err(String::from_utf8_lossy(&output).into_owned())),
         Err(error) => Err(error),
     }
 }
@@ -79,32 +82,81 @@ fn normalize_for_match(text: &str) -> String {
 /// `mcp get plumivox` で確かめた、今の登録の状態。
 #[derive(Debug, PartialEq, Eq)]
 enum Current {
-    /// 登録が無い（CLI が非 0 で終わった）。
+    /// 登録が無い（CLI が非 0 で終わり、そう述べた）。
     Absent,
     /// この実行ファイルを指している。
     Mine,
     /// 別の場所を指している（旧プラグイン・別の導入先）。
     Foreign,
+    /// CLI が非 0 で終わり、登録の有無が分からない（設定の破損など）。
+    Unknown,
 }
 
-/// `mcp get` の出力から状態を決める（出力の形式に依存しないよう、実行ファイルのパスを含むかだけを見る）。
-fn classify(stdout: Option<&str>, executable: &Path) -> Current {
-    match stdout {
-        None => Current::Absent,
-        Some(text)
-            if normalize_for_match(text)
-                .contains(&normalize_for_match(&executable.to_string_lossy())) =>
-        {
-            Current::Mine
+/// この実行ファイルを指す綴りの候補（比較用に正規化済み）。渡されたパス、実体を解決したパス、
+/// `saved`（登録時のパス。呼び出し元が同じ実体と確かめたものだけを渡す）。
+fn spellings(executable: &Path, saved: Option<&Path>) -> Vec<String> {
+    let resolved = std::fs::canonicalize(executable).ok();
+    [Some(executable), resolved.as_deref(), saved]
+        .into_iter()
+        .flatten()
+        .map(|path| {
+            let text = normalize_for_match(&path.to_string_lossy());
+            match text.strip_prefix("//?/") {
+                Some(rest) => match rest.strip_prefix("unc/") {
+                    Some(share) => format!("//{share}"),
+                    None => rest.to_string(),
+                },
+                None => text,
+            }
+        })
+        .collect()
+}
+
+/// 「`plumivox` は登録されていない」と述べる出力か。claude は `No MCP server named "plumivox"`、
+/// codex は `No MCP server named 'plumivox' found.`、古い claude は `No MCP server found with name: plumivox`。
+fn says_absent(output: &str) -> bool {
+    let output = output.to_ascii_lowercase();
+    [
+        format!("no mcp server named \"{SERVER_NAME}\""),
+        format!("no mcp server named '{SERVER_NAME}'"),
+        format!("no mcp server found with name: {SERVER_NAME}"),
+    ]
+    .iter()
+    .any(|message| output.contains(message))
+}
+
+/// `mcp get` の結果から状態を決める（出力の形式に依存しないよう、実行ファイルのパスがあるかだけを見る）。
+fn classify(exited: Result<&str, &str>, spellings: &[String]) -> Current {
+    match exited {
+        Err(output) if says_absent(output) => Current::Absent,
+        Err(_) => Current::Unknown,
+        Ok(text) => {
+            let text = normalize_for_match(text);
+            if spellings.iter().any(|path| mentions(&text, path)) {
+                Current::Mine
+            } else {
+                Current::Foreign
+            }
         }
-        Some(_) => Current::Foreign,
     }
 }
 
-fn current(cli: &Path, executable: &Path) -> Result<Current, RunError> {
+/// `path` が、前後を行頭・行末・空白・引用符で区切られて現れるか（前側は拡張パスの接頭辞を挟んでもよい）。
+/// 部分一致だけだと、`/Applications/…` の自分が `/Users/x/Applications/…` の別の導入にも一致する。
+fn mentions(text: &str, path: &str) -> bool {
+    let edge = |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || c == '"' || c == '\'');
+    text.match_indices(path).any(|(start, found)| {
+        let before = &text[..start];
+        let before = before.strip_suffix("//?/").unwrap_or(before);
+        edge(before.chars().next_back()) && edge(text[start + found.len()..].chars().next())
+    })
+}
+
+fn current(cli: &Path, spellings: &[String]) -> Result<Current, RunError> {
+    let exited = run_cli(cli, &["mcp", "get", SERVER_NAME])?;
     Ok(classify(
-        run_cli(cli, &["mcp", "get", SERVER_NAME])?.as_deref(),
-        executable,
+        exited.as_deref().map_err(String::as_str),
+        spellings,
     ))
 }
 
@@ -132,14 +184,20 @@ fn mcp_remove_args(claude: bool) -> Vec<&'static str> {
 }
 
 /// 1つの CLI へ登録する。結果は診断ログ用の短い状態名（`unchanged` / `registered` / `replaced`）。
-fn register_one(cli: &Path, executable: &Path, claude: bool) -> Result<&'static str, String> {
+fn register_one(
+    cli: &Path,
+    executable: &Path,
+    saved: Option<&Path>,
+    claude: bool,
+) -> Result<&'static str, String> {
     let describe = |error: RunError| format!("{error:?}");
-    match current(cli, executable).map_err(describe)? {
+    match current(cli, &spellings(executable, saved)).map_err(describe)? {
         Current::Mine => Ok("unchanged"),
-        Current::Absent => {
+        // 有無が分からないときも add は試みる（既にあれば CLI が拒否する）。
+        Current::Absent | Current::Unknown => {
             run_cli(cli, &mcp_add_args(executable, claude))
                 .map_err(describe)?
-                .ok_or_else(|| "mcp add failed".to_string())?;
+                .map_err(|_| "mcp add failed".to_string())?;
             Ok("registered")
         }
         Current::Foreign => {
@@ -147,7 +205,7 @@ fn register_one(cli: &Path, executable: &Path, claude: bool) -> Result<&'static 
             let _ = run_cli(cli, &mcp_remove_args(claude));
             run_cli(cli, &mcp_add_args(executable, claude))
                 .map_err(describe)?
-                .ok_or_else(|| "mcp add failed after removing the previous entry".to_string())?;
+                .map_err(|_| "mcp add failed after removing the previous entry".to_string())?;
             Ok("replaced")
         }
     }
@@ -164,8 +222,12 @@ pub struct SetupOutcome {
 }
 
 /// 指定の CLI だけを登録する（未完了の CLI だけをやり直すために使う）。未知の名前は無視する。
-/// どの失敗も例外にしない。
-pub fn register_tools_for_setup(executable: &Path, tools: &[&str]) -> Vec<SetupOutcome> {
+/// どの失敗も例外にしない。`saved` は [`spellings`] と同じ、登録時のパス。
+pub fn register_tools_for_setup(
+    executable: &Path,
+    saved: Option<&Path>,
+    tools: &[&str],
+) -> Vec<SetupOutcome> {
     let mut outcomes = Vec::new();
     for (tool, claude) in [("claude", true), ("codex", false)] {
         if !tools.contains(&tool) {
@@ -179,7 +241,7 @@ pub fn register_tools_for_setup(executable: &Path, tools: &[&str]) -> Vec<SetupO
             });
             continue;
         };
-        outcomes.push(match register_one(&cli, executable, claude) {
+        outcomes.push(match register_one(&cli, executable, saved, claude) {
             Ok(status) => SetupOutcome {
                 tool,
                 done: true,
@@ -196,20 +258,21 @@ pub fn register_tools_for_setup(executable: &Path, tools: &[&str]) -> Vec<SetupO
 }
 
 /// 1つの CLI から、この実行ファイルを指す登録だけを外す。
-fn unregister_one(cli: &Path, executable: &Path, claude: bool) -> Result<&'static str, String> {
+fn unregister_one(cli: &Path, spellings: &[String], claude: bool) -> Result<&'static str, String> {
     let describe = |error: RunError| format!("{error:?}");
-    match current(cli, executable).map_err(describe)? {
+    match current(cli, spellings).map_err(describe)? {
+        Current::Unknown => Err("mcp get failed".to_string()),
         Current::Absent => Ok("absent"),
         Current::Foreign => Ok("kept (points at another executable)"),
         Current::Mine => {
             if run_cli(cli, &mcp_remove_args(claude))
                 .map_err(describe)?
-                .is_some()
+                .is_ok()
             {
                 return Ok("removed");
             }
             // 非 0 でも、確かめ直して登録が無ければ「既に無い」として扱う。
-            match current(cli, executable).map_err(describe)? {
+            match current(cli, spellings).map_err(describe)? {
                 Current::Absent => Ok("absent"),
                 _ => Err("mcp remove failed".to_string()),
             }
@@ -218,20 +281,26 @@ fn unregister_one(cli: &Path, executable: &Path, claude: bool) -> Result<&'stati
 }
 
 /// アンインストール（フック・`--uninstall-setup --apply`）から呼ぶ解除。導入先の実行ファイルを指す登録だけを
-/// 消し、別の場所（旧プラグインなど）を指す登録は保つ。失敗は例外にせず結果の行で返す。
-pub fn unregister_for_setup(executable: &Path) -> Vec<String> {
+/// 消し、別の場所（旧プラグインなど）を指す登録は保つ。失敗は例外にせず結果の行で返し、2つ目の値で
+/// 失敗があったかを返す（CLI が無い・登録が無い・別の登録を残した場合は失敗ではない）。
+pub fn unregister_for_setup(executable: &Path, saved: Option<&Path>) -> (Vec<String>, bool) {
+    let spellings = spellings(executable, saved);
     let mut lines = Vec::new();
+    let mut failed = false;
     for (tool, claude) in [("claude", true), ("codex", false)] {
         let Some(cli) = find_cli(tool) else {
             lines.push(format!("{tool}: CLI not found on PATH; skipped"));
             continue;
         };
-        lines.push(match unregister_one(&cli, executable, claude) {
+        lines.push(match unregister_one(&cli, &spellings, claude) {
             Ok(status) => format!("{tool}: {status}"),
-            Err(error) => format!("{tool}: failed: {error}"),
+            Err(error) => {
+                failed = true;
+                format!("{tool}: failed: {error}")
+            }
         });
     }
-    lines
+    (lines, failed)
 }
 
 /// その CLI が見つかるか（プロセスを起動しない軽い確認。登録をやり直すべきかの判定に使う）。
@@ -291,24 +360,98 @@ mod tests {
     #[test]
     fn get_output_is_classified_by_the_executable_path_only() {
         let exe = Path::new(r"C:\Users\a\AppData\Local\PlumivoxApp\current\plumivox.exe");
-        assert_eq!(classify(None, exe), Current::Absent);
+        let mine = spellings(exe, None);
         // 大小・区切りの違いは同じ実行ファイルとみなす。
         assert_eq!(
             classify(
-                Some(
+                Ok(
                     "plumivox:\n  Command: c:/users/A/appdata/local/plumivoxapp/current/plumivox.exe\n  Args: --stdio\n"
                 ),
-                exe
+                &mine
             ),
             Current::Mine
         );
         // 旧プラグインの dist を指す登録は別物。
         assert_eq!(
             classify(
-                Some(r"Command: C:\Users\a\.claude\plugins\plumivox\dist\plumivox.exe"),
-                exe
+                Ok(r"Command: C:\Users\a\.claude\plugins\plumivox\dist\plumivox.exe"),
+                &mine
             ),
             Current::Foreign
         );
+    }
+
+    #[test]
+    fn only_a_not_found_message_means_the_entry_is_absent() {
+        for output in [
+            r#"No MCP server named "plumivox". Configured servers: other"#,
+            "Error: No MCP server named 'plumivox' found.",
+            "NO MCP SERVER FOUND WITH NAME: plumivox",
+        ] {
+            assert_eq!(classify(Err(output), &[]), Current::Absent, "{output}");
+        }
+        for output in [
+            "",
+            "Error: failed to load configuration",
+            r#"No MCP server named "other""#,
+        ] {
+            assert_eq!(classify(Err(output), &[]), Current::Unknown, "{output}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn another_spelling_of_the_same_file_is_mine() {
+        let dir = crate::test_dir::TestDir::new("connect-junction");
+        let real = dir.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("plumivox.exe"), b"x").unwrap();
+        let link = dir.join("link");
+        crate::app_update::windows_junction::directory_junction(&link, &real).unwrap();
+        let command = |path: &Path| format!("Command: {}", path.display());
+        let through_link = link.join("plumivox.exe");
+        let direct = std::fs::canonicalize(real.join("plumivox.exe")).unwrap();
+        // 実体を解決した綴りと、登録時の綴り。
+        let resolved = classify(Ok(&command(&direct)), &spellings(&through_link, None));
+        let recorded = classify(
+            Ok(&command(&through_link)),
+            &spellings(&direct, Some(&through_link)),
+        );
+        std::fs::remove_dir(&link).unwrap();
+        assert_eq!(resolved, Current::Mine);
+        assert_eq!(recorded, Current::Mine);
+    }
+
+    #[test]
+    fn a_path_that_only_contains_the_executable_is_foreign() {
+        let exe = Path::new("/Applications/Plumivox.app/Contents/MacOS/plumivox");
+        let classify_line = |line: &str| classify(Ok(line), &spellings(exe, None));
+        for mine in [
+            "  Command: /Applications/Plumivox.app/Contents/MacOS/plumivox\n  Args: --stdio",
+            "command: \"/Applications/Plumivox.app/Contents/MacOS/plumivox\"",
+            "/Applications/Plumivox.app/Contents/MacOS/plumivox --stdio",
+            "Command: '/Applications/Plumivox.app/Contents/MacOS/plumivox'\r\n",
+        ] {
+            assert_eq!(classify_line(mine), Current::Mine, "{mine}");
+        }
+        for foreign in [
+            "Command: /Users/x/Applications/Plumivox.app/Contents/MacOS/plumivox",
+            "Command: /Applications/Plumivox.app/Contents/MacOS/plumivox-old",
+            "Command: /Applications/Plumivox.app/Contents/MacOS/plumivox.bak",
+        ] {
+            assert_eq!(classify_line(foreign), Current::Foreign, "{foreign}");
+        }
+        // 空白を含むパスと、拡張パスの接頭辞。
+        let exe = Path::new(r"C:\Users\a b\current\plumivox.exe");
+        for mine in [
+            r"Command: C:\Users\a b\current\plumivox.exe",
+            r"Command: \\?\C:\Users\a b\current\plumivox.exe",
+        ] {
+            assert_eq!(
+                classify(Ok(mine), &spellings(exe, None)),
+                Current::Mine,
+                "{mine}"
+            );
+        }
     }
 }
