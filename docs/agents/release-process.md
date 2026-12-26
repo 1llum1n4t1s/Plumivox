@@ -6,6 +6,7 @@ Plumivox のリリース・Windows 配布（Setup）・R2 への成果物保存�
 - Windows x64・macOS arm64本体のCI成果物（`windows-x64`・`macos-arm64`）は`distribution.yml`から非公開R2（`plumivox-artifacts`）へ保存する。CIのjobは`guard`・`unix`（`macos-latest`だけ）・`windows`・`velopack`。`distribution.yml`は`main`のコミットに付けた軽量タグ`v<版>`の push（同じタグでの手動再実行を含む）で起動し、Setupの配信は同じワークフローの`velopack` jobが`windows` jobの成功後に公開R2（`plumivox-updates`）の`velopack/`へ書く。`main`の手動起動はmacOSの非公開成果物だけを作る。`v<版>`タグの push は公開操作なので、`vava`（版の更新・公開の依頼）でだけ行う。CIの手順はRustで実行し、PowerShellスクリプトを使わない。プラグインの起動時ダウンロードへは切り替えない。設定・取得・保持は [distribution.md](../distribution.md) を参照する。R2の実操作・Setupの公開・CI起動は依頼に含まれる場合だけ行う。
 - 配布CIは実Windowsと実macOSで各OSのE2E（偽Chrome）を実行する。検証後にfixture機能なしで正式配布物を再ビルドする。Keychain・SSH・Linuxの工程は無い。
 - 実R2通信・配布CI起動はローカル検証とは別に報告する。
+- macOSのプラグイン利用者は`main`の`dist/plumivox`をそのまま実行し、Windowsでの`cargo xtask build`も配布CIもこのファイルを更新しない。版を公開するときは、版のコミットからApple Silicon Macでビルドし直したものを`main`に反映して、完了とする（怠ると利用者が旧版のまま残る）。ビルドできない場合は未反映として報告する。
 
 ## Setup（Velopack）の梱包と公開
 
