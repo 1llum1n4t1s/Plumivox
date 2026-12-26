@@ -36,6 +36,8 @@ pub const UPLOAD_HOST: &str = "upload.x.com";
 pub const UPLOAD_INIT: &str = "INIT";
 pub const UPLOAD_APPEND: &str = "APPEND";
 pub const UPLOAD_FINALIZE: &str = "FINALIZE";
+/// 動画の処理の状態を取る要求（GET）
+pub const UPLOAD_STATUS: &str = "STATUS";
 /// 応答本文の上限（バイト。10MiB）
 pub const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
 
@@ -120,7 +122,7 @@ pub fn classify_url(raw: &str) -> Option<(RequestKind, String)> {
             .find(|(key, _)| key == "command")
             .map(|(_, value)| value.to_ascii_uppercase())
             .and_then(|value| {
-                [UPLOAD_INIT, UPLOAD_APPEND, UPLOAD_FINALIZE, "STATUS"]
+                [UPLOAD_INIT, UPLOAD_APPEND, UPLOAD_FINALIZE, UPLOAD_STATUS]
                     .into_iter()
                     .find(|known| *known == value)
             });

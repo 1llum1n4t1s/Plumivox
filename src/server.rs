@@ -196,7 +196,8 @@ impl Server {
                 .await
                 .map_err(|_| internal_error())??
         };
-        let uploads = post.images.len();
+        let uploads = post.media.len();
+        let kind = post.kind;
         let resume = match (
             input["browserSession"].as_str(),
             input["submitRef"].as_u64(),
@@ -392,7 +393,15 @@ impl Server {
         // 拒否の文面の記録は、投稿・再試行・応答の流れに影響させない（失敗・時間切れは無視する）。
         if let (Some(sink), Some(root)) = (&sink, rejection_root) {
             let target = RejectionTarget { label: &label };
-            save_rejections(root, target, sink.take(), &mut result, weighted, uploads).await;
+            save_rejections(
+                root,
+                target,
+                sink.take(),
+                &mut result,
+                weighted,
+                (kind, uploads),
+            )
+            .await;
         }
         if record {
             post_guard::finish(guard, result).await
@@ -844,10 +853,10 @@ async fn save_rejections(
     captured: Vec<post::CapturedRejection>,
     result: &mut Result<Value>,
     weighted: usize,
-    images: usize,
+    media: (compose::MediaKind, usize),
 ) {
     for item in captured {
-        let entry = rejection_entry(&item, target, result.as_ref().err(), weighted, images);
+        let entry = rejection_entry(&item, target, result.as_ref().err(), weighted, media);
         let saved = rejection_log::append(root.clone(), entry).await;
         if let Err(error) = result
             && saved
@@ -873,7 +882,7 @@ fn rejection_entry(
     target: RejectionTarget<'_>,
     error: Option<&AppError>,
     weighted: usize,
-    images: usize,
+    media: (compose::MediaKind, usize),
 ) -> Value {
     let mut entry = item.capture.to_value();
     let Some(object) = entry.as_object_mut() else {
@@ -885,12 +894,16 @@ fn rejection_entry(
     put("tool", json!("post_tweet"));
     put("account", json!(target.label));
     put("stage", json!(item.stage));
-    let image = item.stage == "image_upload";
+    let upload = compose::is_upload_stage(item.stage);
     put(
         "endpoint",
-        json!(if image { "upload.x.com" } else { "CreateTweet" }),
+        json!(if upload {
+            "upload.x.com"
+        } else {
+            "CreateTweet"
+        }),
     );
-    put("postAttempted", json!(!image));
+    put("postAttempted", json!(!upload));
     put("httpStatus", json!(item.http_status));
     if let Some(error) = error.filter(|e| e.details["stage"] == item.stage) {
         put("code", json!(error.code));
@@ -899,12 +912,17 @@ fn rejection_entry(
                 put(key, error.details[key].clone());
             }
         }
-        if image && !error.details["uploadAttempts"].is_null() {
+        if upload && !error.details["uploadAttempts"].is_null() {
             put("uploadAttempt", error.details["uploadAttempts"].clone());
         }
     }
     put("weightedLength", json!(weighted));
-    put("imageCount", json!(images));
+    let (kind, count) = media;
+    let video = kind == compose::MediaKind::Video;
+    put("imageCount", json!(if video { 0 } else { count }));
+    if video {
+        put("videoCount", json!(count));
+    }
     entry
 }
 

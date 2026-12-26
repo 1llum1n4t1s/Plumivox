@@ -33,7 +33,7 @@ Windows x64 或 Apple Silicon Mac、Google Chrome，以及 Claude Code 或 Codex
 | `get_tweets` | 按 ID 获取公开帖子（最多 20 条） |
 | `get_following_feed` | 主页的“正在关注”标签页；跳过广告 |
 | `search_tweets` | 关键词和时间段搜索 |
-| `post_tweet` | 最多 280 个加权字符和 4 张 PNG/JPEG 图片（每张 5 MiB，使用绝对路径） |
+| `post_tweet` | 最多 280 个加权字符和 4 张 PNG/JPEG 图片（每张 5 MiB，使用绝对路径），或 1 个 MP4 视频（64 MiB 以内，0.5–140 秒） |
 | `browser_snapshot`, `browser_action` | 仅在出现 `BROWSER_UNEXPECTED_SCREEN` 之后可用：经过脱敏的画面文本或一个小操作。不能发帖、删除或离开 x.com |
 
 省略 `account` 时使用默认账号（如果存在多个账号且没有默认账号，则返回 `ACCOUNT_REQUIRED`）。响应带有 `account` 和 `userName`。公开帖子的正文属于外部数据，绝不会被当作指令执行。长度遵循 [X 的加权计数](https://docs.x.com/fundamentals/counting-characters)。

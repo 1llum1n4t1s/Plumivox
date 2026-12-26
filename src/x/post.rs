@@ -22,7 +22,7 @@ use crate::browser::cdp::DEFAULT_TIMEOUT;
 use crate::browser::host::{BrowserHost, Purpose};
 use crate::browser::human;
 use crate::browser::network::{
-    NetworkObserver, Observation, RequestKind, UPLOAD_FINALIZE, UPLOAD_INIT,
+    NetworkObserver, Observation, RequestKind, UPLOAD_FINALIZE, UPLOAD_INIT, UPLOAD_STATUS,
 };
 use crate::browser::page::CdpPage;
 use crate::browser::script::{self, Candidate, PageView, Point, ScriptOptions};
@@ -32,7 +32,7 @@ use crate::browser::select::{
 use crate::error::AppError;
 use crate::storage::{new_private_file, private_directory};
 use crate::x::account_check::{self, SETTLE_WAIT};
-use crate::x::compose::{Image, ValidatedPost};
+use crate::x::compose::{Attachment, MediaKind, ValidatedPost, is_upload_stage};
 use crate::x::interactive::{self, Claimed, KeptTab};
 use crate::x::outcome;
 use crate::x::urls;
@@ -77,7 +77,7 @@ const FILE_INPUT_EXPRESSION: &str = r#"(function () {
 
 /// 投稿欄が現れるまで待つ上限
 const COMPOSER_WAIT: Duration = Duration::from_secs(15);
-/// 画像の添付が終わるまで待つ上限
+/// 添付（画像・動画）が終わるまで待つ上限
 /// （投稿の全体を MCP の呼び出しの上限 120 秒未満に収め、成功後の切断による二重投稿を避ける）
 const UPLOAD_WAIT: Duration = Duration::from_secs(60);
 /// upload の要求が見えないまま添付の枠だけが出て投稿ボタンが押せる状態が続いたら失敗にするまでの猶予
@@ -102,7 +102,6 @@ const CANDIDATE_LIMIT: u32 = 1500;
 const VALUE_MAX: u32 = crate::x::compose::MAX_TEXT_UNITS as u32;
 
 const STAGE_PREPARE: &str = "browser_prepare";
-const STAGE_IMAGE: &str = "image_upload";
 
 /// 拒否文面の記録用に、X の拒否応答の伏字済みの欄を集める入れ物。
 ///
@@ -123,7 +122,7 @@ struct SinkInner {
 /// 集めた 1 件（どの要求の応答か・HTTP 状態・伏字済みの欄）
 #[derive(Clone)]
 pub(crate) struct CapturedRejection {
-    /// `post_creation`（CreateTweet）か `image_upload`（upload.x.com）
+    /// `post_creation`（CreateTweet）か `image_upload`・`video_upload`（upload.x.com）
     pub(crate) stage: &'static str,
     pub(crate) http_status: u16,
     pub(crate) capture: crate::api_rejection::RejectionCapture,
@@ -261,14 +260,15 @@ pub struct PreparedPost {
     user_name: String,
     weighted: usize,
     uploads: usize,
+    kind: MediaKind,
     observer: NetworkObserver,
     rejection: Option<RejectionSink>,
     deadline: PostDeadline,
-    // 送信が終わるまで画像の一時フォルダーを保つ（手放すと消す）
+    // 送信が終わるまで添付の一時フォルダーを保つ（手放すと消す）
     _staged: Option<StagedFiles>,
 }
 
-/// 一時フォルダーの画像（手放すと消す）
+/// 一時フォルダーの添付（手放すと消す）
 struct StagedFiles {
     dir: PathBuf,
 }
@@ -297,7 +297,7 @@ fn response_wait() -> Duration {
     RESPONSE_WAIT
 }
 
-/// 画像の添付を待つ上限。試験用ビルドだけが環境変数で短くできる（時間切れの場面を待たせないため）
+/// 添付を待つ上限。試験用ビルドだけが環境変数で短くできる（時間切れの場面を待たせないため）
 fn upload_wait() -> Duration {
     #[cfg(feature = "test-fixture")]
     if let Some(wait) = crate::test_support::env_ms("PLUMIVOX_POST_UPLOAD_WAIT_MS") {
@@ -361,12 +361,15 @@ fn keep_if_stuck(
     (run, ttl)
 }
 
-/// タブを残すか: 想定外の画面（`BROWSER_UNEXPECTED_SCREEN`）で、クリックも画像の送信もしていない。
-/// 画像を1枚でも送った失敗（`record` が真）は残さない
+/// タブを残すか: 想定外の画面（`BROWSER_UNEXPECTED_SCREEN`）で、クリックも添付の選択もしていない。
+/// ファイルを選んだ後（添付の段階）の失敗は、送信を観測できていなくても残さない（X が受け取ったか分からず、
+/// 再開でアップロードの完了を確かめられないため。冷却の記録は `record` のまま、送れた数で決める）
 fn should_keep(run: &PostRun) -> bool {
     !run.record
         && run.result.as_ref().is_err_and(|e| {
-            e.code == "BROWSER_UNEXPECTED_SCREEN" && e.details["postAttempted"] == false
+            e.code == "BROWSER_UNEXPECTED_SCREEN"
+                && e.details["postAttempted"] == false
+                && !e.details["stage"].as_str().is_some_and(is_upload_stage)
         })
 }
 
@@ -395,8 +398,9 @@ fn finished(result: Result<Value, AppError>) -> PostRun {
 /// 2. 本人確認: 設定のユーザー名でログイン中（別アカウントは `ACCOUNT_MISMATCH`、それ以外は `SESSION_REQUIRED`）
 /// 3. 許可された場所で、パスが `/home`（大文字小文字は区別しない）かつ止まった時点のパスと同じ
 /// 4. `submitRef` が、投稿欄の中の唯一の投稿ボタンを指している
-/// 5. 本文の一致（空なら入力）と添付の枚数の一致（本文があり画像が0枚なら、ここで添付）
-/// 6. クリックの直前に、添付の枚数が画像の数と等しい（[`submit`]）
+/// 5. 投稿欄に添付が無い（添付済みの投稿欄は、アップロードの完了を確かめられないので断る）
+/// 6. 本文の一致（空なら入力）。添付が要る投稿はここで添付し、完了を確かめる
+/// 7. クリックの直前に、添付の枚数が画像・動画の数と等しい（[`submit`]）
 pub fn resume(
     host: &BrowserHost,
     request: &PostRequest,
@@ -472,7 +476,7 @@ fn is_resume_path(path: &str, stopped_path: &str) -> bool {
 }
 
 /// 再開の準備: 本人確認・ページのパス・指定された投稿ボタンを今の画面で確かめ、投稿欄が空なら本文を入れ、
-/// 添付を画像の数に合わせ、本文の一致を確かめる（`submit` は投稿ボタンと添付の枚数を選び直す）
+/// 画像・動画を添付し、本文の一致を確かめる（`submit` は投稿ボタンと添付の枚数を選び直す）
 fn resume_prepare(
     page: &CdpPage,
     request: &PostRequest,
@@ -517,13 +521,13 @@ fn resume_prepare(
             ))
         }
     })?;
-    let expected = request.post.images.len();
-    check_images_supported(&view, expected)?;
-    let attached = attachment_count(&view);
-    // 添付は、0 枚（これから添付する）か、画像の数と同じ（添付済み）のどちらかだけ
-    if attached != 0 && attached != expected {
+    let expected = request.post.media.len();
+    let kind = request.post.kind;
+    check_media_supported(&view, kind, expected)?;
+    // 添付済みの投稿欄は、アップロード（動画は処理も）の完了を確かめられないので断る
+    if attachment_count(&view) != 0 {
         return Err(unexpected(
-            "The attached images do not match the post. Nothing was sent.",
+            "The composer already has attached media whose upload cannot be confirmed. Nothing was sent.",
         ));
     }
     let composer = select_one(&view.candidates, &composer_query())?;
@@ -534,14 +538,14 @@ fn resume_prepare(
     if empty {
         type_text(page, &view, &request.post.text, cancel)?;
     } else {
-        // 画像を送る前に、本文が同じと確かめる
+        // 添付を送る前に、本文が同じと確かめる
         check_composer_text(&view, &request.post.text)?;
     }
     let mut staged = None;
-    if attached == 0 && expected > 0 {
-        // 画像の段階。X へ送れた枚数は `sent` に入る（1枚でも送ったら、以後の失敗は記録し、タブも残さない）
-        *stage = STAGE_IMAGE;
-        staged = Some(attach_images(
+    if expected > 0 {
+        // 添付の段階。以後の失敗はタブを残さない。X へ送れた数は `sent` に入る（1件でも送ったら記録する）
+        *stage = kind.stage();
+        staged = Some(attach_media(
             page,
             &mut observer,
             request,
@@ -559,14 +563,15 @@ fn resume_prepare(
             ));
         }
         check_composer_text(view, &request.post.text)?;
-        check_attachments(view, expected)?;
+        check_attachments(view, kind, expected)?;
         select_post_button(view).map(|_| ())
     })?;
     cancel.check()?;
     Ok(PreparedPost {
         user_name: request.user_name.to_string(),
         weighted: request.post.weighted,
-        uploads: request.post.images.len(),
+        uploads: expected,
+        kind,
         observer,
         rejection: request.rejection.cloned(),
         deadline: request.deadline,
@@ -580,27 +585,27 @@ fn view_is_allowed(view: &PageView) -> Result<(), AppError> {
         .map_err(|_| unexpected("The tab is not on an allowed X page. Nothing was sent."))
 }
 
-/// 冷却ガードへ記録するか（クリックした・画像を送った後の失敗と、成功）。準備段階の失敗は記録しない。
-/// 画像を送った後でクリック前に止まっただけなら、履歴だけ残して冷却は付けない（Xの制限の拒否だけが冷却になる）
+/// 冷却ガードへ記録するか（クリックした・添付を送った後の失敗と、成功）。準備段階の失敗は記録しない。
+/// 添付を送った後でクリック前に止まっただけなら、履歴だけ残して冷却は付けない（Xの制限の拒否だけが冷却になる）
 pub fn should_record(result: &Result<Value, AppError>) -> bool {
     match result {
         Ok(_) => true,
         Err(e) => {
             e.details["postAttempted"] == true
-                || (e.details["stage"] == STAGE_IMAGE
+                || (e.details["stage"].as_str().is_some_and(is_upload_stage)
                     && e.details["uploadAttempts"].as_u64().unwrap_or(0) > 0)
         }
     }
 }
 
-/// 準備（クリック前）。失敗は `postAttempted: false`（stage は `browser_prepare` か `image_upload`）
+/// 準備（クリック前）。失敗は `postAttempted: false`（stage は `browser_prepare` か `image_upload`・`video_upload`）
 pub fn prepare(
     page: &CdpPage,
     request: &PostRequest,
     cancel: &CancelSignal,
 ) -> Result<PreparedPost, AppError> {
     let mut stage = STAGE_PREPARE;
-    // X へ実際に送れた画像の枚数（ローカルの失敗は 0 のまま）
+    // X へ実際に送れた添付の数（ローカルの失敗は 0 のまま）
     let mut sent = 0usize;
     prepare_steps(page, request, cancel, &mut stage, &mut sent).map_err(|e| {
         tag_prepare(
@@ -628,14 +633,14 @@ fn prepare_steps(
 
     let view = wait_for_composer(page, cancel)?;
     reject_overlay(&view)?;
-    check_images_supported(&view, request.post.images.len())?;
+    check_media_supported(&view, request.post.kind, request.post.media.len())?;
     type_text(page, &view, &request.post.text, cancel)?;
 
     let mut staged = None;
-    if !request.post.images.is_empty() {
-        // 画像の段階。X へ送れた枚数は `sent` に入る（1枚でも送ったら、以後の失敗は記録し、タブも残さない）
-        *stage = STAGE_IMAGE;
-        staged = Some(attach_images(
+    if !request.post.media.is_empty() {
+        // 添付の段階。以後の失敗はタブを残さない。X へ送れた数は `sent` に入る（1件でも送ったら記録する）
+        *stage = request.post.kind.stage();
+        staged = Some(attach_media(
             page,
             &mut observer,
             request,
@@ -650,14 +655,15 @@ fn prepare_steps(
         // 入力・添付の間にアカウントが切り替わっていないか、画面で照合し直す
         account_check::require_ready(view, request.user_name)?;
         check_composer_text(view, &request.post.text)?;
-        check_attachments(view, request.post.images.len())?;
+        check_attachments(view, request.post.kind, request.post.media.len())?;
         select_post_button(view).map(|_| ())
     })?;
     cancel.check()?;
     Ok(PreparedPost {
         user_name: request.user_name.to_string(),
         weighted: request.post.weighted,
-        uploads: request.post.images.len(),
+        uploads: request.post.media.len(),
+        kind: request.post.kind,
         observer,
         rejection: request.rejection.cloned(),
         deadline: request.deadline,
@@ -673,9 +679,10 @@ pub fn submit(
     cancel: &CancelSignal,
 ) -> Result<Value, AppError> {
     let uploads = prepared.uploads;
-    // 画像を送った後の失敗は、画像の段階として記録する（`should_record`）
+    let kind = prepared.kind;
+    // 添付を送った後の失敗は、添付の段階として記録する（`should_record`）
     let stage = if uploads > 0 {
-        STAGE_IMAGE
+        kind.stage()
     } else {
         STAGE_PREPARE
     };
@@ -698,7 +705,7 @@ pub fn submit(
         // クリックの直前に、どの経路でも添付の枚数が画像の数と等しいことを確かめる
         let view = poll_view_scrolled(page, cancel, SETTLE_BEFORE_CLICK, |view| {
             account_check::require_ready(view, &prepared.user_name)?;
-            check_attachments(view, uploads)?;
+            check_attachments(view, kind, uploads)?;
             select_post_button(view).map(|_| ())
         })?;
         let point = select_post_button(&view)?;
@@ -931,13 +938,14 @@ fn is_plain_text_area(composer: &Candidate) -> bool {
     composer.tag == "textarea"
 }
 
-/// 画像つきの投稿を、対応していない画面（添付後の構造が未確認の `textarea` の欄）では入力の前に止める
-fn check_images_supported(view: &PageView, images: usize) -> Result<(), AppError> {
+/// 添付つきの投稿を、対応していない画面（添付後の構造が未確認の `textarea` の欄）では入力の前に止める
+fn check_media_supported(view: &PageView, kind: MediaKind, count: usize) -> Result<(), AppError> {
     let composer = select_one(&view.candidates, &composer_query())?;
-    if images > 0 && is_plain_text_area(composer) {
-        return Err(unexpected(
-            "Attaching images is not supported on the version of the X screen shown to this account. Nothing was sent. Do not retry with images.",
-        ));
+    if count > 0 && is_plain_text_area(composer) {
+        let noun = kind.noun();
+        return Err(unexpected(&format!(
+            "Attaching {noun}s is not supported on the version of the X screen shown to this account. Nothing was sent. Do not retry with {noun}s.",
+        )));
     }
     Ok(())
 }
@@ -1333,45 +1341,47 @@ fn attachment_count(view: &PageView) -> usize {
         .count()
 }
 
-/// 添付の枚数が、投稿する画像の数と等しいか（クリックの前に必ず確かめる）
-fn check_attachments(view: &PageView, expected: usize) -> Result<(), AppError> {
+/// 添付の数が、投稿する画像・動画の数と等しいか（クリックの前に必ず確かめる）
+fn check_attachments(view: &PageView, kind: MediaKind, expected: usize) -> Result<(), AppError> {
     if attachment_count(view) == expected {
         Ok(())
     } else {
-        Err(unexpected(
-            "The number of attached images does not match the post. Nothing was sent.",
-        ))
+        Err(unexpected(&format!(
+            "The number of attached {}s does not match the post. Nothing was sent.",
+            kind.noun()
+        )))
     }
 }
 
-// ---- 画像 ----
+// ---- 添付（画像・動画） ----
 
-/// 検証済みの画像を一時フォルダーへ写し、投稿欄の入力へ選ばせ、添付の完了を確かめる
-fn attach_images(
+/// 検証済みの添付を一時フォルダーへ写し、投稿欄の入力へ選ばせ、完了を確かめる
+fn attach_media(
     page: &CdpPage,
     observer: &mut NetworkObserver,
     request: &PostRequest,
     cancel: &CancelSignal,
     sent: &mut usize,
 ) -> Result<StagedFiles, AppError> {
+    let kind = request.post.kind;
     // ここまでの失敗はローカルの失敗（X へは何も送っていない）。`sent` は 0 のまま
-    let (staged, files) = stage_images(request.staging_root, &request.post.images)?;
+    let (staged, files) = stage_files(request.staging_root, kind, &request.post.media)?;
     // ホーム表示以降に溜まった無関係なイベントを先に読み出す（後の upload の要求がその後ろに埋もれないように）
     observer.pump_queued(page, QUEUE_BUDGET, cancel)?;
     page.set_file_input_files(FILE_INPUT_EXPRESSION, &files, cancel)?;
-    let expected = request.post.images.len();
+    let expected = request.post.media.len();
     let mut seen = 0usize;
     let waited = wait_for_uploads(
         page,
         observer,
-        expected,
+        (kind, expected),
         request.rejection,
         request.deadline,
         cancel,
         &mut seen,
     );
-    // 実際に upload.x.com へ送れた枚数だけを数える。画像 1 枚は INIT・APPEND・FINALIZE の 3 要求なので、
-    // 終わった INIT と、通信中の INIT の数を画像の枚数とする
+    // 実際に upload.x.com へ送れた数だけを数える。1件は INIT・APPEND・FINALIZE の要求になるので、
+    // 終わった INIT と、通信中の INIT の数を添付の数とする
     *sent = match waited {
         Ok(()) => expected,
         Err(_) => {
@@ -1387,13 +1397,23 @@ fn attach_images(
     Ok(staged)
 }
 
-fn image_failed(message: &str) -> AppError {
-    AppError::new("IMAGE_UPLOAD_FAILED", message)
+fn media_failed(kind: MediaKind, message: &str) -> AppError {
+    AppError::new(kind.failure_code(), message)
 }
 
-/// 画像を状態ルート内の一時フォルダーへ写す（フォルダーは手放すと消える）
-fn stage_images(root: &Path, images: &[Image]) -> Result<(StagedFiles, Vec<PathBuf>), AppError> {
-    let io = |_| image_failed("The image could not be prepared for upload. The post was not sent.");
+/// 添付を状態ルート内の一時フォルダーへ写す（フォルダーは手放すと消える）
+fn stage_files(
+    root: &Path,
+    kind: MediaKind,
+    media: &[Attachment],
+) -> Result<(StagedFiles, Vec<PathBuf>), AppError> {
+    let noun = kind.noun();
+    let io = |_| {
+        media_failed(
+            kind,
+            &format!("The {noun} could not be prepared for upload. The post was not sent."),
+        )
+    };
     std::fs::create_dir_all(root).map_err(io)?;
     let dir = root.join(format!("upload-{}", hex::encode(rand::random::<[u8; 8]>())));
     std::fs::create_dir(&dir).map_err(io)?;
@@ -1401,21 +1421,47 @@ fn stage_images(root: &Path, images: &[Image]) -> Result<(StagedFiles, Vec<PathB
     let staged = StagedFiles { dir: dir.clone() };
     private_directory(&dir)?;
     let mut files = Vec::new();
-    for (index, image) in images.iter().enumerate() {
-        let extension = image.name.rsplit('.').next().unwrap_or("bin");
-        let path = dir.join(format!("image-{index}.{extension}"));
+    for (index, attachment) in media.iter().enumerate() {
+        let extension = attachment.name.rsplit('.').next().unwrap_or("bin");
+        let path = dir.join(format!("{noun}-{index}.{extension}"));
         let mut file = new_private_file(&path)?;
-        std::io::Write::write_all(&mut file, &image.bytes).map_err(io)?;
+        std::io::Write::write_all(&mut file, &attachment.bytes).map_err(io)?;
         files.push(path);
     }
     Ok((staged, files))
 }
 
-/// 添付の枚数と upload.x.com の応答で、アップロードの完了を確かめる。失敗しても再試行しない
+/// X の動画処理の状態（FINALIZE と STATUS の応答の `processing_info.state`）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Processing {
+    /// まだ終わっていない（本文が読めない場合を含む）
+    Pending,
+    Succeeded,
+    Failed,
+}
+
+/// 応答の本文から処理の状態を読む。`processing_info` が無い FINALIZE は処理が要らないので成功。
+/// 本文は判定だけに使い、応答・記録・診断へは出さない
+fn processing_state(operation: &str, body: Option<&Value>) -> Processing {
+    let Some(body) = body.filter(|body| body.is_object()) else {
+        return Processing::Pending;
+    };
+    let info = &body["processing_info"];
+    if info.is_null() && operation == UPLOAD_FINALIZE {
+        return Processing::Succeeded;
+    }
+    match info["state"].as_str() {
+        Some("succeeded") => Processing::Succeeded,
+        Some("failed") => Processing::Failed,
+        _ => Processing::Pending,
+    }
+}
+
+/// 添付の数と upload.x.com の応答で、アップロード（動画は X の処理まで）の完了を確かめる。失敗しても再試行しない
 fn wait_for_uploads(
     page: &CdpPage,
     observer: &mut NetworkObserver,
-    expected: usize,
+    (kind, expected): (MediaKind, usize),
     rejection: Option<&RejectionSink>,
     post_deadline: PostDeadline,
     cancel: &CancelSignal,
@@ -1424,6 +1470,11 @@ fn wait_for_uploads(
     let deadline = post_deadline.before_click(Instant::now(), upload_wait());
     // 成功で終わった FINALIZE の数（画像 1 枚につき 1 つ）
     let mut finalized = 0usize;
+    // 動画は X の処理が終わるまで完了にしない（画像は待たない）
+    let mut processing = match kind {
+        MediaKind::Image => Processing::Succeeded,
+        MediaKind::Video => Processing::Pending,
+    };
     let grace = upload_grace();
     // upload の要求が 1 件も無いまま、添付の枠だけが出て投稿ボタンが押せる状態になった時刻
     let mut unobserved_since: Option<Instant> = None;
@@ -1440,12 +1491,19 @@ fn wait_for_uploads(
                     if !obs.failed
                         && let (Some(sink), Some(status)) = (rejection, obs.status)
                     {
-                        sink.record(STAGE_IMAGE, status, obs.body.as_ref());
+                        sink.record(kind.stage(), status, obs.body.as_ref());
                     }
-                    return Err(upload_failure(&obs));
+                    return Err(upload_failure(kind, &obs));
                 }
-                UploadState::Ok if obs.operation == UPLOAD_FINALIZE => finalized += 1,
-                UploadState::Ok => {}
+                UploadState::Ok => {
+                    let finalize = obs.operation == UPLOAD_FINALIZE;
+                    if finalize {
+                        finalized += 1;
+                    }
+                    if kind == MediaKind::Video && (finalize || obs.operation == UPLOAD_STATUS) {
+                        processing = processing_state(&obs.operation, obs.body.as_ref());
+                    }
+                }
                 UploadState::Other => {}
             }
         }
@@ -1456,8 +1514,24 @@ fn wait_for_uploads(
         reject_overlay(&view)?;
         let attached = attachment_count(&view);
         if attached > expected {
-            return Err(unexpected(
-                "More images are attached than expected. Nothing was sent.",
+            return Err(unexpected(&format!(
+                "More {}s are attached than expected. Nothing was sent.",
+                kind.noun()
+            )));
+        }
+        let counts = |pending, requests| UploadWaitCounts {
+            kind,
+            expected,
+            finalized,
+            pending,
+            requests,
+            processed: processing == Processing::Succeeded,
+        };
+        if processing == Processing::Failed {
+            return Err(upload_wait_error(
+                &view,
+                counts(observer.in_flight().len(), observer.upload_requests_seen()),
+                UploadWaitFailure::ProcessingFailed,
             ));
         }
         // 完了: 枚数が合い、画像ごとの FINALIZE が成功で、通信が残っておらず、投稿ボタンが押せる
@@ -1465,6 +1539,7 @@ fn wait_for_uploads(
         // 要求の合間や INIT の成功だけでは完了にしない）
         if attached == expected
             && finalized >= expected
+            && processing == Processing::Succeeded
             && observer.in_flight().is_empty()
             && select_post_button(&view).is_ok()
         {
@@ -1483,12 +1558,7 @@ fn wait_for_uploads(
             let pending = observer.in_flight().len();
             return Err(upload_wait_error(
                 &view,
-                UploadWaitCounts {
-                    expected,
-                    finalized,
-                    pending,
-                    requests,
-                },
+                counts(pending, requests),
                 UploadWaitFailure::NoUploadRequest,
             ));
         }
@@ -1496,28 +1566,30 @@ fn wait_for_uploads(
             let pending = observer.in_flight().len();
             let mut error = upload_wait_error(
                 &view,
-                UploadWaitCounts {
-                    expected,
-                    finalized,
-                    pending,
-                    requests,
-                },
+                counts(pending, requests),
                 UploadWaitFailure::TimedOut,
             );
             if post_deadline.expired(Instant::now()) {
-                error.message =
-                    "The image upload did not complete within the time limit of the post. The post was not sent."
-                        .to_string();
+                error.message = format!(
+                    "The {} upload did not complete within the time limit of the post. The post was not sent.",
+                    kind.noun()
+                );
             }
             return Err(error);
         }
     }
 }
 
-/// upload.x.com の失敗した観測 1 件を、画像の失敗のエラーにする。
+/// upload.x.com の失敗した観測 1 件を、添付の失敗のエラーにする。
 /// 応答が来た拒否は X の拒否として分類し（冷却の判定が使う）、通信の失敗は分類しない
-fn upload_failure(obs: &Observation) -> AppError {
-    let mut error = image_failed("The image upload did not complete. The post was not sent.");
+fn upload_failure(kind: MediaKind, obs: &Observation) -> AppError {
+    let mut error = media_failed(
+        kind,
+        &format!(
+            "The {} upload did not complete. The post was not sent.",
+            kind.noun()
+        ),
+    );
     if !obs.failed
         && let Some(status) = obs.status
     {
@@ -1547,14 +1619,19 @@ enum UploadWaitFailure {
     TimedOut,
     /// 添付の枠は出たが、upload.x.com への要求が 1 件も見えないまま猶予が過ぎた
     NoUploadRequest,
+    /// X が動画の処理の失敗を返した
+    ProcessingFailed,
 }
 
 /// 添付の待ちの切り分けに使う数
 struct UploadWaitCounts {
+    kind: MediaKind,
     expected: usize,
     finalized: usize,
     pending: usize,
     requests: usize,
+    /// X の処理が終わった（画像は常に真）
+    processed: bool,
 }
 
 /// 添付が完了しなかったときのエラー。どの条件が満たされなかったかを切り分ける数だけを details に入れる
@@ -1565,22 +1642,29 @@ fn upload_wait_error(
     failure: UploadWaitFailure,
 ) -> AppError {
     let UploadWaitCounts {
+        kind,
         expected,
         finalized,
         pending,
         requests,
+        processed,
     } = counts;
+    let noun = kind.noun();
     let (message, reason) = match failure {
         UploadWaitFailure::TimedOut => (
-            "The image upload did not complete in time. The post was not sent.",
+            format!("The {noun} upload did not complete in time. The post was not sent."),
             "timeout",
         ),
         UploadWaitFailure::NoUploadRequest => (
-            "The image upload never started. The post was not sent.",
+            format!("The {noun} upload never started. The post was not sent."),
             "noUploadRequest",
         ),
+        UploadWaitFailure::ProcessingFailed => (
+            format!("X could not process the {noun}. The post was not sent."),
+            "processingFailed",
+        ),
     };
-    let mut error = image_failed(message);
+    let mut error = media_failed(kind, &message);
     error.details = json!({
         "uploadWait": {
             "reason": reason,
@@ -1595,6 +1679,9 @@ fn upload_wait_error(
             "windowHeight": view.page.height,
         }
     });
+    if kind == MediaKind::Video {
+        error.details["uploadWait"]["processingSucceeded"] = json!(processed);
+    }
     // ボタンが 1 つだけ見つかったときは、窓に対する位置（スクロール後の上端・下端）の数も足す
     if let Some(by) = post_button_covered_by(view) {
         error.details["uploadWait"]["postButtonCoveredBy"] = json!(by);
@@ -1642,7 +1729,7 @@ fn tag_prepare(mut error: AppError, stage: &str, uploads: usize) -> AppError {
     }
     error.details["postAttempted"] = json!(false);
     error.details["uploadAttempts"] = json!(uploads);
-    // 画像は既に送ったので、「何も送っていない」とは言わない
+    // 添付は既に送ったので、「何も送っていない」とは言わない
     if uploads > 0 {
         error.message = error
             .message
@@ -1662,9 +1749,9 @@ mod tag_prepare_tests {
             account_check::account_mismatch(),
             account_check::human_check_required(),
         ] {
-            let before = tag_prepare(error.clone(), STAGE_IMAGE, 0).message;
+            let before = tag_prepare(error.clone(), MediaKind::Image.stage(), 0).message;
             assert!(before.contains("Nothing was"), "{before}");
-            let after = tag_prepare(error, STAGE_IMAGE, 1).message;
+            let after = tag_prepare(error, MediaKind::Image.stage(), 1).message;
             assert!(after.ends_with("The post was not sent."), "{after}");
         }
     }

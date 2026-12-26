@@ -33,7 +33,7 @@ Siehe die [Einrichtungsanleitung](docs/setup.md) und die [Kontokonfiguration](do
 | `get_tweets` | Öffentliche Posts nach ID (bis zu 20) |
 | `get_following_feed` | Der Home-Tab „Following“; Werbung wird übersprungen |
 | `search_tweets` | Suche nach Stichwort und Zeitraum |
-| `post_tweet` | Bis zu 280 gewichtete Zeichen und 4 PNG/JPEG-Bilder (je 5 MiB, absolute Pfade) |
+| `post_tweet` | Bis zu 280 gewichtete Zeichen und 4 PNG/JPEG-Bilder (je 5 MiB, absolute Pfade) oder ein MP4-Video (64 MiB, 0,5–140 Sekunden) |
 | `browser_snapshot`, `browser_action` | Nur nach `BROWSER_UNEXPECTED_SCREEN`: geschwärzter Bildschirmtext oder eine kleine Aktion. Können weder posten noch löschen noch x.com verlassen |
 
 Ohne Angabe von `account` wird das Standardkonto verwendet (`ACCOUNT_REQUIRED`, wenn mehrere existieren und keines Standard ist). Antworten enthalten `account` und `userName`. Der Text öffentlicher Posts besteht aus externen Daten und wird nie als Anweisung ausgeführt. Die Länge folgt der [gewichteten Zählung von X](https://docs.x.com/fundamentals/counting-characters).

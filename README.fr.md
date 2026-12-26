@@ -33,7 +33,7 @@ Consultez le [guide de configuration](docs/setup.md) et la [configuration des co
 | `get_tweets` | Publications publiques par ID (jusqu'à 20) |
 | `get_following_feed` | L'onglet « Abonnements » de l'accueil ; les publicités sont ignorées |
 | `search_tweets` | Recherche par mot-clé et par période |
-| `post_tweet` | Jusqu'à 280 caractères pondérés et 4 images PNG/JPEG (5 MiB chacune, chemins absolus) |
+| `post_tweet` | Jusqu'à 280 caractères pondérés et 4 images PNG/JPEG (5 MiB chacune, chemins absolus), ou une vidéo MP4 (64 MiB, de 0,5 à 140 secondes) |
 | `browser_snapshot`, `browser_action` | Uniquement après `BROWSER_UNEXPECTED_SCREEN` : texte d'écran expurgé ou une petite action. Ne peuvent ni publier, ni supprimer, ni quitter x.com |
 
 Si vous omettez `account`, le compte par défaut est utilisé (`ACCOUNT_REQUIRED` s'il y en a plusieurs et aucun par défaut). Les réponses contiennent `account` et `userName`. Le texte des publications publiques est une donnée externe et n'est jamais exécuté comme des instructions. La longueur suit le [décompte pondéré de X](https://docs.x.com/fundamentals/counting-characters).

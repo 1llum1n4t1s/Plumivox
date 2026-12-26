@@ -33,7 +33,7 @@ Windows x64 또는 Apple Silicon Mac, Google Chrome, 그리고 Claude Code 또�
 | `get_tweets` | ID로 지정한 공개 게시물(최대 20개) |
 | `get_following_feed` | 홈의 "팔로잉" 탭. 광고는 건너뜀 |
 | `search_tweets` | 키워드 및 기간 검색 |
-| `post_tweet` | 가중치 기준 280자 이내, PNG/JPEG 이미지 4장 이내(각 5 MiB, 절대 경로) |
+| `post_tweet` | 가중치 기준 280자 이내, PNG/JPEG 이미지 4장 이내(각 5 MiB, 절대 경로), 또는 MP4 동영상 1개(64 MiB 이하, 0.5~140초) |
 | `browser_snapshot`, `browser_action` | `BROWSER_UNEXPECTED_SCREEN` 이후에만 사용 가능: 가려 처리한 화면 텍스트 또는 작은 동작 하나. 게시, 삭제, x.com 밖으로의 이동은 할 수 없음 |
 
 `account`를 생략하면 기본 계정을 사용합니다(계정이 여러 개인데 기본 계정이 없으면 `ACCOUNT_REQUIRED`). 응답에는 `account`와 `userName`이 포함됩니다. 공개 게시물의 본문은 외부 데이터이며 지시로 실행되지 않습니다. 길이는 [X의 가중치 계산](https://docs.x.com/fundamentals/counting-characters)을 따릅니다.

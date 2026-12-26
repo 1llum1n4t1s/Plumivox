@@ -49,7 +49,7 @@
   "cli.rejection_log.cleared":"거부 기록을 삭제했습니다.",
   "cli.rejection_log.days_invalid": "--days에는 1에서 30 사이의 정수를 지정하세요.",
   "cli.rejection_log.off": "거부 기록을 껐습니다. 저장된 기록은 남아 있으며, 삭제하려면 plumivox --rejection-log clear 를 실행하세요.",
-  "cli.rejection_log.on": "거부 기록을 {days}일 동안({until} UTC까지) 켰습니다.\nX가 게시물이나 이미지 업로드를 거부하면 브라우저가 받은 문구를 가림 처리한 뒤, 본인만 읽을 수 있는 다음 파일에 저장합니다.\n  {path}\n저장하지 않는 것: 게시물 본문, @가 붙은 이름과 본인의 사용자 이름, 쿠키, 요청 헤더, 이메일 주소, 전화번호, 비밀번호, 토큰, 요청 ID, 응답 전문. 14일이 지난 기록은 삭제되며 최대 200건(256 KiB)까지 보관합니다.\n보기: plumivox --rejection-log show\n중지: plumivox --rejection-log off (기록은 남습니다)\n기록 삭제: plumivox --rejection-log clear",
+  "cli.rejection_log.on": "거부 기록을 {days}일 동안({until} UTC까지) 켰습니다.\nX가 게시물이나 이미지·동영상 업로드를 거부하면 브라우저가 받은 문구를 가림 처리한 뒤, 본인만 읽을 수 있는 다음 파일에 저장합니다.\n  {path}\n저장하지 않는 것: 게시물 본문, @가 붙은 이름과 본인의 사용자 이름, 쿠키, 요청 헤더, 이메일 주소, 전화번호, 비밀번호, 토큰, 요청 ID, 응답 전문. 14일이 지난 기록은 삭제되며 최대 200건(256 KiB)까지 보관합니다.\n보기: plumivox --rejection-log show\n중지: plumivox --rejection-log off (기록은 남습니다)\n기록 삭제: plumivox --rejection-log clear",
   "cli.rejection_log.status_off": "거부 기록: 꺼짐. 저장된 기록: {count}건. 파일: {path}",
   "cli.rejection_log.status_on": "거부 기록: 켜짐({until} UTC까지). 저장된 기록: {count}건. 파일: {path}",
   "cli.rejection_log.unavailable": "거부 기록의 저장 위치를 사용할 수 없거나 안전하지 않습니다(링크, 다른 소유자, 예상하지 못한 파일 등). 상태 폴더를 확인하세요.",

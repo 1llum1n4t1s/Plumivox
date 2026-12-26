@@ -49,7 +49,7 @@
   "cli.rejection_log.cleared":"已删除拒绝记录。",
   "cli.rejection_log.days_invalid": "--days 必须是 1 到 30 之间的整数。",
   "cli.rejection_log.off": "拒绝记录已关闭。已保存的记录会保留；如需删除，请运行：plumivox --rejection-log clear",
-  "cli.rejection_log.on": "拒绝记录已开启 {days} 天（至 {until} UTC）。\nX 拒绝帖子或图片上传时，浏览器收到的文本会在脱敏后保存到下面的文件，只有你本人可以读取：\n  {path}\n绝不保存：帖子正文、带 @ 的名称和你本人的用户名、Cookie、请求头、电子邮件地址、电话号码、密码、令牌、请求 ID 以及完整响应。超过 14 天的记录会被删除，最多保留 200 条（256 KiB）。\n查看：plumivox --rejection-log show\n停止：plumivox --rejection-log off（记录会保留）\n删除记录：plumivox --rejection-log clear",
+  "cli.rejection_log.on": "拒绝记录已开启 {days} 天（至 {until} UTC）。\nX 拒绝帖子或图片、视频上传时，浏览器收到的文本会在脱敏后保存到下面的文件，只有你本人可以读取：\n  {path}\n绝不保存：帖子正文、带 @ 的名称和你本人的用户名、Cookie、请求头、电子邮件地址、电话号码、密码、令牌、请求 ID 以及完整响应。超过 14 天的记录会被删除，最多保留 200 条（256 KiB）。\n查看：plumivox --rejection-log show\n停止：plumivox --rejection-log off（记录会保留）\n删除记录：plumivox --rejection-log clear",
   "cli.rejection_log.status_off": "拒绝记录：已关闭。已保存的记录：{count} 条。文件：{path}",
   "cli.rejection_log.status_on": "拒绝记录：已开启（至 {until} UTC）。已保存的记录：{count} 条。文件：{path}",
   "cli.rejection_log.unavailable": "拒绝记录的保存位置不可用或不安全（链接、所有者不同或存在意外的文件）。请检查状态文件夹。",

@@ -33,7 +33,7 @@ Windows x64 或 Apple Silicon Mac、Google Chrome，以及 Claude Code 或 Codex
 | `get_tweets` | 依 ID 取得公開貼文（最多 20 則） |
 | `get_following_feed` | 首頁的「正在跟隨」分頁；略過廣告 |
 | `search_tweets` | 關鍵字和期間搜尋 |
-| `post_tweet` | 最多 280 個加權字元和 4 張 PNG/JPEG 圖片（每張 5 MiB，使用絕對路徑） |
+| `post_tweet` | 最多 280 個加權字元和 4 張 PNG/JPEG 圖片（每張 5 MiB，使用絕對路徑），或 1 部 MP4 影片（64 MiB 以內，0.5–140 秒） |
 | `browser_snapshot`, `browser_action` | 僅在出現 `BROWSER_UNEXPECTED_SCREEN` 之後可用：經過遮蔽的畫面文字或一個小操作。不能發文、刪除或離開 x.com |
 
 省略 `account` 時使用預設帳號（若存在多個帳號且沒有預設帳號，則回傳 `ACCOUNT_REQUIRED`）。回應帶有 `account` 和 `userName`。公開貼文的內文屬於外部資料，絕不會被當作指令執行。長度遵循 [X 的加權計數](https://docs.x.com/fundamentals/counting-characters)。

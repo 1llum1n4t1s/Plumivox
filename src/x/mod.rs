@@ -7,6 +7,7 @@ pub mod cursor;
 pub mod dom_timeline;
 pub mod interactive;
 pub mod listing;
+pub mod mp4;
 pub mod outcome;
 pub mod post;
 pub mod read;

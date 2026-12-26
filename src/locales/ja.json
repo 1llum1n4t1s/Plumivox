@@ -49,7 +49,7 @@
   "cli.rejection_log.cleared":"拒否記録を削除しました。",
   "cli.rejection_log.days_invalid": "--days には 1 から 30 までの整数を指定してください。",
   "cli.rejection_log.off": "拒否記録を停止しました。保存済みの記録は残ります。削除するには plumivox --rejection-log clear を実行してください。",
-  "cli.rejection_log.on": "拒否記録を {days} 日間（{until} UTC まで）有効にしました。\nX が投稿や画像のアップロードを拒否したとき、ブラウザが受け取った文面を伏字処理して、本人だけが読める次のファイルに保存します。\n  {path}\n保存しないもの: 投稿本文、@ 付きの名前と本人のユーザー名、Cookie、要求ヘッダー、メールアドレス、電話番号、パスワード、トークン、リクエストID、応答の全文。14日より古い記録は消え、最大200件（256 KiB）まで保持します。\n確認: plumivox --rejection-log show\n停止: plumivox --rejection-log off（記録は残ります）\n記録の削除: plumivox --rejection-log clear",
+  "cli.rejection_log.on": "拒否記録を {days} 日間（{until} UTC まで）有効にしました。\nX が投稿や画像・動画のアップロードを拒否したとき、ブラウザが受け取った文面を伏字処理して、本人だけが読める次のファイルに保存します。\n  {path}\n保存しないもの: 投稿本文、@ 付きの名前と本人のユーザー名、Cookie、要求ヘッダー、メールアドレス、電話番号、パスワード、トークン、リクエストID、応答の全文。14日より古い記録は消え、最大200件（256 KiB）まで保持します。\n確認: plumivox --rejection-log show\n停止: plumivox --rejection-log off（記録は残ります）\n記録の削除: plumivox --rejection-log clear",
   "cli.rejection_log.status_off": "拒否記録: 無効。保存済み: {count} 件。ファイル: {path}",
   "cli.rejection_log.status_on": "拒否記録: 有効（{until} UTC まで）。保存済み: {count} 件。ファイル: {path}",
   "cli.rejection_log.unavailable": "拒否記録の保存先を使えないか、安全ではありません（リンク、所有者の違い、想定外のファイルなど）。状態フォルダーを確認してください。",

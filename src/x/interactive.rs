@@ -184,23 +184,23 @@ pub fn keep_tab(page: &CdpPage, submit_testids: &[&str], cancel: &CancelSignal) 
 
 // ------------------------------------------------------------ セッションの表 ----
 
-/// 止まった投稿の本文・画像の指紋（再開の `post_tweet` が同じものか確かめる）
+/// 止まった投稿の本文・添付の指紋（再開の `post_tweet` が同じものか確かめる）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostBinding {
     text: String,
-    images: String,
+    media: String,
 }
 
 impl PostBinding {
     pub fn of(post: &ValidatedPost) -> PostBinding {
         let hex = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
-        let mut images = Sha256::new();
-        for image in &post.images {
-            images.update(Sha256::digest(&image.bytes));
+        let mut media = Sha256::new();
+        for file in &post.media {
+            media.update(Sha256::digest(&file.bytes));
         }
         PostBinding {
             text: hex(post.text.as_bytes()),
-            images: hex::encode(images.finalize()),
+            media: hex::encode(media.finalize()),
         }
     }
 }
@@ -265,18 +265,18 @@ pub fn annotate_kept(error: &mut AppError, session: &str, submit_ref: Option<u32
         error.details["submitRef"] = json!(reference);
     }
     let next = if tool == "post_tweet" {
-        "The fixed steps stopped on an unexpected screen and the tab was kept (nothing was sent). Call browser_snapshot with this browserSession to look at the page, use browser_action to clear what is in the way, then call post_tweet again with the same text and images plus browserSession and submitRef (a ref of the post button from the latest browser_snapshot) to continue. The tab is closed after about 10 minutes without use."
+        "The fixed steps stopped on an unexpected screen and the tab was kept (nothing was sent). Call browser_snapshot with this browserSession to look at the page, use browser_action to clear what is in the way, then call post_tweet again with the same text and images or video plus browserSession and submitRef (a ref of the post button from the latest browser_snapshot) to continue. The tab is closed after about 10 minutes without use."
     } else {
         "The fixed steps stopped on an unexpected screen and the tab was kept. Call browser_snapshot with this browserSession to look at the page and browser_action to clear what is in the way, then call the same tool again with browserSession to read again from the start. The tab is closed after about 10 minutes without use."
     };
     error.details["nextStep"] = json!(next);
 }
 
-/// 本文・画像が、止まった投稿と違う
+/// 本文・添付が、止まった投稿と違う
 pub fn session_mismatch() -> AppError {
     AppError::new(
         "BROWSER_SESSION_MISMATCH",
-        "The text or images differ from the post that stopped in this browser session. Nothing was sent.",
+        "The text, images or video differ from the post that stopped in this browser session. Nothing was sent.",
     )
 }
 

@@ -55,6 +55,8 @@ PCセットアップはWindows・macOSともネイティブの`--setup`を対象
 | 空の投稿、280の加重文字数を超える投稿 | Chromeを起動する前に拒否。280超の`INVALID_TEXT`だけに`weightedLength`・`maxWeightedLength`（280）・`excessWeightedLength`を付け、空文字・不正文字には付けない |
 | URL、日本語、複合絵文字が含まれる投稿 | twitter-textの加重文字数とUnicode 17の複合絵文字の重み2で判定。280は送信し282は拒否 |
 | 画像の形式不正、サイズ超過、相対パス、5枚以上 | Chromeを起動する前に拒否 |
+| 動画の形式不正・サイズ超過・長さの範囲外・相対パス・画像との併用 | Chromeを起動する前に`INVALID_VIDEO`で拒否 |
+| 動画の添付 | 1本を添付し、Xの処理の`succeeded`を見るまでクリックしない。処理の失敗・時間切れは`VIDEO_UPLOAD_FAILED`（`postAttempted: false`）で、再試行しない |
 | 4画像の添付 | 事前検証した画像の順序・内容を維持して添付する。添付が完了するまでクリックしない。失敗は`IMAGE_UPLOAD_FAILED`（`postAttempted: false`）で、Plumivoxは再試行しない |
 | 画像アップロードの拒否（226など） | 投稿を送らず、Xの数字のコードで分類し、冷却の判定へ渡す |
 | 投稿後にXが成功を返し、ツイートIDが分かる | `tweetId`・`url`・`weightedLength`・`confirmedBy`を返す。投稿ボタンを押すのは1回の呼び出しで1回だけ |
@@ -116,7 +118,7 @@ PCセットアップはWindows・macOSともネイティブの`--setup`を対象
 | 失敗条件 | 期待する結果 |
 | --- | --- |
 | 記録（`--rejection-log`）の有無 | 既定（無効）・期限切れ・`off`では`diagnostics\provider-rejections.jsonl`へ書かず、`rejectionTextRecorded`も付けない。`on`の期間中だけ記録し、MCP応答へは`rejectionTextRecorded: true`だけを足して文面を出さない。`PLUMIVOX_STATE_DIR`の配下に作る |
-| 記録する段階 | `post_tweet`の画像アップロードと投稿作成でXが返した拒否の文面（`errors[].message`）だけを記録する。読み取り・ログインは記録しない |
+| 記録する段階 | `post_tweet`の画像・動画のアップロードと投稿作成でXが返した拒否の文面（`errors[].message`）だけを記録する。読み取り・ログインは記録しない |
 | 記録の伏字・保持 | 本文・Cookie・要求ヘッダー・資格情報・ID・URL・メール・電話番号を残さず、伏字後に既知の値が残る欄は`text`をnullにする。14日・200件・256KiBを超えたら古いものから消す。`show`はJSON Lines、`clear`で消え、通常ファイルでない・リンクの保存先は書かず消さない |
 
 ## 想定外の画面からの続行（browser_snapshot・browser_action）
@@ -128,7 +130,7 @@ PCセットアップはWindows・macOSともネイティブの`--setup`を対象
 | 入力 | 参照した入力欄にだけ、512文字まで。入力欄に当たっていなければ拒否する |
 | 画面が変わった後の古い参照 | `BROWSER_REF_STALE`で、押さずに再度の`browser_snapshot`を促す |
 | 期限切れ・閉じたセッション | `BROWSER_SESSION_INVALID`。Chromeを起動しない |
-| 投稿の再開 | `post_tweet`に`browserSession`・`submitRef`と、同じ本文・画像を渡したときだけ。本文・画像の照合、投稿欄の文字の一致、押す要素が投稿欄のボタンで覆われていないことを確かめ、ガードの下で1回だけクリックする |
+| 投稿の再開 | `post_tweet`に`browserSession`・`submitRef`と、同じ本文・添付を渡したときだけ。本文・添付の照合、投稿欄の文字の一致、押す要素が投稿欄のボタンで覆われていないことを確かめ、ガードの下で1回だけクリックする |
 | セッションの寿命 | 無操作10分・4セッション・60操作・作成から30分で閉じる。MCPプロセスの終了でも閉じる |
 
 `tests/browser_interactive_cases.rs`が、偽Chromeの場面（想定外のダイアログ・別ページへの移動・画像送信後の停止など）で検証する。実際のXの画面（9言語の表示名・`data-testid`・パス）への適合は、このE2Eでは確かめない。

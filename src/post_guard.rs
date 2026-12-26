@@ -15,6 +15,7 @@
 use crate::{
     error::{AppError, Result},
     storage::{self, Lock, now_unix},
+    x::compose::is_upload_stage,
 };
 use chrono::{DateTime, SecondsFormat};
 use serde::{Deserialize, Serialize};
@@ -345,7 +346,7 @@ fn judge(result: &Result<Value>) -> Verdict {
     };
     let details = &error.details;
     let stage = match details["stage"].as_str() {
-        Some("image_upload") => "image_upload",
+        Some(stage) if is_upload_stage(stage) => stage,
         _ => "post_creation",
     };
     event.stage = stage.to_owned();
@@ -370,8 +371,8 @@ fn judge(result: &Result<Value>) -> Verdict {
             seconds: minutes * 60,
         })
         .collect();
-    // 履歴には、クリックした後と、画像を X へ送った後の失敗を残す（冷却は candidates だけが決める）。
-    let uploaded = stage == "image_upload" && details["uploadAttempts"].as_u64().unwrap_or(0) > 0;
+    // 履歴には、クリックした後と、添付（画像・動画）を X へ送った後の失敗を残す（冷却は candidates だけが決める）。
+    let uploaded = is_upload_stage(stage) && details["uploadAttempts"].as_u64().unwrap_or(0) > 0;
     let record = attempted || uploaded || !candidates.is_empty();
     Verdict {
         success: false,
@@ -1201,6 +1202,17 @@ mod tests {
             json!({"stage":"image_upload","postAttempted":false,"uploadAttempts":0}),
         );
         assert!(!judge(&not_sent).record);
+    }
+
+    #[test]
+    fn a_stop_after_a_video_was_sent_is_recorded_as_a_video_upload() {
+        let sent = api_error(
+            "VIDEO_UPLOAD_FAILED",
+            json!({"stage":"video_upload","postAttempted":false,"uploadAttempts":1}),
+        );
+        let verdict = judge(&sent);
+        assert!(verdict.record && verdict.candidates.is_empty());
+        assert_eq!(verdict.event.stage, "video_upload");
     }
 
     #[test]

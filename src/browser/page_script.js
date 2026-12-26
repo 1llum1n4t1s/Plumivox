@@ -26,7 +26,7 @@ function (opts) {
 
   var SELECTOR =
     "a[href], button, input, textarea, select, [role], [data-testid], [contenteditable], h1, h2, h3, article, dialog, " +
-    '[data-composer] img[src^="blob:"], [data-composer] video';
+    '[data-composer] img[src^="blob:"], [data-composer] video, [data-testid="attachments"] video';
   var NAME_FROM_CONTENT = {
     button: 1, link: 1, heading: 1, tab: 1, menuitem: 1, option: 1, checkbox: 1, radio: 1,
     switch: 1, alert: 1, status: 1, dialog: 1, alertdialog: 1, tooltip: 1
@@ -59,8 +59,16 @@ function (opts) {
   // X serves some accounts a screen without data-testid. The few controls the fixed steps need are recognised there by
   // structure and reported under the test id they have on the other screen, so every rule on the Rust side applies as is.
   var knownIds = new Map();
+  // Videos of the tagged composer that sit in no tile: each is the attachment itself
+  var looseVideos = new Set();
   var untaggedComposers = [];
   recogniseUntaggedControls();
+
+  // A video in the tagged composer may sit in no tile (role="group"); it is then reported as the attachment itself.
+  var videos = document.querySelectorAll('[data-testid="attachments"] video');
+  for (var v = 0; v < videos.length; v++) {
+    if (!inAttachmentTile(videos[v])) looseVideos.add(videos[v]);
+  }
 
   // Probe mode: only re-read what is on top at one point (used right before a click). Nothing else is collected.
   if (o.probe && typeof o.probe.x === "number" && typeof o.probe.y === "number") {
@@ -125,6 +133,8 @@ function (opts) {
   }
 
   function testidOf(el) {
+    // a loose video counts as the attachment even when it has a test id of its own
+    if (looseVideos.has(el)) return "attachments";
     return el.getAttribute("data-testid") || knownIds.get(el) || "";
   }
 
@@ -515,7 +525,25 @@ function (opts) {
       inAlert: !!el.closest('[role="alert"]'),
       inSheet: !!el.closest('[data-testid="sheetDialog"]'),
       inComposer: inComposer(el),
-      inAttachments: knownIds.get(el) === "attachments" || !!el.closest('[data-testid="attachments"]')
+      // one medium counts once: what lies inside a tile (a video player's own groups) is not an attachment of its own
+      inAttachments:
+        (knownIds.get(el) === "attachments" || !!el.closest('[data-testid="attachments"]')) &&
+        !inAttachmentTile(el) &&
+        !isControlGroup(el)
     };
+  }
+
+  // Next to a loose video, a group without any picture or video only holds controls, not a second medium.
+  function isControlGroup(el) {
+    return looseVideos.size > 0 && el.getAttribute("role") === "group" && !el.querySelector("img, video");
+  }
+
+  // Whether `el` has a tile (role="group") between itself and the attachments box.
+  function inAttachmentTile(el) {
+    if (!el.closest('[data-testid="attachments"]')) return false;
+    for (var p = el.parentElement; p && p.getAttribute("data-testid") !== "attachments"; p = p.parentElement) {
+      if (p.getAttribute("role") === "group") return true;
+    }
+    return false;
   }
 }

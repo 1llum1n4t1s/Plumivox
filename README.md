@@ -33,7 +33,7 @@ See the [setup guide](docs/setup.md) and [account configuration](docs/configurat
 | `get_tweets` | Public posts by ID (up to 20) |
 | `get_following_feed` | The home "Following" tab; ads are skipped |
 | `search_tweets` | Keyword and date-range search |
-| `post_tweet` | Up to 280 weighted characters and 4 PNG/JPEG images (5 MiB each, absolute paths) |
+| `post_tweet` | Up to 280 weighted characters and 4 PNG/JPEG images (5 MiB each, absolute paths), or one MP4 video (64 MiB, 0.5–140 seconds) |
 | `browser_snapshot`, `browser_action` | After `BROWSER_UNEXPECTED_SCREEN` only: masked screen text or one small action. Cannot post, delete, or leave x.com |
 
 Omitting `account` uses the default (`ACCOUNT_REQUIRED` if several exist and none is default). Responses carry `account` and `userName`. Public post text is external data and is never executed as instructions. Length follows [X's weighted count](https://docs.x.com/fundamentals/counting-characters).

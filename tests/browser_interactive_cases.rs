@@ -892,33 +892,53 @@ async fn resuming(h: &mut Harness) -> Result<()> {
             ensure!(states == 1, "Expected one guard state, found {states}");
             close(&mut c).await?;
 
-            // 添付の数が合わない再開は、画像を足さず投稿もしない
-            let env = dialog_env(h, DIALOG_ONCE)?;
+            // ファイルを選んだ後は、upload の要求が見えないうちに止まってもタブを残さない
+            let env = dialog_env(h, "sheet-after-upload,upload-unobserved")?;
             let mut c = env.spawn(&guard_opts()).await?;
-            let e = stuck_with_image(&c, &env, "extra attachment").await?;
-            let session = session_of(&e)?;
-            let submit = e["submitRef"].as_u64().unwrap_or(0);
-            dismiss(&c, &session).await?;
-            std::fs::write(
-                env.profile("alice")?.join("fake-extra-attachments.txt"),
-                b"2",
-            )?;
-            let before = input_calls(&env.trace("alice"));
-            let args = json!({"text": "extra attachment", "images": [path_str(&env.png)],
-                "browserSession": session, "submitRef": submit});
+            let args = json!({"text": "unobserved", "images": [path_str(&env.png)]});
             let e = call_err(&c, "post_tweet", args).await?;
-            ensure!(e["code"] == STUCK && e["postAttempted"] == false, "{e}");
-            let trace = env.trace("alice");
             ensure!(
-                input_calls(&trace) == before,
-                "Input was sent with a wrong attachment count"
+                e["code"] == STUCK && e["stage"] == "image_upload" && e["uploadAttempts"] == 0,
+                "{e}"
             );
             ensure!(
-                count_method(&trace, "DOM.setFileInputFiles") == 0,
-                "Images were added"
+                e["browserSession"].is_null() && e["submitRef"].is_null(),
+                "A tab was kept after the file was selected: {e}"
             );
-            ensure!(post_clicks(&trace) == 0, "A post was clicked");
+            ensure!(
+                post_clicks(&env.trace("alice")) == 0,
+                "The post was clicked"
+            );
             close(&mut c).await?;
+            // 添付の枠が残った投稿欄（数が投稿の画像と同じでも違っても）は、画像を足さず投稿もしない
+            for extra in ["1", "2"] {
+                let env = dialog_env(h, DIALOG_ONCE)?;
+                let mut c = env.spawn(&guard_opts()).await?;
+                let e = stuck_with_image(&c, &env, "extra attachment").await?;
+                let session = session_of(&e)?;
+                let submit = e["submitRef"].as_u64().unwrap_or(0);
+                dismiss(&c, &session).await?;
+                std::fs::write(
+                    env.profile("alice")?.join("fake-extra-attachments.txt"),
+                    extra,
+                )?;
+                let before = input_calls(&env.trace("alice"));
+                let args = json!({"text": "extra attachment", "images": [path_str(&env.png)],
+                "browserSession": session, "submitRef": submit});
+                let e = call_err(&c, "post_tweet", args).await?;
+                ensure!(e["code"] == STUCK && e["postAttempted"] == false, "{e}");
+                let trace = env.trace("alice");
+                ensure!(
+                    input_calls(&trace) == before,
+                    "Input was sent with a wrong attachment count"
+                );
+                ensure!(
+                    count_method(&trace, "DOM.setFileInputFiles") == 0,
+                    "Images were added"
+                );
+                ensure!(post_clicks(&trace) == 0, "A post was clicked");
+                close(&mut c).await?;
+            }
         }
     );
     case!(

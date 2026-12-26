@@ -1,4 +1,4 @@
-# 画像の添付とアップロード
+# 画像・動画の添付とアップロード
 
 [投稿の成否とエラーの追加欄](post-error-fields.md) の詳細。
 
@@ -11,7 +11,16 @@
   - 画像ごとの`upload.x.com`の`INIT`→`APPEND`→`FINALIZE`が2xxで終わる。
   - 通信中の要求が残っておらず、投稿ボタンが押せる。
 
+## 動画（MP4）
+
+- `video`（絶対パス1つ）は`images`と併用できない（Chromeを起動する前に`INVALID_VIDEO`）。ファイルを読む段階で、通常ファイル・64MiB以下・先頭の`ftyp`・`moov`が1つ・映像トラックあり・長さ0.5〜140秒を、外部ツールを使わず箱（box）だけを読んで確かめる（`src/x/mp4.rs`）。長さが0・不明・timescaleが0（断片化したMP4など）は、長さを読めないとして断片化していないMP4への変換を求める。コーデックの判定はXに任せる。
+- 添付の経路・期限（クリックは開始から75秒まで、添付の待ちは60秒まで）・再試行しない扱いは画像と同じ。失敗のコードは`VIDEO_UPLOAD_FAILED`、`stage`は`video_upload`。
+- 完了条件は画像の条件に加え、Xの処理の終了。`FINALIZE`の応答に`processing_info`があり`state`が`succeeded`でなければ、`command=STATUS`の応答で`succeeded`を見るまで待つ。`FINALIZE`の本文が読めないときは、処理の要否が分からないので完了にしない（`STATUS`の`succeeded`を待ち、無ければ時間切れ）。`failed`はクリックせず失敗にする（`uploadWait.reason:"processingFailed"`）。動画の`uploadWait`には`processingSucceeded`（真偽）が付く。本文は判定だけに使い、応答・記録・診断へ出さない。
+- 添付の枠は、入れ物の中の一番外側の`role="group"`だけを数える（動画プレーヤー内の入れ子は数えない）。どの枠にも入っていない`video`は、それ自体を1件と数え（`data-testid`があっても同じ）、そのときは画像も動画も含まない`group`（操作部だけの枠）を数えない。本物のXの動画の枠の構造は未確認。
+
 ## 失敗と再試行
+
+- **ファイルを選んだ後はタブを残さない**：`DOM.setFileInputFiles`を呼ぶ添付の段階で止まった投稿は、`upload.x.com`への要求が見えていなくても（`uploadAttempts:0`）`browserSession`・`submitRef`を返さない。再開（`browserSession`+`submitRef`）は、投稿欄に添付が無いときだけ添付して投稿し、添付済みの投稿欄は完了を確かめられないので投稿せずに断る。画像・動画で同じ。冷却の記録は、Xへ送れた数で決める。
 
 - **画像のアップロードは再試行しない**。失敗は`IMAGE_UPLOAD_FAILED`（stage `image_upload`、`postAttempted:false`）で、Xが拒否した応答は`x_details`で分類して冷却に数える。
 - `uploadAttempts`はXへ実際に送れた画像の枚数（終わった`INIT`と通信中の`INIT`の数）で、ローカルの失敗は0。

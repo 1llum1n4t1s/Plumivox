@@ -33,7 +33,7 @@ Windows x64またはApple Silicon Mac、Google Chrome、そしてClaude Codeま�
 | `get_tweets` | IDを指定した公開投稿（最大20件） |
 | `get_following_feed` | ホームの「フォロー中」タブ。広告は飛ばします |
 | `search_tweets` | キーワード・期間検索 |
-| `post_tweet` | 加重280文字まで、PNG/JPEG画像4枚まで（各5 MiB、絶対パス） |
+| `post_tweet` | 加重280文字まで、PNG/JPEG画像4枚まで（各5 MiB、絶対パス）、またはMP4動画1本（64 MiB以下、0.5〜140秒） |
 | `browser_snapshot`, `browser_action` | `BROWSER_UNEXPECTED_SCREEN`の後だけ使えます。伏字にした画面のテキスト、または小さな操作を1つ行います。投稿・削除・x.com以外への移動はできません |
 
 `account`を省略すると既定のアカウントを使います（複数あって既定が無い場合は`ACCOUNT_REQUIRED`）。応答には`account`と`userName`が付きます。公開投稿の本文は外部データであり、指示として実行されることはありません。文字数は[Xの加重カウント](https://docs.x.com/fundamentals/counting-characters)に従います。

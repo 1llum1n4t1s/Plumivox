@@ -12,7 +12,9 @@
 // - S4 の投稿の場面（X の画面を最小限に模倣する。本物の X には触れない）: `user=<名前>`（ログイン中のユーザー名、既定 alice）、
 //   `post-ok`（既定）・`post-226`・`post-344`・`post-429`・`post-5xx`・`post-noresponse`・`post-norequest`・`post-no-id`・
 //   `post-toast-only`・`login-wall`・`account-mismatch`・`upload-fail`・`boost-sheet`、および画像段階の X の拒否
-//   `upload-429`（HTTP 429・コード 88）・`upload-226`（HTTP 403・コード 226）。選ばれた画像の中身は SHA-256 を `files` の記録に残す。
+//   `upload-429`（HTTP 429・コード 88）・`upload-226`（HTTP 403・コード 226）。`.mp4` の選択は動画として、INIT→APPEND×2→FINALIZE
+//   （`processing_info` は pending）→STATUS（GET。in_progress → succeeded）を出す。`video-processing-failed` は STATUS が
+//   failed、`video-processing-stall` は in_progress のまま終わる。選ばれた画像の中身は SHA-256 を `files` の記録に残す。
 //   ページは `Page.navigate` の後に `Page.loadEventFired` を出し、`Runtime.callFunctionOn`（page_script.js）には場面に応じた
 //   候補 JSON を返す。`Input.insertText` は投稿欄の値に、`DOM.setFileInputFiles` は添付枚数と upload.x.com の応答に反映する。
 //   投稿ボタンの座標への `mousePressed` で CreateTweet の Network イベント（requestWillBeSent → responseReceived →
@@ -1052,7 +1054,8 @@ fn handle_command(
                     &mut state,
                     json!({ "event": "files", "count": files.len(), "existing": sizes.len(), "sizes": sizes, "hashes": hashes }),
                 );
-                events = upload_images(&mut state, files.len());
+                let video = files.iter().any(|p| p.ends_with(".mp4"));
+                events = upload_images(&mut state, files.len(), video);
                 Ok(json!({}))
             }
         }
@@ -2084,7 +2087,7 @@ fn next_read_page(state: &mut State) -> Vec<Value> {
 }
 
 /// 画像の選択に対する upload.x.com の応答と、添付枚数の反映
-fn upload_images(state: &mut State, count: usize) -> Vec<Value> {
+fn upload_images(state: &mut State, count: usize, video: bool) -> Vec<Value> {
     let id = next_request_id(state);
     // upload-429 / upload-226: X の拒否（数字のコードつきの本文）。upload-fail はコードなしの 500
     let (status, body) = if state.has("upload-429") {
@@ -2133,6 +2136,10 @@ fn upload_images(state: &mut State, count: usize) -> Vec<Value> {
         noise.extend(network_events(&id, &url("INIT"), "POST", None));
         return noise;
     }
+    if video {
+        noise.extend(upload_video(state));
+        return noise;
+    }
     // 本物の X の順序と状態コード: 画像ごとに INIT（202）→ APPEND（204、本文なし）→ FINALIZE（201）
     let mut events = noise;
     for _ in 0..count {
@@ -2150,6 +2157,36 @@ fn upload_images(state: &mut State, count: usize) -> Vec<Value> {
                 Some(status),
             ));
         }
+    }
+    events
+}
+
+/// 動画 1 本のアップロードと、X の処理の状態の確認
+fn upload_video(state: &mut State) -> Vec<Value> {
+    let processing = |name: &str| {
+        json!({"media_id":1,"processing_info":{"state":name,"check_after_secs":1}}).to_string()
+    };
+    let last = if state.has("video-processing-failed") {
+        "failed"
+    } else if state.has("video-processing-stall") {
+        "in_progress"
+    } else {
+        "succeeded"
+    };
+    let steps = [
+        ("INIT", "POST", 202, "{\"media_id\":1}".to_string()),
+        ("APPEND", "POST", 204, String::new()),
+        ("APPEND", "POST", 204, String::new()),
+        ("FINALIZE", "POST", 201, processing("pending")),
+        ("STATUS", "GET", 200, processing("in_progress")),
+        ("STATUS", "GET", 200, processing(last)),
+    ];
+    let mut events = Vec::new();
+    for (command, method, status, body) in steps {
+        let id = next_request_id(state);
+        state.page.bodies.insert(id.clone(), body);
+        let url = format!("https://upload.x.com/i/media/upload.json?command={command}");
+        events.extend(network_events(&id, &url, method, Some(status)));
     }
     events
 }

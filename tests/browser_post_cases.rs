@@ -246,6 +246,7 @@ pub async fn run(h: &mut Harness) -> Result<()> {
     accounts_and_sessions(h).await?;
     posting(h).await?;
     image_upload(h).await?;
+    video_upload(h).await?;
     post_button(h).await?;
     image_files(h).await?;
     selection(h).await?;
@@ -706,6 +707,18 @@ async fn posting(h: &mut Harness) -> Result<()> {
             )
             .await?;
             ensure!(e["code"] == "INVALID_IMAGE", "Unexpected error: {e}");
+            let movie = video_file(&env)?;
+            for args in [
+                json!({"text":"video check","video":path_str(&env.dir.join("missing.mp4"))}),
+                json!({"text":"video check","video":path_str(&env.png)}),
+                json!({"text":"video check","video":movie,"images":[path_str(&env.png)]}),
+            ] {
+                let e = call_err(&c, "post_tweet", args).await?;
+                ensure!(
+                    e["code"] == "INVALID_VIDEO" && e["postAttempted"] == false,
+                    "Unexpected error: {e}"
+                );
+            }
             // 画像の中身・大きさ・形式の判定は `x::compose` の単体テストで確かめる（ここは MCP の経路と Chrome 不起動だけ）
             let five = vec![path_str(&env.png); 5];
             // 5枚以上は、入力の定義（maxItems）の段階で JSON-RPC の不正な引数として断られる。
@@ -1090,6 +1103,106 @@ async fn posting(h: &mut Harness) -> Result<()> {
                 "A profile folder exists"
             );
             close(&mut c).await?;
+        }
+    );
+    Ok(())
+}
+
+/// 映像トラックを持つ 1 秒の最小の MP4 を作り、パスを返す
+fn video_file(env: &Env) -> Result<String> {
+    fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = (body.len() as u32 + 8).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+    let mut mvhd = vec![0u8; 12];
+    mvhd.extend_from_slice(&1000u32.to_be_bytes());
+    mvhd.extend_from_slice(&1000u32.to_be_bytes());
+    let mut hdlr = vec![0u8; 8];
+    hdlr.extend_from_slice(b"vide");
+    let trak = boxed(b"trak", &boxed(b"mdia", &boxed(b"hdlr", &hdlr)));
+    let moov = boxed(b"moov", &[boxed(b"mvhd", &mvhd), trak].concat());
+    let path = env.dir.join("clip.mp4");
+    std::fs::write(&path, [boxed(b"ftyp", b"isom"), moov].concat())?;
+    Ok(path_str(&path))
+}
+
+/// 動画の添付と、X の処理の完了の判定
+async fn video_upload(h: &mut Harness) -> Result<()> {
+    case!(
+        h,
+        "A video is attached once, waits for processing and is posted once",
+        {
+            let env = one_account(h)?;
+            env.scene("alice", "post-ok")?;
+            let video = video_file(&env)?;
+            let expected = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(std::fs::read(
+                &video,
+            )?));
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(&c, "post_tweet", json!({"text":"video post","video":video})).await?;
+            ensure!(v["tweetId"].is_string(), "No post ID: {v}");
+            let trace = env.trace("alice");
+            ensure!(post_clicks(&trace) == 1, "Unexpected click count");
+            ensure!(
+                trace
+                    .iter()
+                    .any(|x| x["event"] == "files" && x["hashes"] == json!([expected])),
+                "The selected video differs"
+            );
+            let staged = std::fs::read_dir(env.profile("alice")?.join("uploads"))
+                .map(|d| d.count())
+                .unwrap_or(0);
+            ensure!(staged == 0, "A staged video was left behind");
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "A video that X cannot process or does not finish in time is not posted",
+        {
+            for (scene, reason) in [
+                ("video-processing-failed", "processingFailed"),
+                ("video-processing-stall", "timeout"),
+            ] {
+                let env = one_account(h)?;
+                env.scene("alice", scene)?;
+                let video = video_file(&env)?;
+                let mut c = env
+                    .spawn(&Opts {
+                        upload_wait_ms: Some("3000"),
+                        ..Opts::default()
+                    })
+                    .await?;
+                let e = call_err(
+                    &c,
+                    "post_tweet",
+                    json!({"text":"video failure","video":video}),
+                )
+                .await?;
+                ensure!(
+                    e["code"] == "VIDEO_UPLOAD_FAILED"
+                        && e["stage"] == "video_upload"
+                        && e["postAttempted"] == false
+                        && e["uploadAttempts"] == 1
+                        && e["uploadWait"]["reason"] == reason
+                        && e["uploadWait"]["finalizedUploads"] == 1
+                        && e["uploadWait"]["processingSucceeded"] == false,
+                    "Unexpected result for {scene}: {e}"
+                );
+                let trace = env.trace("alice");
+                ensure!(post_clicks(&trace) == 0, "Clicked: {scene}");
+                ensure!(
+                    trace
+                        .iter()
+                        .filter(|x| x["method"] == "DOM.setFileInputFiles")
+                        .count()
+                        == 1,
+                    "The upload was retried"
+                );
+                close(&mut c).await?;
+            }
         }
     );
     Ok(())

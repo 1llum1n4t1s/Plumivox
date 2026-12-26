@@ -1,4 +1,4 @@
-//! 投稿内容の検証（加重文字数・画像）。ブラウザ・通信に依存しない。
+//! 投稿内容の検証（加重文字数・画像・動画）。ブラウザ・通信に依存しない。
 // client_emoji.txt is generated from emoji-regex 11.0.0, mapping UTF-16 units
 // to plane-1 scalars. Its license follows:
 // Copyright Mathias Bynens <https://mathiasbynens.be/>
@@ -35,12 +35,55 @@ fn err(code: &str, message: &str) -> AppError {
     AppError::new(code, message)
 }
 
-/// 検証済みの画像（PNG か JPEG）
+/// 動画（MP4）の大きさの上限（バイト）
+pub const MAX_VIDEO: usize = 64 * 1024 * 1024;
+
+/// 添付の媒体の種類。動画は1本だけで、画像とは併用できない
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    Video,
+}
+
+impl MediaKind {
+    /// 添付の段階の固定語（エラーの `stage`）
+    pub fn stage(self) -> &'static str {
+        match self {
+            Self::Image => "image_upload",
+            Self::Video => "video_upload",
+        }
+    }
+
+    /// 添付の失敗のコード
+    pub fn failure_code(self) -> &'static str {
+        match self {
+            Self::Image => "IMAGE_UPLOAD_FAILED",
+            Self::Video => "VIDEO_UPLOAD_FAILED",
+        }
+    }
+
+    /// 説明の文面に入れる語
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Video => "video",
+        }
+    }
+}
+
+/// `stage` が添付（画像・動画）の段階か
+pub fn is_upload_stage(stage: &str) -> bool {
+    [MediaKind::Image, MediaKind::Video]
+        .iter()
+        .any(|kind| kind.stage() == stage)
+}
+
+/// 検証済みの添付ファイル（PNG・JPEG・MP4）
 #[derive(Debug, Clone)]
-pub struct Image {
+pub struct Attachment {
     pub bytes: Vec<u8>,
     pub mime: &'static str,
-    /// 一時フォルダーへ写すときの固定名（`image.png` か `image.jpg`）
+    /// 一時フォルダーへ写すときの固定名（`image.png`・`image.jpg`・`video.mp4`）
     pub name: &'static str,
 }
 
@@ -49,10 +92,12 @@ pub struct Image {
 pub struct ValidatedPost {
     pub text: String,
     pub weighted: usize,
-    pub images: Vec<Image>,
+    /// 添付の種類（添付が無ければ `Image`）
+    pub kind: MediaKind,
+    pub media: Vec<Attachment>,
 }
 
-/// 入力（`text` と `images`）を検証する。ファイルを読むため同期で、非同期の文脈では `spawn_blocking` で呼ぶ
+/// 入力（`text` と `images` か `video`）を検証する。ファイルを読むため同期で、非同期の文脈では `spawn_blocking` で呼ぶ
 pub fn validate(input: &Value) -> Result<ValidatedPost> {
     let text = input["text"].as_str().unwrap_or("");
     if text.encode_utf16().count() > MAX_TEXT_UNITS {
@@ -62,7 +107,18 @@ pub fn validate(input: &Value) -> Result<ValidatedPost> {
         ));
     }
     let weighted = weighted_text(text)?;
-    let mut images = Vec::new();
+    let video = input.get("video");
+    if video.is_some()
+        && input["images"]
+            .as_array()
+            .is_some_and(|list| !list.is_empty())
+    {
+        return Err(err(
+            "INVALID_VIDEO",
+            "A video cannot be posted together with images. Give either images or video.",
+        ));
+    }
+    let mut media = Vec::new();
     if let Some(list) = input.get("images") {
         let list = list
             .as_array()
@@ -71,17 +127,63 @@ pub fn validate(input: &Value) -> Result<ValidatedPost> {
             return Err(err("INVALID_IMAGE", "Attach at most 4 images."));
         }
         for path in list {
-            images.push(read_image(path.as_str().unwrap_or(""))?);
+            media.push(read_image(path.as_str().unwrap_or(""))?);
         }
+    }
+    let mut kind = MediaKind::Image;
+    if let Some(path) = video {
+        media.push(read_video(path.as_str().unwrap_or(""))?);
+        kind = MediaKind::Video;
     }
     Ok(ValidatedPost {
         text: text.into(),
         weighted,
-        images,
+        kind,
+        media,
     })
 }
 
-pub fn read_image(path: &str) -> Result<Image> {
+pub fn read_video(path: &str) -> Result<Attachment> {
+    let invalid = |message| err("INVALID_VIDEO", message);
+    if !Path::new(path).is_absolute() {
+        return Err(invalid("Specify an absolute path for the video."));
+    }
+    let unreadable = || invalid("The video file could not be read.");
+    let too_large = || invalid("The video must be an MP4 file of 64 MiB or less.");
+    // 通常ファイルだけを開く（名前付きパイプなどは開くと止まる）
+    if !std::fs::metadata(path).map_err(|_| unreadable())?.is_file() {
+        return Err(unreadable());
+    }
+    let file = std::fs::File::open(path).map_err(|_| unreadable())?;
+    if file.metadata().map_err(|_| unreadable())?.len() > MAX_VIDEO as u64 {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_VIDEO + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| unreadable())?;
+    if bytes.len() > MAX_VIDEO {
+        return Err(too_large());
+    }
+    crate::x::mp4::check(&bytes).map_err(|e| {
+        use crate::x::mp4::Mp4Error;
+        invalid(match e {
+            Mp4Error::Structure => "The file is not a readable MP4 video.",
+            Mp4Error::NoVideoTrack => "The MP4 file has no video track.",
+            Mp4Error::Duration => "The video must be between 0.5 and 140 seconds long.",
+            Mp4Error::UnknownDuration => {
+                "The length of the video could not be read. Convert it to a non-fragmented MP4."
+            }
+        })
+    })?;
+    Ok(Attachment {
+        bytes,
+        mime: "video/mp4",
+        name: "video.mp4",
+    })
+}
+
+pub fn read_image(path: &str) -> Result<Attachment> {
     if !Path::new(path).is_absolute() {
         return Err(err("INVALID_IMAGE", "Specify absolute paths for images."));
     }
@@ -106,7 +208,7 @@ pub fn read_image(path: &str) -> Result<Image> {
     if !png && !jpeg {
         return Err(err("INVALID_IMAGE", "Specify a PNG or JPEG image."));
     }
-    Ok(Image {
+    Ok(Attachment {
         bytes,
         mime: if png { "image/png" } else { "image/jpeg" },
         name: if png { "image.png" } else { "image.jpg" },
@@ -258,7 +360,7 @@ mod tests {
                 (
                     post.text.as_str(),
                     post.weighted,
-                    post.images.iter().map(|i| i.name).collect::<Vec<_>>()
+                    post.media.iter().map(|i| i.name).collect::<Vec<_>>()
                 ),
                 ("あa", 3, vec!["image.jpg", "image.png"])
             );
@@ -268,7 +370,7 @@ mod tests {
         fn text_without_images() {
             let post = validate(&json!({"text": "hello"})).unwrap();
             assert_eq!(
-                (post.text.as_str(), post.weighted, post.images.len()),
+                (post.text.as_str(), post.weighted, post.media.len()),
                 ("hello", 5, 0)
             );
         }
