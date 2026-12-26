@@ -16,6 +16,22 @@ const FAKES: [&str; 7] = [
     "fake upload rate text",
 ];
 
+/// 冷却の1分を1秒に縮めた指定
+fn guard_opts() -> Opts {
+    Opts {
+        guard_minute_ms: Some(MINUTE_MS),
+        ..Opts::default()
+    }
+}
+
+/// 冷却の1分を10秒に縮めた指定（冷却が続く間に、いくつかの確認を済ませる）
+fn long_guard_opts() -> Opts {
+    Opts {
+        guard_minute_ms: Some(LONG_MINUTE_MS),
+        ..Opts::default()
+    }
+}
+
 pub(crate) fn text_args(text: &str) -> Value {
     json!({"text": text})
 }
@@ -238,24 +254,23 @@ async fn guard_cli(root: &Path, args: &[&str]) -> Result<(i32, String, String)> 
     ))
 }
 
-fn one_account(h: &mut Harness) -> Result<Env> {
+fn one_account(h: &Harness) -> Result<Env> {
     h.env(&[("main", "alice")], Some("main"))
 }
 
-pub async fn run(h: &mut Harness) -> Result<()> {
-    accounts_and_sessions(h).await?;
-    posting(h).await?;
-    image_upload(h).await?;
-    video_upload(h).await?;
-    post_button(h).await?;
-    image_files(h).await?;
-    selection(h).await?;
-    cancellation(h).await?;
-    guard_cases(h).await?;
-    rejection_log_cases(h).await?;
-    legacy_config_cases(h).await?;
-    login_cases(h).await?;
-    Ok(())
+pub fn run(h: &Arc<Harness>) {
+    accounts_and_sessions(h);
+    posting(h);
+    image_upload(h);
+    video_upload(h);
+    post_button(h);
+    image_files(h);
+    selection(h);
+    cancellation(h);
+    guard_cases(h);
+    rejection_log_cases(h);
+    legacy_config_cases(h);
+    login_cases(h);
 }
 
 /// `plumivox --rejection-log <args>` を、隔離した状態ルートで端末なしに実行する
@@ -314,7 +329,7 @@ fn rejection_log_file(env: &Env) -> PathBuf {
         .join("provider-rejections.jsonl")
 }
 
-async fn rejection_log_cases(h: &mut Harness) -> Result<()> {
+fn rejection_log_cases(h: &Arc<Harness>) {
     case!(
         h,
         "An enabled rejection log saves redacted X messages for post and upload refusals",
@@ -513,7 +528,6 @@ async fn rejection_log_cases(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
-    Ok(())
 }
 
 /// 旧設定の秘密値。読まれず、応答・状態ファイル・標準エラーに出ない
@@ -526,7 +540,7 @@ const LEGACY_SECRETS: [&str; 6] = [
     "legacy-proxy-pass-never-display",
 ];
 
-async fn legacy_config_cases(h: &mut Harness) -> Result<()> {
+fn legacy_config_cases(h: &Arc<Harness>) {
     case!(
         h,
         "An old twitterapi_io section keeps only the user name and the default account",
@@ -572,10 +586,9 @@ async fn legacy_config_cases(h: &mut Harness) -> Result<()> {
             ensure!(std::fs::read(&env.secrets)? == serde_json::to_vec(&legacy)?);
         }
     );
-    Ok(())
 }
 
-async fn accounts_and_sessions(h: &mut Harness) -> Result<()> {
+fn accounts_and_sessions(h: &Arc<Harness>) {
     case!(h, "list_accounts reports the browser profile", {
         let env = h.env(&[("main", "alice"), ("bad", "bad name!")], Some("main"))?;
         let mut c = env.spawn(&Opts::default()).await?;
@@ -658,11 +671,10 @@ async fn accounts_and_sessions(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
-    Ok(())
 }
 
 /// 投稿の結果の分類・プロファイルなし（画像と投稿ボタンは続く関数）
-async fn posting(h: &mut Harness) -> Result<()> {
+fn posting(h: &Arc<Harness>) {
     case!(
         h,
         "post_tweet posts once with the weighted length and leaks nothing",
@@ -1012,10 +1024,6 @@ async fn posting(h: &mut Harness) -> Result<()> {
             }
         }
     );
-    let long = Opts {
-        guard_minute_ms: Some(LONG_MINUTE_MS),
-        ..Opts::default()
-    };
     case!(
         h,
         "An X refusal at the image stage starts a cooldown and the next post is not sent",
@@ -1026,7 +1034,7 @@ async fn posting(h: &mut Harness) -> Result<()> {
             ] {
                 let env = one_account(h)?;
                 env.scene("alice", scene)?;
-                let mut c = env.spawn(&long).await?;
+                let mut c = env.spawn(&long_guard_opts()).await?;
                 let args = json!({"text":"image refusal","images":[path_str(&env.png)]});
                 let e = call_err(&c, "post_tweet", args.clone()).await?;
                 ensure!(
@@ -1066,7 +1074,7 @@ async fn posting(h: &mut Harness) -> Result<()> {
         "Without a browser profile nothing starts and no profile is created",
         {
             let env = one_account(h)?;
-            let mut c = env.spawn(&long).await?;
+            let mut c = env.spawn(&long_guard_opts()).await?;
             let v = call_ok(&c, "check_session", json!({})).await?;
             ensure!(
                 v["account"] == "main"
@@ -1105,7 +1113,6 @@ async fn posting(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
-    Ok(())
 }
 
 /// 映像トラックを持つ 1 秒の最小の MP4 を作り、パスを返す
@@ -1129,7 +1136,7 @@ fn video_file(env: &Env) -> Result<String> {
 }
 
 /// 動画の添付と、X の処理の完了の判定
-async fn video_upload(h: &mut Harness) -> Result<()> {
+fn video_upload(h: &Arc<Harness>) {
     case!(
         h,
         "A video is attached once, waits for processing and is posted once",
@@ -1205,11 +1212,10 @@ async fn video_upload(h: &mut Harness) -> Result<()> {
             }
         }
     );
-    Ok(())
 }
 
 /// 画像の添付とアップロードの完了の判定
-async fn image_upload(h: &mut Harness) -> Result<()> {
+fn image_upload(h: &Arc<Harness>) {
     case!(
         h,
         "Images are counted from the attachments tiles and the INIT, APPEND, FINALIZE upload order",
@@ -1420,11 +1426,10 @@ async fn image_upload(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
-    Ok(())
 }
 
 /// 投稿ボタンの位置・覆い・ハッシュタグの候補（クリック前の確認）
-async fn post_button(h: &mut Harness) -> Result<()> {
+fn post_button(h: &Arc<Harness>) {
     case!(
         h,
         "A post button below the window is scrolled into view before the click",
@@ -1675,11 +1680,10 @@ async fn post_button(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
-    Ok(())
 }
 
 /// 画像のファイル選択と一時フォルダー
-async fn image_files(h: &mut Harness) -> Result<()> {
+fn image_files(h: &Arc<Harness>) {
     case!(
         h,
         "Without exactly one file input in the composer nothing is selected or sent",
@@ -1802,10 +1806,9 @@ async fn image_files(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
-    Ok(())
 }
 
-async fn selection(h: &mut Harness) -> Result<()> {
+fn selection(h: &Arc<Harness>) {
     case!(
         h,
         "Account selection: omitted, explicit and invalid settings",
@@ -1875,10 +1878,9 @@ async fn selection(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
-    Ok(())
 }
 
-async fn cancellation(h: &mut Harness) -> Result<()> {
+fn cancellation(h: &Arc<Harness>) {
     case!(
         h,
         "Cancelling before the click leaves the post unsent and not cooled down",
@@ -1954,18 +1956,9 @@ async fn cancellation(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
-    Ok(())
 }
 
-async fn guard_cases(h: &mut Harness) -> Result<()> {
-    let guard = Opts {
-        guard_minute_ms: Some(MINUTE_MS),
-        ..Opts::default()
-    };
-    let long = Opts {
-        guard_minute_ms: Some(LONG_MINUTE_MS),
-        ..Opts::default()
-    };
+fn guard_cases(h: &Arc<Harness>) {
     case!(
         h,
         "Post cooldown is shared by MCP processes and ends on schedule",
@@ -2006,7 +1999,7 @@ async fn guard_cases(h: &mut Harness) -> Result<()> {
                 ..Opts::default()
             };
             let mut a = env.spawn(&held).await?;
-            let mut b = env.spawn(&guard).await?;
+            let mut b = env.spawn(&guard_opts()).await?;
             let pending = a
                 .start_request(
                     "tools/call",
@@ -2064,7 +2057,7 @@ async fn guard_cases(h: &mut Harness) -> Result<()> {
         );
         // 取り残された送信中の印は冷却にならず、消えて次の投稿が通る。
         env.scene("alice", "post-ok")?;
-        let mut b = env.spawn(&guard).await?;
+        let mut b = env.spawn(&guard_opts()).await?;
         call_ok(&b, "post_tweet", text_args("guard killed two")).await?;
         close(&mut b).await?;
     });
@@ -2074,7 +2067,7 @@ async fn guard_cases(h: &mut Harness) -> Result<()> {
         {
             let env = one_account(h)?;
             env.scene("alice", "post-226")?;
-            let mut a = env.spawn(&guard).await?;
+            let mut a = env.spawn(&guard_opts()).await?;
             let e = call_err(&a, "post_tweet", text_args("guard rejected one")).await?;
             ensure!(
                 e["stage"] == "post_creation"
@@ -2103,7 +2096,7 @@ async fn guard_cases(h: &mut Harness) -> Result<()> {
         {
             let env = one_account(h)?;
             env.scene("alice", "post-226")?;
-            let mut a = env.spawn(&long).await?;
+            let mut a = env.spawn(&long_guard_opts()).await?;
             let e = call_err(&a, "post_tweet", text_args("guard files one")).await?;
             ensure!(e["cooldownReason"] == "automation_suspected");
             env.scene("alice", "post-ok")?;
@@ -2140,7 +2133,7 @@ async fn guard_cases(h: &mut Harness) -> Result<()> {
         {
             let env = one_account(h)?;
             env.scene("alice", "post-429")?;
-            let mut a = env.spawn(&long).await?;
+            let mut a = env.spawn(&long_guard_opts()).await?;
             let e = call_err(&a, "post_tweet", text_args("guard limit one")).await?;
             ensure!(
                 e["code"] == "API_HTTP_ERROR"
@@ -2172,7 +2165,7 @@ async fn guard_cases(h: &mut Harness) -> Result<()> {
             // 設定名 `alice_main` は、X のユーザー名 `Alice` と一致はしないが含む。
             let env = h.env(&[("alice_main", "Alice")], Some("alice_main"))?;
             env.scene("Alice", "post-ok")?;
-            let mut a = env.spawn(&long).await?;
+            let mut a = env.spawn(&long_guard_opts()).await?;
             call_ok(&a, "post_tweet", text_args("guard label one")).await?;
             close(&mut a).await?;
             let states = guard_files(&env, &["guard label", "alice_main", "Alice"])?;
@@ -2194,7 +2187,7 @@ async fn guard_cases(h: &mut Harness) -> Result<()> {
         {
             let env = one_account(h)?;
             env.scene("alice", "post-ok")?;
-            let mut a = env.spawn(&long).await?;
+            let mut a = env.spawn(&long_guard_opts()).await?;
             call_ok(&a, "post_tweet", text_args("guard newer one")).await?;
             close(&mut a).await?;
             let mut files = vec![];
@@ -2208,7 +2201,7 @@ async fn guard_cases(h: &mut Harness) -> Result<()> {
             value["schema"] = json!(999);
             let newer = serde_json::to_vec(&value)?;
             std::fs::write(&state_file, &newer)?;
-            let mut b = env.spawn(&long).await?;
+            let mut b = env.spawn(&long_guard_opts()).await?;
             let before = env.trace("alice").len();
             let e = call_err(&b, "post_tweet", text_args("guard newer two")).await?;
             check_cooldown(&e, "guard_state_reset", 150)?;
@@ -2228,7 +2221,6 @@ async fn guard_cases(h: &mut Harness) -> Result<()> {
             );
         }
     );
-    Ok(())
 }
 
 const LOGIN_ENTRY: &str = "https://x.com/i/flow/login";
@@ -2270,7 +2262,7 @@ fn check_login_window_was_plain(trace: &[Value]) -> Result<()> {
     Ok(())
 }
 
-async fn login_cases(h: &mut Harness) -> Result<()> {
+fn login_cases(h: &Arc<Harness>) {
     case!(
         h,
         "plumivox --login waits for the window to close, then exits 0 when the signed-in user matches",
@@ -2325,7 +2317,7 @@ async fn login_cases(h: &mut Harness) -> Result<()> {
             }
         );
     }
-    login_account_cases(h).await?;
+    login_account_cases(h);
     case!(
         h,
         "plumivox --login exits 1 when the window was closed without signing in",
@@ -2442,11 +2434,10 @@ async fn login_cases(h: &mut Harness) -> Result<()> {
             ensure!(launches == 1, "A second Chrome was started: {launches}");
         }
     );
-    Ok(())
 }
 
 /// MCP の `login_account`: 普通の Chrome の窓を開いて、窓が閉じるのは待たずに返す。
-async fn login_account_cases(h: &mut Harness) -> Result<()> {
+fn login_account_cases(h: &Arc<Harness>) {
     case!(
         h,
         "login_account opens a plain Chrome window without waiting, and check_session works once the window is closed",
@@ -2603,5 +2594,4 @@ async fn login_account_cases(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
-    Ok(())
 }

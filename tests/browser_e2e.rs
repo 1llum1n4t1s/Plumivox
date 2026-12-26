@@ -4,30 +4,35 @@
 //!
 //! - 各ケースは自分の作業フォルダー（`case-NN`）に、状態ルート・設定・偽 Chrome の記録を持つ。ユーザー名はフォルダー名に使わない
 //! - 偽 Chrome の場面は、プロファイルの `fake-scenario.txt` に書き、呼び出しの間に書き換える
+//! - ケースは互いに独立で、同時に実行する。同時に動かす数は `PLUMIVOX_E2E_JOBS`（未指定なら [`DEFAULT_JOBS`]）
 //! - `PLUMIVOX_E2E_CASE` に名前を渡すと、そのケースだけを実行する（0件なら失敗）
 //! - 出力先は `PLUMIVOX_BROWSER_E2E_OUTPUT_DIR`（未指定なら一時フォルダー）
 
 mod support;
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, ensure};
 use plumivox::browser::host::BrowserHost;
 use serde_json::{Value, json};
 use support::{McpClient, Result, Suite};
+use tokio::sync::Semaphore;
 
+/// ケースを登録する（実行は [`Harness::run`]）。ケースの中では `$h` を `&Harness` として使える。
 macro_rules! case {
     ($h:ident,$name:expr,$body:block) => {{
-        let name = $name.to_string();
-        if $h.selected(&name) {
-            let outcome: Result<()> = async {
-                $body;
-                Ok(())
-            }
-            .await;
-            $h.suite.record(&name, outcome);
-        }
+        let shared = Arc::clone($h);
+        $h.add($name, async move {
+            let $h: &Harness = &shared;
+            let _ = $h;
+            $body;
+            Ok(())
+        });
     }};
 }
 
@@ -38,43 +43,67 @@ mod browser_read_cases;
 
 const FAKE_CHROME: &str = env!("CARGO_BIN_EXE_plumivox-fake-chrome");
 
+/// 同時に動かすケースの数の既定値。ケースの時間のほとんどは画面・応答・期限の待ちなので、CPU の数より多くする
+const DEFAULT_JOBS: usize = 12;
+
+/// 登録されたケース
+struct Case {
+    name: String,
+    body: Pin<Box<dyn Future<Output = Result<()>> + Send>>,
+}
+
 /// 試験全体の入れ物
 pub struct Harness {
-    pub suite: Suite,
+    suite: Mutex<Suite>,
+    output: PathBuf,
     filter: Option<String>,
-    selected: usize,
-    counter: usize,
+    jobs: usize,
+    cases: Mutex<Vec<Case>>,
+    counter: AtomicUsize,
 }
 
 impl Harness {
     fn new() -> Result<Self> {
         let suite = Suite::new("PLUMIVOX_BROWSER_E2E_OUTPUT_DIR", "browser")?;
-        std::fs::create_dir_all(suite.output())?;
+        let output = suite.output().to_path_buf();
+        std::fs::create_dir_all(&output)?;
+        let jobs = match std::env::var("PLUMIVOX_E2E_JOBS") {
+            Ok(value) if !value.is_empty() => value
+                .parse()
+                .ok()
+                .filter(|jobs| (1..=Semaphore::MAX_PERMITS).contains(jobs))
+                .context("PLUMIVOX_E2E_JOBS must be a positive integer")?,
+            _ => DEFAULT_JOBS,
+        };
         Ok(Self {
-            suite,
+            suite: Mutex::new(suite),
+            output,
             filter: std::env::var("PLUMIVOX_E2E_CASE")
                 .ok()
                 .filter(|v| !v.is_empty()),
-            selected: 0,
-            counter: 0,
+            jobs,
+            cases: Mutex::default(),
+            counter: AtomicUsize::new(0),
         })
     }
 
-    pub fn selected(&mut self, name: &str) -> bool {
-        let yes = self.filter.as_deref().is_none_or(|f| f == name);
-        if yes {
-            self.selected += 1;
+    /// ケースを登録する（`PLUMIVOX_E2E_CASE` で選ばれていないものは捨てる）
+    pub fn add(
+        &self,
+        name: impl Into<String>,
+        body: impl Future<Output = Result<()>> + Send + 'static,
+    ) {
+        let name = name.into();
+        if self.filter.as_deref().is_none_or(|f| f == name) {
+            let body = Box::pin(body);
+            self.cases.lock().unwrap().push(Case { name, body });
         }
-        yes
     }
 
     /// 新しい作業フォルダーと設定を作る。`accounts` は（設定名, ユーザー名）。
-    pub fn env(&mut self, accounts: &[(&str, &str)], default: Option<&str>) -> Result<Env> {
-        self.counter += 1;
-        let dir = self
-            .suite
-            .output()
-            .join(format!("case-{:02}", self.counter));
+    pub fn env(&self, accounts: &[(&str, &str)], default: Option<&str>) -> Result<Env> {
+        let number = self.counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let dir = self.output.join(format!("case-{number:02}"));
         let state = dir.join("state");
         let traces = dir.join("traces");
         std::fs::create_dir_all(&state)?;
@@ -104,12 +133,46 @@ impl Harness {
         })
     }
 
-    pub fn finish(&self) -> Result<()> {
+    /// 登録したケースを、`jobs` 件まで同時に実行し、登録順に結果を記録する
+    async fn run(&self) -> Result<()> {
+        let cases = std::mem::take(&mut *self.cases.lock().unwrap());
         ensure!(
-            self.selected > 0,
+            !cases.is_empty(),
             "The case filter matched no browser E2E case"
         );
-        self.suite.finish()
+        let slots = Arc::new(Semaphore::new(self.jobs));
+        let running: Vec<_> = cases
+            .into_iter()
+            .map(|Case { name, body }| {
+                let slots = Arc::clone(&slots);
+                let task = tokio::spawn(async move {
+                    let _slot = slots.acquire_owned().await?;
+                    let started = Instant::now();
+                    let outcome = body.await;
+                    Ok::<_, anyhow::Error>((outcome, started.elapsed()))
+                });
+                (name, task)
+            })
+            .collect();
+        let mut times = vec![];
+        for (name, task) in running {
+            // 途中で panic したケースも、ほかのケースを止めずに失敗として記録する
+            let outcome = match task.await {
+                Ok(Ok((outcome, elapsed))) => {
+                    times.push((elapsed, name.clone()));
+                    outcome
+                }
+                Ok(Err(error)) => Err(error),
+                Err(error) => Err(error).context("The case panicked"),
+            };
+            self.suite.lock().unwrap().record(&name, outcome);
+        }
+        times.sort_by_key(|(elapsed, _)| std::cmp::Reverse(*elapsed));
+        println!("Slowest browser E2E cases ({} at a time):", self.jobs);
+        for (elapsed, name) in times.iter().take(10) {
+            println!("  {:.1}s {name}", elapsed.as_secs_f64());
+        }
+        self.suite.lock().unwrap().finish()
     }
 }
 
@@ -499,12 +562,12 @@ pub fn path_str(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn browser_e2e() -> Result<()> {
-    let mut h = Harness::new()?;
-    browser_post_cases::run(&mut h).await?;
-    browser_read_cases::run(&mut h).await?;
-    browser_interactive_cases::run(&mut h).await?;
-    browser_account_cases::run(&mut h).await?;
-    h.finish()
+    let h = Arc::new(Harness::new()?);
+    browser_post_cases::run(&h);
+    browser_read_cases::run(&h);
+    browser_interactive_cases::run(&h);
+    browser_account_cases::run(&h);
+    h.run().await
 }

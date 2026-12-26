@@ -47,14 +47,13 @@ fn rewrite_accounts(env: &Env, accounts: &[(&str, &str)], default: &str) -> Resu
     Ok(())
 }
 
-pub async fn run(h: &mut Harness) -> Result<()> {
-    duplicates(h).await?;
-    identity(h).await?;
-    selection_and_records(h).await?;
-    Ok(())
+pub fn run(h: &Arc<Harness>) {
+    duplicates(h);
+    identity(h);
+    selection_and_records(h);
 }
 
-async fn duplicates(h: &mut Harness) -> Result<()> {
+fn duplicates(h: &Arc<Harness>) {
     case!(
         h,
         "Every account tool refuses settings that share a user name and none starts Chrome",
@@ -128,10 +127,9 @@ async fn duplicates(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
-    Ok(())
 }
 
-async fn identity(h: &mut Harness) -> Result<()> {
+fn identity(h: &Arc<Harness>) {
     case!(
         h,
         "Successful and failed responses carry the account name and the user name",
@@ -300,10 +298,9 @@ async fn identity(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
-    Ok(())
 }
 
-async fn selection_and_records(h: &mut Harness) -> Result<()> {
+fn selection_and_records(h: &Arc<Harness>) {
     case!(
         h,
         "Omitting the account goes to the default account's profile, naming one goes to its own",
@@ -433,7 +430,6 @@ async fn selection_and_records(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
-    Ok(())
 }
 
 /// `plumivox --rejection-log <args>` を、隔離した状態ルートで端末なしに実行する

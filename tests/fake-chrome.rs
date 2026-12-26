@@ -109,7 +109,10 @@ use tungstenite::{Message, WebSocket};
 const SCENARIO_ENV: &str = "PLUMIVOX_FAKE_CHROME_SCENARIO";
 const OUTPUT_ENV: &str = "PLUMIVOX_BROWSER_E2E_OUTPUT_DIR";
 const MAX_SECONDS_ENV: &str = "PLUMIVOX_FAKE_CHROME_MAX_SECONDS";
-const BROWSER_ID: &str = "fake-browser-0001";
+/// 同時に動く別の偽Chromeが、古いポートファイルの番号を引き継いでも、取り違えないようプロセスごとに変える。
+fn browser_id() -> String {
+    format!("fake-browser-{}", std::process::id())
+}
 /// `network-noise` が出す無関係な要求の数（1 要求につき 3 イベント）
 const NOISE_REQUESTS: usize = 5000;
 /// 記録から落とす欄名（小文字で比較）
@@ -339,7 +342,7 @@ fn main() {
         };
         let _ = fs::write(
             user_data_dir.join("DevToolsActivePort"),
-            format!("{port}\n/devtools/browser/{BROWSER_ID}\n"),
+            format!("{port}\n/devtools/browser/{}\n", browser_id()),
         );
         std::thread::sleep(Duration::from_millis(delay));
         shutdown(&state);
@@ -349,7 +352,7 @@ fn main() {
     let port = listener.local_addr().expect("addr").port();
     let _ = fs::write(
         user_data_dir.join("DevToolsActivePort"),
-        format!("{port}\n/devtools/browser/{BROWSER_ID}\n"),
+        format!("{port}\n/devtools/browser/{}\n", browser_id()),
     );
     if let Some(delay) = scenario_millis(&scenarios, "slow-release") {
         // Browser.close の後、ポートを閉じてから遅れて印を外す（本物の Chrome の終了処理のふり）
@@ -542,7 +545,7 @@ fn serve_version(mut stream: TcpStream, port: u16, state: &Shared) {
         "Browser": product(headless),
         "Protocol-Version": "1.3",
         "User-Agent": user_agent(headless),
-        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/{BROWSER_ID}"),
+        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/{}", browser_id()),
     })
     .to_string();
     let response = format!(

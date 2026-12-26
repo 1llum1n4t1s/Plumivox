@@ -11,7 +11,7 @@ const DIALOG_ONCE: &str = "dialog-once,post-ok";
 const DIALOG_ONCE_LIMITED: &str = "dialog-once,post-429";
 const STUCK: &str = "BROWSER_UNEXPECTED_SCREEN";
 
-fn dialog_env(h: &mut Harness, scene: &str) -> Result<Env> {
+fn dialog_env(h: &Harness, scene: &str) -> Result<Env> {
     let env = h.env(&[("main", "alice"), ("other", "bobby")], Some("main"))?;
     env.scene("alice", scene)?;
     env.scene("bobby", "post-ok")?;
@@ -153,16 +153,15 @@ async fn refused_for(c: &McpClient, session: &str, reference: u64, why: &str) ->
     no_fakes(&e.to_string())
 }
 
-pub async fn run(h: &mut Harness) -> Result<()> {
-    keeping(h).await?;
-    actions(h).await?;
-    targets(h).await?;
-    resuming(h).await?;
-    lifetime(h).await?;
-    Ok(())
+pub fn run(h: &Arc<Harness>) {
+    keeping(h);
+    actions(h);
+    targets(h);
+    resuming(h);
+    lifetime(h);
 }
 
-async fn keeping(h: &mut Harness) -> Result<()> {
+fn keeping(h: &Arc<Harness>) {
     case!(
         h,
         "A post that stops on an unexpected screen keeps the tab and returns a browser session",
@@ -263,10 +262,9 @@ async fn keeping(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
-    Ok(())
 }
 
-async fn actions(h: &mut Harness) -> Result<()> {
+fn actions(h: &Arc<Harness>) {
     case!(
         h,
         "browser_action runs allowed actions and refuses everything that sends or leaves",
@@ -433,14 +431,13 @@ async fn actions(h: &mut Harness) -> Result<()> {
         );
         close(&mut c).await?;
     });
-    Ok(())
 }
 
 const IX: &str = "unexpected-dialog,ix-extra,post-ok";
 const BODY: &str = "SECRET-BODY-TEXT";
 
 /// 押す点・要素の種類ごとの click の拒否（記事・当たり判定・覆いのボタン・日本語名）と、押す直前の再確認
-async fn targets(h: &mut Harness) -> Result<()> {
+fn targets(h: &Arc<Harness>) {
     case!(
         h,
         "browser_action refuses posts, mismatched hit targets, dialog buttons and Japanese button names",
@@ -633,10 +630,9 @@ async fn targets(h: &mut Harness) -> Result<()> {
             scan_state(&env, &[BODY])?;
         }
     );
-    Ok(())
 }
 
-async fn resuming(h: &mut Harness) -> Result<()> {
+fn resuming(h: &Arc<Harness>) {
     case!(
         h,
         "post_tweet resumes a stopped post with submitRef and clicks once",
@@ -964,10 +960,9 @@ async fn resuming(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
-    Ok(())
 }
 
-async fn lifetime(h: &mut Harness) -> Result<()> {
+fn lifetime(h: &Arc<Harness>) {
     case!(
         h,
         "A stopped read keeps the tab and a repeat reads again from the start",
@@ -1217,5 +1212,4 @@ async fn lifetime(h: &mut Harness) -> Result<()> {
             close(&mut b).await?;
         }
     );
-    Ok(())
 }

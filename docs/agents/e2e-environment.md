@@ -10,6 +10,7 @@
   - `PLUMIVOX_SETUP_VELOPACK_E2E_OUTPUT_DIR`（梱包物・導入先・隔離環境を置く。`cargo xtask test-setup-velopack-e2e`）
 - 未指定なら各系統がユーザーの一時ディレクトリ配下の`Codex/Plumivox/<UUID>`を使う。
 - 全件の`cargo xtask test-e2e`では`PLUMIVOX_SETUP_E2E_OUTPUT_DIR`を指定しない。`setup_e2e`の2テストが同じ出力先を並行して使い、空でない出力先は上書き防止で拒否されるため。
+- `PLUMIVOX_E2E_JOBS`は`browser_e2e`で同時に実行するケースの数（1以上の整数。未指定は12）。待ち時間が大半なので論理CPU数より多くてよい。失敗の切り分けで1件ずつ実行するときは`1`にする。
 - 結果は各出力先の`summary.json`（失敗数と各結果）と、ブラウザ系の`cdp-trace.json`（受けたCDPのメソッド。要求ヘッダー・Cookie・ストレージ系のparamsは残さない）で確かめる。偽設定・画像・偽プロファイルの清掃は呼び出し側で行う。
 
 ## 試験用ビルドだけが読む環境変数

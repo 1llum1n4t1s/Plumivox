@@ -6,15 +6,21 @@ name: Distribution
 #
 # job の構成:
 # - guard   : タグの形・軽量タグ・main の祖先・Cargo.toml の版との一致を確かめる。Environment なし・Secrets なし。windows と velopack の前提。
-# - unix    : macOS（GitHub 提供の macos-latest）の検証・ビルド・非公開R2（plumivox-artifacts）への保存。
+# - verify-macos / verify-windows / verify-setup: 検証（check・test-e2e・Setup の隔離 E2E）。Environment なし・Secrets なし。
+# - unix    : macOS（GitHub 提供の macos-latest）のビルドと、verify-macos の成功後の非公開R2（plumivox-artifacts）への保存。
 #             Environment を付けず、署名用 Secrets は届かない。
-# - windows : Windows x64 の検証・ビルド・Sigilune 署名・非公開R2への保存。Environment `release`（版タグ限定）。
-# - velopack: windows の成功後に Windows の Setup（Velopack）を梱包・署名し、公開R2（plumivox-updates）の
-#             velopack/ へ配信する。Environment `r2-velopack`（版タグ限定）。
+# - windows : Windows x64 のビルドと、verify-windows の成功後の Sigilune 署名・非公開R2への保存。
+#             Environment `release`（版タグ限定）。
+# - velopack: Windows の Setup（Velopack）用のビルドと、windows・verify-windows・verify-setup の成功後の梱包・署名・
+#             公開R2（plumivox-updates）の velopack/ への配信。Environment `r2-velopack`（版タグ限定）。
 #
 # 方針と理由:
-# - Sigilune は同じ TOTP 時間枠の並行ログインを Certum が拒否する。windows と velopack の署名が重ならないよう
-#   velopack を needs: windows で直列にし、windows の test-e2e が成功した後でだけ配信へ進める。
+# - 検証とビルドは並行して動かし、署名・保存・配信の直前の step（cargo xtask ci-wait-jobs）が、同じ実行の前提の
+#   job の成功を待つ。1つでも成功以外で終われば、その job は失敗して署名・保存・配信へ進まない。needs で直列に
+#   すると、検証とビルドの時間がそのまま積み上がるため。
+# - Sigilune は同じ TOTP 時間枠の並行ログインを Certum が拒否する。使った時間枠の記録は runner ごとなので、
+#   velopack は windows の終了を待ち、時間枠（30秒）より長く間を置いてから署名する。
+# - 複数の job で同じ step は YAML のアンカー（&）で1か所に書き、エイリアス（*）で使う。
 # - workflow_run は既定ブランチの ref で動き、版タグ限定の Environment に拒否されるため使わない。
 # - main の手動起動（workflow_dispatch）は unix の macOS の非公開成果物だけを作る。windows と velopack は版タグ以外では動かない。
 # - 公開済みの版を同じ v<版> で再実行しても、版付きの成果物は新規作成のみで照合が通る（内容が同じ）か失敗するだけで、
@@ -48,6 +54,11 @@ concurrency:
   cancel-in-progress: false
   queue: max
 
+env:
+  # 使い捨ての runner では、増分ビルドの記録とデバッグ情報は時間がかかるだけになる。
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+
 jobs:
   guard:
     # 版タグの実行だけ。Environment も Secrets も持たず、windows と velopack の前提になる。
@@ -80,247 +91,23 @@ jobs:
           [[ "$file" == "$version" ]] || { echo "::error::Cargo.toml の版 '$file' とタグの版 '$version' が違う"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-  unix:
-    # 版タグ v<版> の push、または既定ブランチ（main）・版タグからの手動起動だけで動く。
+  verify-macos:
+    # unix と同じ条件で動く検証。Environment も Secrets も持たない。
+    name: verify-macos (${{ matrix.command }})
     if: ${{ github.repository == '1llum1n4t1s/Plumivox' && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-latest
-            target: macos-arm64
-    # 公開リポジトリなので全 OS を GitHub 提供ランナーで動かす（macOS は Apple Silicon の macos-latest）。
-    runs-on: ${{ matrix.os }}
-    # Environment は付けない。署名用 Secrets（SIGILUNE_*）はこの job へ配送されない。
+        command: [check, test-e2e]
+    runs-on: macos-latest
     timeout-minutes: 60
     defaults:
       run:
         shell: bash
-    env:
-      ARTIFACT_COMMIT: ${{ github.sha }}
-      ARTIFACT_RUN: ${{ github.run_id }}
-      ARTIFACT_ATTEMPT: ${{ github.run_attempt }}
-      ARTIFACT_TARGET: ${{ matrix.target }}
     steps:
       # checkout前はrunner付属stable rustcだけを使用し、以降はrust-toolchain.tomlへ従う。
-      - name: Compile native checkout bootstrap
-        shell: rustc +stable --edition=2021 --crate-name plumivox_ci_bootstrap -o plumivox-ci-bootstrap.exe {0}
-        run: |
-          use std::{env, error::Error, fs, process::Command};
-          type Result = std::result::Result<(), Box<dyn Error>>;
-          fn run(args: &[&str]) -> Result {
-              if !Command::new("git").args(args).status()?.success() {
-                  return Err("Git checkout failed".into());
-              }
-              Ok(())
-          }
-          fn main() -> Result {
-              let script = fs::read_to_string(env::args().nth(1).ok_or("Missing command")?)?;
-              if script.trim() != "checkout" { return Err("Invalid bootstrap command".into()); }
-              if env::var("CHECK_R2").as_deref() == Ok("true") {
-                  let account = env::var("PLUMIVOX_R2_ACCOUNT_ID")?;
-                  let bucket = env::var("PLUMIVOX_R2_BUCKET")?;
-                  if account.len() != 32 || !account.bytes().all(|b| b.is_ascii_hexdigit())
-                      || !(3..=63).contains(&bucket.len())
-                      || !bucket.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                      || bucket.starts_with('-') || bucket.ends_with('-')
-                      || env::var("R2_CREDENTIALS_CONFIGURED").as_deref() != Ok("true") {
-                      return Err("Configure R2 repository variables and secrets".into());
-                  }
-              }
-              let exact = env::var("CHECKOUT_MODE").as_deref() == Ok("exact");
-              let reference = if exact {
-                  let sha = env::var("CHECKOUT_SHA")?;
-                  if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-                      return Err("Invalid checkout SHA".into());
-                  }
-                  sha
-              } else {
-                  let branch = env::var("DEFAULT_BRANCH")?;
-                  if branch.is_empty() { return Err("Missing default branch".into()); }
-                  let reference = format!("refs/heads/{branch}");
-                  run(&["check-ref-format", &reference])?;
-                  reference
-              };
-              run(&["init", "."])?;
-              run(&["remote", "add", "origin", "https://github.com/1llum1n4t1s/Plumivox.git"])?;
-              run(&["fetch", "--no-tags", "--depth=1", "origin", &reference])?;
-              run(&["checkout", "--detach", "FETCH_HEAD"])?;
-              if exact {
-                  let head = Command::new("git").args(["rev-parse", "HEAD"]).output()?;
-                  if !head.status.success() || String::from_utf8(head.stdout)?.trim() != reference {
-                      return Err("Checkout SHA mismatch".into());
-                  }
-              }
-              Ok(())
-          }
-      - name: Check out trusted workflow source
-        shell: rustup run stable ./plumivox-ci-bootstrap.exe {0}
-        env:
-          CHECKOUT_MODE: exact
-          CHECKOUT_SHA: ${{ github.sha }}
-          CHECK_R2: 'true'
-          PLUMIVOX_R2_ACCOUNT_ID: ${{ vars.PLUMIVOX_R2_ACCOUNT_ID }}
-          PLUMIVOX_R2_BUCKET: ${{ vars.PLUMIVOX_R2_BUCKET }}
-          R2_CREDENTIALS_CONFIGURED: ${{ secrets.PLUMIVOX_R2_ACCESS_KEY_ID != '' && secrets.PLUMIVOX_R2_SECRET_ACCESS_KEY != '' }}
-        run: checkout
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install --no-self-update
-      - name: Install distribution targets
-        run: cargo xtask ci-install-targets
-      - name: Fetch locked dependencies
-        run: cargo fetch --locked
-      - name: Check sources and development tools
-        run: cargo xtask check
-      - name: Run native and setup E2E tests
-        run: cargo xtask test-e2e
-      - name: Build distribution executable without test fixtures
-        run: cargo xtask ci-distribution-build
-      - name: Upload immutable artifacts to R2
-        env:
-          PLUMIVOX_R2_ACCOUNT_ID: ${{ vars.PLUMIVOX_R2_ACCOUNT_ID }}
-          PLUMIVOX_R2_BUCKET: ${{ vars.PLUMIVOX_R2_BUCKET }}
-          PLUMIVOX_R2_ACCESS_KEY_ID: ${{ secrets.PLUMIVOX_R2_ACCESS_KEY_ID }}
-          PLUMIVOX_R2_SECRET_ACCESS_KEY: ${{ secrets.PLUMIVOX_R2_SECRET_ACCESS_KEY }}
-        run: cargo xtask ci-artifact-upload
-
-  windows:
-    # 版タグだけで動く。Windows の配布物は main の手動起動では作らない（手元で署名して作る）。
-    needs: guard
-    if: ${{ github.repository == '1llum1n4t1s/Plumivox' && startsWith(github.ref, 'refs/tags/v') }}
-    runs-on: windows-latest
-    # Windows配布物をSigilune（Certum SimplySignのクラウド鍵）で署名するため、署名用Secrets
-    # （SIGILUNE_EMAIL・SIGILUNE_TOTP_URI）を置いた版タグ限定のEnvironment `release`で実行する（承認者なし）。
-    # Windowsだけの job なので、Secretsは macOS・Linux runner へ届かない。
-    environment: release
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
-    env:
-      ARTIFACT_COMMIT: ${{ github.sha }}
-      ARTIFACT_RUN: ${{ github.run_id }}
-      ARTIFACT_ATTEMPT: ${{ github.run_attempt }}
-      ARTIFACT_TARGET: windows-x64
-    steps:
-      # checkout前はrunner付属stable rustcだけを使用し、以降はrust-toolchain.tomlへ従う。
-      - name: Compile native checkout bootstrap
-        shell: rustc +stable --edition=2021 --crate-name plumivox_ci_bootstrap -o plumivox-ci-bootstrap.exe {0}
-        run: |
-          use std::{env, error::Error, fs, process::Command};
-          type Result = std::result::Result<(), Box<dyn Error>>;
-          fn run(args: &[&str]) -> Result {
-              if !Command::new("git").args(args).status()?.success() {
-                  return Err("Git checkout failed".into());
-              }
-              Ok(())
-          }
-          fn main() -> Result {
-              let script = fs::read_to_string(env::args().nth(1).ok_or("Missing command")?)?;
-              if script.trim() != "checkout" { return Err("Invalid bootstrap command".into()); }
-              if env::var("CHECK_R2").as_deref() == Ok("true") {
-                  let account = env::var("PLUMIVOX_R2_ACCOUNT_ID")?;
-                  let bucket = env::var("PLUMIVOX_R2_BUCKET")?;
-                  if account.len() != 32 || !account.bytes().all(|b| b.is_ascii_hexdigit())
-                      || !(3..=63).contains(&bucket.len())
-                      || !bucket.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                      || bucket.starts_with('-') || bucket.ends_with('-')
-                      || env::var("R2_CREDENTIALS_CONFIGURED").as_deref() != Ok("true") {
-                      return Err("Configure R2 repository variables and secrets".into());
-                  }
-              }
-              let exact = env::var("CHECKOUT_MODE").as_deref() == Ok("exact");
-              let reference = if exact {
-                  let sha = env::var("CHECKOUT_SHA")?;
-                  if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-                      return Err("Invalid checkout SHA".into());
-                  }
-                  sha
-              } else {
-                  let branch = env::var("DEFAULT_BRANCH")?;
-                  if branch.is_empty() { return Err("Missing default branch".into()); }
-                  let reference = format!("refs/heads/{branch}");
-                  run(&["check-ref-format", &reference])?;
-                  reference
-              };
-              run(&["init", "."])?;
-              run(&["remote", "add", "origin", "https://github.com/1llum1n4t1s/Plumivox.git"])?;
-              run(&["fetch", "--no-tags", "--depth=1", "origin", &reference])?;
-              run(&["checkout", "--detach", "FETCH_HEAD"])?;
-              if exact {
-                  let head = Command::new("git").args(["rev-parse", "HEAD"]).output()?;
-                  if !head.status.success() || String::from_utf8(head.stdout)?.trim() != reference {
-                      return Err("Checkout SHA mismatch".into());
-                  }
-              }
-              Ok(())
-          }
-      - name: Check out trusted workflow source
-        shell: rustup run stable ./plumivox-ci-bootstrap.exe {0}
-        env:
-          CHECKOUT_MODE: exact
-          CHECKOUT_SHA: ${{ github.sha }}
-          CHECK_R2: 'true'
-          PLUMIVOX_R2_ACCOUNT_ID: ${{ vars.PLUMIVOX_R2_ACCOUNT_ID }}
-          PLUMIVOX_R2_BUCKET: ${{ vars.PLUMIVOX_R2_BUCKET }}
-          R2_CREDENTIALS_CONFIGURED: ${{ secrets.PLUMIVOX_R2_ACCESS_KEY_ID != '' && secrets.PLUMIVOX_R2_SECRET_ACCESS_KEY != '' }}
-        run: checkout
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install --no-self-update
-      - name: Install distribution targets
-        run: cargo xtask ci-install-targets
-      - name: Fetch locked dependencies
-        run: cargo fetch --locked
-      - name: Check sources and development tools
-        run: cargo xtask check
-      - name: Run native and setup E2E tests
-        run: cargo xtask test-e2e
-      - name: Build distribution executable without test fixtures
-        run: cargo xtask ci-distribution-build
-      - name: Set up Sigilune
-        id: sigilune
-        uses: 1llum1n4t1s/Sigilune@v1
-      - name: Sign Windows distribution executable
-        # 署名用Secretsはこのstepだけへ渡す。Cargo（依存crateのbuild script）を動かさないよう、
-        # xtaskを経由せずSigiluneを直接実行する。失敗時は自動再試行せず、R2へ保存しない。
-        shell: pwsh
-        env:
-          SIGILUNE_EMAIL: ${{ secrets.SIGILUNE_EMAIL }}
-          SIGILUNE_TOTP_URI: ${{ secrets.SIGILUNE_TOTP_URI }}
-        run: |
-          sigilune sign --description Plumivox (Join-Path $env:GITHUB_WORKSPACE 'dist/plumivox.exe')
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify Windows signature
-        run: cargo xtask ci-windows-verify-signature
-      - name: Sign out of Sigilune
-        # ランナー上のCertumセッションを残さない。
-        if: always() && steps.sigilune.outcome == 'success'
-        shell: pwsh
-        run: sigilune logout | Out-Null
-      - name: Upload immutable artifacts to R2
-        env:
-          PLUMIVOX_R2_ACCOUNT_ID: ${{ vars.PLUMIVOX_R2_ACCOUNT_ID }}
-          PLUMIVOX_R2_BUCKET: ${{ vars.PLUMIVOX_R2_BUCKET }}
-          PLUMIVOX_R2_ACCESS_KEY_ID: ${{ secrets.PLUMIVOX_R2_ACCESS_KEY_ID }}
-          PLUMIVOX_R2_SECRET_ACCESS_KEY: ${{ secrets.PLUMIVOX_R2_SECRET_ACCESS_KEY }}
-        run: cargo xtask ci-artifact-upload
-
-  velopack:
-    # windows（署名・検証・保存）の成功後にだけ動く。Sigilune の TOTP 時間枠が windows と重ならない。
-    needs: [guard, windows]
-    if: ${{ github.repository == '1llum1n4t1s/Plumivox' && startsWith(github.ref, 'refs/tags/v') }}
-    runs-on: windows-latest
-    environment: r2-velopack
-    timeout-minutes: 90
-    defaults:
-      run:
-        shell: bash
-    env:
-      # vpk を新しい .NET ランタイムでも動かす（ランナーに合う版が無い場合に備える）。
-      DOTNET_ROLL_FORWARD: Major
-    steps:
-      # checkout前はrunner付属stable rustcだけを使用し、以降はrust-toolchain.tomlへ従う。
-      - name: Compile native checkout bootstrap
+      - &exact_bootstrap
+        name: Compile native checkout bootstrap
         shell: rustc +stable --edition=2021 --crate-name plumivox_ci_bootstrap -o plumivox-ci-bootstrap.exe {0}
         run: |
           use std::{env, error::Error, fs, process::Command};
@@ -348,14 +135,61 @@ jobs:
               }
               Ok(())
           }
-      - name: Check out the exact release commit
+      - &exact_checkout
+        name: Check out the exact release commit
         shell: rustup run stable ./plumivox-ci-bootstrap.exe {0}
         env:
           CHECKOUT_SHA: ${{ github.sha }}
         run: checkout
-      - name: Install pinned Rust toolchain
+      - &toolchain
+        name: Install pinned Rust toolchain
         run: rustup toolchain install --no-self-update
-      - name: Install the latest stable Velopack CLI
+      - &fetch
+        name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Run cargo xtask ${{ matrix.command }}
+        run: cargo xtask ${{ matrix.command }}
+
+  verify-windows:
+    # windows と velopack の前提になる検証。Environment も Secrets も持たない。
+    name: verify-windows (${{ matrix.command }})
+    needs: guard
+    if: ${{ github.repository == '1llum1n4t1s/Plumivox' && startsWith(github.ref, 'refs/tags/v') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        command: [check, test-e2e]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - *exact_bootstrap
+      - *exact_checkout
+      - *toolchain
+      - *fetch
+      - name: Run cargo xtask ${{ matrix.command }}
+        run: cargo xtask ${{ matrix.command }}
+
+  verify-setup:
+    # Setup（Velopack）の隔離 E2E。velopack の前提になる。Environment も Secrets も持たない。
+    needs: guard
+    if: ${{ github.repository == '1llum1n4t1s/Plumivox' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      # vpk を新しい .NET ランタイムでも動かす（ランナーに合う版が無い場合に備える）。
+      DOTNET_ROLL_FORWARD: Major
+    steps:
+      - *exact_bootstrap
+      - *exact_checkout
+      - *toolchain
+      - &vpk
+        name: Install the latest stable Velopack CLI
         # NuGet の最新安定版（プレリリース除く）を解決して入れる。Cargo.toml の velopack crate の版との一致は
         # `cargo xtask`（require_vpk）が照合し、違えば梱包・E2E の前に止まる。
         shell: pwsh
@@ -367,29 +201,228 @@ jobs:
           Write-Host "vpk latest stable: $vpk"
           dotnet tool install --global vpk --version $vpk
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Require the tag v<version> to match Cargo.toml
-        run: cargo xtask ci-velopack-tag
-      - name: Fetch locked dependencies
-        run: cargo fetch --locked
-      - name: Check sources and development tools
-        run: cargo xtask check
+      - *fetch
       - name: Run the isolated Setup E2E (unsigned test packId)
         env:
           PLUMIVOX_SETUP_VELOPACK_E2E_OUTPUT_DIR: ${{ runner.temp }}\plumivox-velopack-e2e
         run: cargo xtask test-setup-velopack-e2e
+
+  unix:
+    # 版タグ v<版> の push、または既定ブランチ（main）・版タグからの手動起動だけで動く。
+    if: ${{ github.repository == '1llum1n4t1s/Plumivox' && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: macos-arm64
+    # 公開リポジトリなので全 OS を GitHub 提供ランナーで動かす（macOS は Apple Silicon の macos-latest）。
+    runs-on: ${{ matrix.os }}
+    # Environment は付けない。署名用 Secrets（SIGILUNE_*）はこの job へ配送されない。
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      # ci-wait-jobs が、この実行の job の結果を読む。
+      actions: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARTIFACT_COMMIT: ${{ github.sha }}
+      ARTIFACT_RUN: ${{ github.run_id }}
+      ARTIFACT_ATTEMPT: ${{ github.run_attempt }}
+      ARTIFACT_TARGET: ${{ matrix.target }}
+    steps:
+      # checkout前はrunner付属stable rustcだけを使用し、以降はrust-toolchain.tomlへ従う。
+      - &bootstrap
+        name: Compile native checkout bootstrap
+        shell: rustc +stable --edition=2021 --crate-name plumivox_ci_bootstrap -o plumivox-ci-bootstrap.exe {0}
+        run: |
+          use std::{env, error::Error, fs, process::Command};
+          type Result = std::result::Result<(), Box<dyn Error>>;
+          fn run(args: &[&str]) -> Result {
+              if !Command::new("git").args(args).status()?.success() {
+                  return Err("Git checkout failed".into());
+              }
+              Ok(())
+          }
+          fn main() -> Result {
+              let script = fs::read_to_string(env::args().nth(1).ok_or("Missing command")?)?;
+              if script.trim() != "checkout" { return Err("Invalid bootstrap command".into()); }
+              if env::var("CHECK_R2").as_deref() == Ok("true") {
+                  let account = env::var("PLUMIVOX_R2_ACCOUNT_ID")?;
+                  let bucket = env::var("PLUMIVOX_R2_BUCKET")?;
+                  if account.len() != 32 || !account.bytes().all(|b| b.is_ascii_hexdigit())
+                      || !(3..=63).contains(&bucket.len())
+                      || !bucket.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                      || bucket.starts_with('-') || bucket.ends_with('-')
+                      || env::var("R2_CREDENTIALS_CONFIGURED").as_deref() != Ok("true") {
+                      return Err("Configure R2 repository variables and secrets".into());
+                  }
+              }
+              let exact = env::var("CHECKOUT_MODE").as_deref() == Ok("exact");
+              let reference = if exact {
+                  let sha = env::var("CHECKOUT_SHA")?;
+                  if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                      return Err("Invalid checkout SHA".into());
+                  }
+                  sha
+              } else {
+                  let branch = env::var("DEFAULT_BRANCH")?;
+                  if branch.is_empty() { return Err("Missing default branch".into()); }
+                  let reference = format!("refs/heads/{branch}");
+                  run(&["check-ref-format", &reference])?;
+                  reference
+              };
+              run(&["init", "."])?;
+              run(&["remote", "add", "origin", "https://github.com/1llum1n4t1s/Plumivox.git"])?;
+              run(&["fetch", "--no-tags", "--depth=1", "origin", &reference])?;
+              run(&["checkout", "--detach", "FETCH_HEAD"])?;
+              if exact {
+                  let head = Command::new("git").args(["rev-parse", "HEAD"]).output()?;
+                  if !head.status.success() || String::from_utf8(head.stdout)?.trim() != reference {
+                      return Err("Checkout SHA mismatch".into());
+                  }
+              }
+              Ok(())
+          }
+      - &checkout
+        name: Check out trusted workflow source
+        shell: rustup run stable ./plumivox-ci-bootstrap.exe {0}
+        env:
+          CHECKOUT_MODE: exact
+          CHECKOUT_SHA: ${{ github.sha }}
+          CHECK_R2: 'true'
+          PLUMIVOX_R2_ACCOUNT_ID: ${{ vars.PLUMIVOX_R2_ACCOUNT_ID }}
+          PLUMIVOX_R2_BUCKET: ${{ vars.PLUMIVOX_R2_BUCKET }}
+          R2_CREDENTIALS_CONFIGURED: ${{ secrets.PLUMIVOX_R2_ACCESS_KEY_ID != '' && secrets.PLUMIVOX_R2_SECRET_ACCESS_KEY != '' }}
+        run: checkout
+      - *toolchain
+      - &targets
+        name: Install distribution targets
+        run: cargo xtask ci-install-targets
+      - *fetch
+      - &distribution_build
+        name: Build distribution executable without test fixtures
+        run: cargo xtask ci-distribution-build
+      - name: Wait for the prerequisite jobs
+        # ビルドと並行した検証が成功するまで、保存へ進まない。
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WAIT_JOBS: verify-macos (check); verify-macos (test-e2e)
+        run: cargo xtask ci-wait-jobs
+      - &artifact_upload
+        name: Upload immutable artifacts to R2
+        env:
+          PLUMIVOX_R2_ACCOUNT_ID: ${{ vars.PLUMIVOX_R2_ACCOUNT_ID }}
+          PLUMIVOX_R2_BUCKET: ${{ vars.PLUMIVOX_R2_BUCKET }}
+          PLUMIVOX_R2_ACCESS_KEY_ID: ${{ secrets.PLUMIVOX_R2_ACCESS_KEY_ID }}
+          PLUMIVOX_R2_SECRET_ACCESS_KEY: ${{ secrets.PLUMIVOX_R2_SECRET_ACCESS_KEY }}
+        run: cargo xtask ci-artifact-upload
+
+  windows:
+    # 版タグだけで動く。Windows の配布物は main の手動起動では作らない（手元で署名して作る）。
+    needs: guard
+    if: ${{ github.repository == '1llum1n4t1s/Plumivox' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: windows-latest
+    # Windows配布物をSigilune（Certum SimplySignのクラウド鍵）で署名するため、署名用Secrets
+    # （SIGILUNE_EMAIL・SIGILUNE_TOTP_URI）を置いた版タグ限定のEnvironment `release`で実行する（承認者なし）。
+    # Windowsだけの job なので、Secretsは macOS・Linux runner へ届かない。
+    environment: release
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      # ci-wait-jobs が、この実行の job の結果を読む。
+      actions: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARTIFACT_COMMIT: ${{ github.sha }}
+      ARTIFACT_RUN: ${{ github.run_id }}
+      ARTIFACT_ATTEMPT: ${{ github.run_attempt }}
+      ARTIFACT_TARGET: windows-x64
+    steps:
+      - *bootstrap
+      - *checkout
+      - *toolchain
+      - *targets
+      - *fetch
+      - *distribution_build
+      - name: Wait for the prerequisite jobs
+        # ビルドと並行した検証が成功するまで、署名と保存へ進まない。
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WAIT_JOBS: verify-windows (check); verify-windows (test-e2e)
+        run: cargo xtask ci-wait-jobs
+      - name: Set up Sigilune
+        id: sigilune
+        uses: 1llum1n4t1s/Sigilune@v1
+      - name: Sign Windows distribution executable
+        # 署名用Secretsはこのstepだけへ渡す。Cargo（依存crateのbuild script）を動かさないよう、
+        # xtaskを経由せずSigiluneを直接実行する。失敗時は自動再試行せず、R2へ保存しない。
+        shell: pwsh
+        env:
+          SIGILUNE_EMAIL: ${{ secrets.SIGILUNE_EMAIL }}
+          SIGILUNE_TOTP_URI: ${{ secrets.SIGILUNE_TOTP_URI }}
+        run: |
+          sigilune sign --description Plumivox (Join-Path $env:GITHUB_WORKSPACE 'dist/plumivox.exe')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify Windows signature
+        run: cargo xtask ci-windows-verify-signature
+      - name: Sign out of Sigilune
+        # ランナー上のCertumセッションを残さない。
+        if: always() && steps.sigilune.outcome == 'success'
+        shell: pwsh
+        run: sigilune logout | Out-Null
+      - *artifact_upload
+
+  velopack:
+    # ビルドは windows と並行して始める。署名と配信は、windows（署名・検証・保存）と検証の成功を待ってから行う。
+    needs: guard
+    if: ${{ github.repository == '1llum1n4t1s/Plumivox' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: windows-latest
+    environment: r2-velopack
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      # ci-wait-jobs が、この実行の job の結果を読む。
+      actions: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      # vpk を新しい .NET ランタイムでも動かす（ランナーに合う版が無い場合に備える）。
+      DOTNET_ROLL_FORWARD: Major
+    steps:
+      - *exact_bootstrap
+      - *exact_checkout
+      - *toolchain
+      - *vpk
+      - name: Require the tag v<version> to match Cargo.toml
+        run: cargo xtask ci-velopack-tag
+      - *fetch
       - name: Build the release executable and xtask without signing secrets
         # 依存 crate の build script も動くため、この step には署名用 Secrets を渡さない。
         # 既定の機能だけでビルドする（update-feed-test・test-fixture を含めない）。
+        # xtask は直前の cargo xtask がビルドしたものを使う（署名の step で cargo を動かさないため、先に写す）。
         run: |
           set -euo pipefail
           target="$RUNNER_TEMP/plumivox-target"
           cargo build --locked --release --target x86_64-pc-windows-msvc --target-dir "$target" --bin plumivox
           cargo xtask licenses
-          cargo build --locked --release --package xtask --target-dir "$target"
           mkdir -p "$RUNNER_TEMP/plumivox-tools"
           cp "$target/x86_64-pc-windows-msvc/release/plumivox.exe" "$RUNNER_TEMP/plumivox-tools/plumivox.exe"
-          cp "$target/release/xtask.exe" "$RUNNER_TEMP/plumivox-tools/xtask.exe"
+          cp target/debug/xtask.exe "$RUNNER_TEMP/plumivox-tools/xtask.exe"
           mkdir -p "$RUNNER_TEMP/plumivox-setup"
+      - name: Wait for the prerequisite jobs
+        # windows の成功だけでは、verify-windows だけを再実行して失敗した場合を見落とすため、検証も直接確かめる。
+        # windows の署名と同じ TOTP 時間枠（30秒）を使わないよう、windows の終了から間を置く。
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WAIT_JOBS: verify-windows (check); verify-windows (test-e2e); verify-setup; windows
+          WAIT_SETTLE_SECONDS: '31'
+        run: cargo xtask ci-wait-jobs
       - name: Set up Sigilune
         id: sigilune
         uses: 1llum1n4t1s/Sigilune@v1

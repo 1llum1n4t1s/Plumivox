@@ -14,7 +14,8 @@ cargo xtask test-setup-velopack-e2e
 
 - 実装・依存関係・ビルド設定を変更した場合は上記で検証し、Rustソースと再生成した対象OSの実行ファイルを一緒に更新する（プラグイン経路の`dist/`が残る間）。macOSの正式配布物はARM64 Rustターゲットを導入して`cargo xtask build`で作り、arm64単独であることを確認する。`cargo xtask check`はCargoの形式・型検査、配布資材の存在、JSON設定、`xtask`のテストを確認する（文書の検査は含まない）。
 - 時間短縮のため、`cargo xtask build`の後は`cargo xtask test-e2e`（最も長い）の実行中に`cargo xtask check`と`cargo xtask test-setup-velopack-e2e`を並行して流す。Cargoはビルドフォルダーをロックして並行実行を直列にするので、並行するコマンドごとに`CARGO_TARGET_DIR`を別の、リポジトリ外の絶対パスにする。`cargo test --locked --lib`は`test-e2e`の中でも流れるため、全件検証で`test-e2e`を流すときは単独実行を省いてよい。
-- **`cargo xtask test-e2e`はSetup（Velopack）のE2Eを含まない**。必須コマンドの最後の`cargo xtask test-setup-velopack-e2e`は、Windowsで別に実行する（配布CIの`velopack` jobも同じ）。`test-e2e`は`cargo test --lib`のほか、`native_e2e`・`browser_cdp_loopback`・`browser_e2e`・`browser_host`・`browser_post_flow`・`setup_e2e`を順に実行する。
+- **`cargo xtask test-e2e`はSetup（Velopack）のE2Eを含まない**。必須コマンドの最後の`cargo xtask test-setup-velopack-e2e`は、Windowsで別に実行する（配布CIでは`verify-setup` jobが実行する）。`test-e2e`は、時間の大半を占める`browser_e2e`と、残り（`cargo test --lib`・`native_e2e`・`browser_cdp_loopback`・`browser_host`・`browser_post_flow`・`setup_e2e`を順に）を並行して実行し、両方の結果を出してから成否を決める。
+- `browser_e2e`のケースは同時に実行する（同時実行数は [e2e-environment.md](e2e-environment.md)）。ケースを足すときは、設定・プロファイル・出力先をケースごとに分け、他のケースと共有する状態や実行順に依存させない。
 - `cargo xtask test-e2e`は、偽Chrome（`plumivox-fake-chrome`）と別プロセスのMCPで、ブラウザ方式の投稿・読み取り・汎用操作・`--login`・冷却ガード・拒否記録・複数アカウントの取り違え防止と、PCセットアップの検証を行う。本物のChrome・本物のプロファイル・x.comには触れない。OS条件を理由に未実行の系統（Windows・macOS以外での`setup_e2e`など）は明示し、全件成功へ数えない。全件検証ではケース絞込み用`PLUMIVOX_E2E_CASE`を未設定にし、個別再実行の成功を全件成功として扱わない。失敗条件を先に確認し、挙動の検証は対応する既存E2Eへ追加する。
 - `cargo test --locked --lib`はChromeを起動しない（純粋関数だけ）。任意検証`cargo test --locked --lib real_chrome_ -- --ignored`（3件）は [fake-chrome-scenarios.md](fake-chrome-scenarios.md) を参照する。
 - E2Eの出力先は系統ごとに別の、リポジトリとユーザー設定の外のフォルダーにし、全件実行では`PLUMIVOX_SETUP_E2E_OUTPUT_DIR`を指定しない。出力先の一覧・結果ファイル・試験用の環境変数は [e2e-environment.md](e2e-environment.md) を参照する。

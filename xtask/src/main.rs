@@ -51,13 +51,18 @@ fn cargo_run(args: &[&str]) -> Result {
 struct BuildArtifacts(BTreeMap<String, PathBuf>);
 
 impl BuildArtifacts {
+    /// 通常の`bin`と、`tests/`の統合テスト（`test`）の実行ファイルを記録する。`bin`・`lib`の単体テストは対象外。
     fn record(&mut self, message: &Value, package: &str, names: &[&str]) -> Result {
+        let wanted = if message["profile"]["test"] == true {
+            "test"
+        } else {
+            "bin"
+        };
         if message["reason"] != "compiler-artifact"
             || message["package_id"] != package
-            || message["profile"]["test"] != false
             || !message["target"]["kind"]
                 .as_array()
-                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "bin"))
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == wanted))
         {
             return Ok(());
         }
@@ -392,36 +397,72 @@ fn e2e(command: &str) -> Result {
         ],
         &["plumivox-fixture", "plumivox"],
     )?;
+    let targets: Vec<&str> = targets
+        .iter()
+        .copied()
+        .filter(|target| {
+            let supported = *target != "setup_e2e" || cfg!(any(windows, target_os = "macos"));
+            if !supported {
+                println!("PCセットアップE2E未実行: 対象OS外");
+            }
+            supported
+        })
+        .collect();
+    // テストを1回のCargo呼出しでまとめてビルドし、実行中のコンパイルで時間に敏感なケースを遅らせない。
+    let mut build = vec!["test", "--no-run", "--locked", "--features", "test-fixture"];
+    for target in &targets {
+        build.extend(["--test", *target]);
+    }
+    let tests = cargo_build(&build, &targets)?;
+    let tests = targets
+        .into_iter()
+        .map(|target| Ok((target, tests.executable(target)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let mut lib = vec!["test", "--locked", "--lib"];
+    if cfg!(target_os = "macos") {
+        lib.extend(["--features", "test-fixture"]);
+    }
     if command == "test-e2e" {
-        let mut args = vec!["test", "--locked", "--lib"];
-        if cfg!(target_os = "macos") {
-            args.extend(["--features", "test-fixture"]);
-        }
-        cargo_run(&args)?;
+        cargo_run(&[lib.as_slice(), &["--no-run"]].concat())?;
     }
-    for target in targets {
-        if *target == "setup_e2e" && !cfg!(any(windows, target_os = "macos")) {
-            println!("PCセットアップE2E未実行: 対象OS外");
-            continue;
-        }
-        run(Command::new(cargo())
-            .args([
-                "test",
-                "--locked",
-                "--features",
-                "test-fixture",
-                "--test",
-                target,
-                "--",
-                "--nocapture",
-            ])
-            .env(
-                "PLUMIVOX_NATIVE_FIXTURE",
-                artifacts.executable("plumivox-fixture")?,
-            )
-            .env("PLUMIVOX_NATIVE_BINARY", artifacts.executable("plumivox")?))?;
-    }
-    Ok(())
+    let fixture = artifacts.executable("plumivox-fixture")?;
+    let binary = artifacts.executable("plumivox")?;
+    // Cargoを介さず直接起動する。macOSの`cargo test`は、再ビルドが不要でも`target/debug`のbinを消して置き直すため、
+    // 並行して動くケースの起動と重なると失敗する。
+    let test = |executable: &Path| {
+        run(Command::new(executable)
+            .arg("--nocapture")
+            .env("PLUMIVOX_NATIVE_FIXTURE", fixture)
+            .env("PLUMIVOX_NATIVE_BINARY", binary))
+    };
+    // 待ち時間の長い browser_e2e は、残りの全テスト（1つずつ順に実行）と並行して流す。
+    let (long, rest): (Vec<_>, Vec<_>) = tests
+        .into_iter()
+        .partition(|(target, _)| *target == "browser_e2e");
+    std::thread::scope(|scope| {
+        let long = scope.spawn(|| -> std::result::Result<(), String> {
+            for (_, executable) in long {
+                test(executable).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        });
+        let rest = (|| -> Result {
+            if command == "test-e2e" {
+                cargo_run(&lib)?;
+            }
+            for (target, executable) in rest {
+                println!("== {target}");
+                test(executable)?;
+            }
+            Ok(())
+        })();
+        // 片方が失敗しても、もう片方の結果を出してから失敗にする。
+        let long = long
+            .join()
+            .map_err(|_| "browser_e2eの実行が異常終了しました")?;
+        rest?;
+        Ok(long?)
+    })
 }
 
 fn main() -> Result {
@@ -657,6 +698,17 @@ mod artifact_tests {
             let mut message = base();
             message["profile"]["test"] = json!(true);
             assert!(recorded(&message).executable("plumivox").is_err());
+        }
+
+        #[test]
+        fn an_integration_test_is_recorded() {
+            let mut message = base();
+            message["target"]["kind"] = json!(["test"]);
+            message["profile"]["test"] = json!(true);
+            assert_eq!(
+                recorded(&message).executable("plumivox").unwrap(),
+                Path::new("old-target/release/plumivox")
+            );
         }
 
         #[test]

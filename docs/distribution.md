@@ -20,17 +20,20 @@
 
 ## CIで保存する
 
-GitHub Actionsの「Distribution」（`distribution.yml`）は、`main`のコミットに付けた軽量タグ`v<版>`のpush（同じタグでの手動再実行を含む。`gh workflow run distribution.yml --ref v<版>`）で起動します。元リポジトリ`1llum1n4t1s/Plumivox`だけが対象で、PRやforkからR2へ書き込みません。`v<版>`タグのpushは公開操作なので、`vava`（版の更新・公開の依頼）でだけ行います。ワークフローは4つのjobで構成します。
+GitHub Actionsの「Distribution」（`distribution.yml`）は、`main`のコミットに付けた軽量タグ`v<版>`のpush（同じタグでの手動再実行を含む。`gh workflow run distribution.yml --ref v<版>`）で起動します。元リポジトリ`1llum1n4t1s/Plumivox`だけが対象で、PRやforkからR2へ書き込みません。`v<版>`タグのpushは公開操作なので、`vava`（版の更新・公開の依頼）でだけ行います。ワークフローは7つのjobで構成します。
 - `guard`：版タグの実行だけで動き、Environmentも署名用Secretsも持ちません。タグであること・厳密な`v<x.y.z>`の形・軽量タグでSHAが一致すること・既定ブランチ（`main`）の祖先であること・Cargo.tomlの版との一致を確かめ、`windows`と`velopack`の前提になります。
-- `unix`：macOS（GitHub提供のApple Siliconランナー）。Environmentを付けず、署名用Secretsは届きません。
-- `windows`：Windows x64。Environment `release`（版タグ`v[0-9]*.[0-9]*.[0-9]*`限定、承認待ちなし）で実行し、署名用Secretsはこのjobの署名stepだけへ渡します。
-- `velopack`：`windows`の成功後に、Environment `r2-velopack`（版タグ限定）でWindowsのSetupを梱包・署名して公開R2へ配信します（[Setup（Velopack）の配信](#setupvelopackの配信)）。
+- `verify-macos`・`verify-windows`・`verify-setup`：検証だけを行うjobです。Environmentも署名用・R2のSecretsも持ちません。
+- `unix`：macOS（GitHub提供のApple Siliconランナー）のビルドと保存。Environmentを付けず、署名用Secretsは届きません。
+- `windows`：Windows x64のビルド・署名・保存。Environment `release`（版タグ`v[0-9]*.[0-9]*.[0-9]*`限定、承認待ちなし）で実行し、署名用Secretsはこのjobの署名stepだけへ渡します。
+- `velopack`：`windows`と検証の成功後に、Environment `r2-velopack`（版タグ限定）でWindowsのSetupを梱包・署名して公開R2へ配信します（[Setup（Velopack）の配信](#setupvelopackの配信)）。
 
 `main`の手動起動で動くのは`unix`のmacOSだけで、非公開R2へ成果物を保存します（`guard`・`windows`・`velopack`は版タグ以外では動きません）。CIは固定Git URLから対象のcommit SHAを取得・照合し、各runnerでRust/Cargo 1.100.1を使って次を実行します。Node製Actionは使いません（Windowsの署名に使うSigiluneのactionはPowerShellのcomposite actionです）。
 
-1. 依存の固定取得、`cargo xtask check`、`cargo xtask test-e2e`。
+1. 依存の固定取得、`cargo xtask check`、`cargo xtask test-e2e`（Windowsは`cargo xtask test-setup-velopack-e2e`も）。`verify-macos`・`verify-windows`・`verify-setup`のjobが、2のビルドと並行して1つずつ別のrunnerで実行する。
 2. fixture機能なしで準備用成果物を再ビルド。Windowsは続くstepでSigiluneが署名し、`cargo xtask ci-windows-verify-signature`が本人の署名・発行者・タイムスタンプを確認してから保存する（[コード署名](#windows配布物のコード署名)）。macOSはaarch64-apple-darwinを明示してビルドし、ARM64単独を確認。
 3. `cargo xtask artifact-upload`で成果物をR2へ保存。
+
+ビルドしたjobは、署名（Windows）と保存（macOS）の直前に`cargo xtask ci-wait-jobs`で同じ実行の検証jobの成功を待ちます。1つでも成功以外で終わると、そのjobは失敗して署名・保存・配信へ進みません。
 
 CIのE2Eは偽Chromeを使い、本物のChromeにもx.comにも触れません（[検証方針](verification.md)）。
 
@@ -66,7 +69,7 @@ cargo xtask artifact-download --commit <commit> --run <run> --attempt <attempt> 
 
 署名は[Sigilune](https://github.com/1llum1n4t1s/Sigilune)で行います。SigiluneはCertum SimplySignのクラウド鍵をsigntoolの`/dlib`として使うCLIで、SimplySign Desktopと手入力のワンタイムコードは不要です。本人のCertum証明書でAuthenticode署名とSHA256タイムスタンプを付け、Sigiluneの検証（有効性・署名者・タイムスタンプ）に加えて、xtaskが信頼チェーン・本人の共通名・Certumの発行者・タイムスタンプを独立に確認します。Sigiluneがない場合や認証・署名・検証の失敗はエラーとし、未署名へ自動で切り替えません。
 
-**配布CI**：「Distribution」の`windows` jobは（署名を`unix` jobから別jobに分け、macOS・Linuxのrunnerへ署名用Secretsを届けません）、ビルド後に署名stepだけへEnvironment `release`のSecrets `SIGILUNE_EMAIL`・`SIGILUNE_TOTP_URI`を渡してSigiluneで`dist/plumivox.exe`へ署名し、Secretsを渡さないstepの`cargo xtask ci-windows-verify-signature`で確認してからR2へ保存します。SigiluneはCertumが同じTOTP時間枠の並行ログインを拒否するため、Setupの署名を行う`velopack` jobは`needs: windows`で直列にします。R2のmanifestは署名後の内容を示します。Cargoのビルド（依存crateのbuild script）には署名用Secretsを渡しません。署名の失敗を自動で再実行しません。
+**配布CI**：「Distribution」の`windows` jobは（署名を`unix` jobから別jobに分け、macOS・Linuxのrunnerへ署名用Secretsを届けません）、ビルド後に署名stepだけへEnvironment `release`のSecrets `SIGILUNE_EMAIL`・`SIGILUNE_TOTP_URI`を渡してSigiluneで`dist/plumivox.exe`へ署名し、Secretsを渡さないstepの`cargo xtask ci-windows-verify-signature`で確認してからR2へ保存します。SigiluneはCertumが同じTOTP時間枠の並行ログインを拒否するため、Setupの署名を行う`velopack` jobは、`windows` jobの成功を待ち、時間枠（30秒）より長く間を置いてから署名します。R2のmanifestは署名後の内容を示します。Cargoのビルド（依存crateのbuild script）には署名用Secretsを渡しません。署名の失敗を自動で再実行しません。
 
 **開発端末**：`cargo xtask build`はreleaseビルド後にSigiluneでCargoの出力物へ署名・検証し、成功した場合だけ`dist/plumivox.exe`へ反映します。失敗時は既存の`dist/plumivox.exe`を保持します。事前にSigiluneを導入し、`sigilune setup --email <Certumアカウント>`で資格情報マネージャーへ登録します。実行ファイルは環境変数`SIGILUNE_EXE`→PATH→`%USERPROFILE%\.local\Sigilune\bin\sigilune.exe`の順に探します。Windows SDK（signtool）とPowerShell 7.4以降も必要です。利用者側には追加の依存関係を要求しません。
 
@@ -100,11 +103,11 @@ WindowsのSetupは、上記の非公開成果物とは別の公開バケット`p
 
 ### CIで梱包・公開する
 
-`v<版>`タグ（Cargo.tomlの版と一致する、`main`の祖先の軽量タグ）のpushで、「Distribution」の`velopack` jobが起動します。`windows` jobの成功後に実行されるため、`windows`が失敗すると配信されません（`workflow_run`は既定ブランチのrefで動き、版タグ限定のEnvironmentに拒否されるため使いません）。公開済みの版を同じ`v<版>`で再実行すると、再梱包で内容が変わるため版付きの成果物の照合で失敗し、固定名と`releases.win.json`は変わりません。公開済みより**古い**版のタグでの再実行（古いrunのRe-runを含む）は、旧版の成果物が[旧版の清掃](#旧版の清掃)で消えていると版付きの照合で止まらないため、`velopack-publish`が最初のPUTより前に公開済みの`releases.win.json`の最大版と比べて拒否し、何も置きません。意図したロールバックだけ、版タグからの手動起動（`gh workflow run distribution.yml --ref v<版> -f allow_older=true`）で許可します（`velopack-publish --allow-older`）。公開済みの一覧が無い（初回配信、404）ときは通し、一覧を解釈できないときは新版での修復を妨げないよう警告つきで通します。一覧の取得が通信エラーなどで失敗したときは、古い版でないことを確かめられないため最初のPUTより前に中止します（`--allow-older`指定時は警告つきで進みます）。ジョブは次を順に行います。
+`v<版>`タグ（Cargo.tomlの版と一致する、`main`の祖先の軽量タグ）のpushで、「Distribution」の`velopack` jobが起動します。ビルドは`windows`と並行して進め、署名と配信は`windows`・`verify-windows`・`verify-setup`の成功を`cargo xtask ci-wait-jobs`で待ってから行うため、どれかが失敗すると配信されません（`workflow_run`は既定ブランチのrefで動き、版タグ限定のEnvironmentに拒否されるため使いません）。公開済みの版を同じ`v<版>`で再実行すると、再梱包で内容が変わるため版付きの成果物の照合で失敗し、固定名と`releases.win.json`は変わりません。公開済みより**古い**版のタグでの再実行（古いrunのRe-runを含む）は、旧版の成果物が[旧版の清掃](#旧版の清掃)で消えていると版付きの照合で止まらないため、`velopack-publish`が最初のPUTより前に公開済みの`releases.win.json`の最大版と比べて拒否し、何も置きません。意図したロールバックだけ、版タグからの手動起動（`gh workflow run distribution.yml --ref v<版> -f allow_older=true`）で許可します（`velopack-publish --allow-older`）。公開済みの一覧が無い（初回配信、404）ときは通し、一覧を解釈できないときは新版での修復を妨げないよう警告つきで通します。一覧の取得が通信エラーなどで失敗したときは、古い版でないことを確かめられないため最初のPUTより前に中止します（`--allow-older`指定時は警告つきで進みます）。ジョブは次を順に行います。
 
 1. 固定Git URLから対象commitを取得・照合し、Rust 1.100.1とVelopack CLI（NuGetの最新安定版を解決して`dotnet tool install --global vpk --version <版>`で導入する。Cargo.tomlのvelopack crateの版と違えば`cargo xtask`が止まる。ローカルでも`cargo xtask`が同じ方法で入れ直す）を用意する。
-2. `cargo xtask ci-velopack-tag`でタグ（`GITHUB_REF_TYPE=tag`）名`v<版>`とCargo.tomlの版の一致、`cargo xtask check`、`cargo xtask test-setup-velopack-e2e`（未署名のテスト用packIdで隔離E2E）。
-3. 既定の機能だけで`plumivox.exe`をreleaseビルドし、`cargo xtask licenses`とxtask自体のビルドも済ませる。
+2. `cargo xtask ci-velopack-tag`でタグ（`GITHUB_REF_TYPE=tag`）名`v<版>`とCargo.tomlの版の一致を確かめる。`cargo xtask check`は`verify-windows`、`cargo xtask test-setup-velopack-e2e`（未署名のテスト用packIdで隔離E2E）は`verify-setup`が並行して実行する。
+3. 既定の機能だけで`plumivox.exe`をreleaseビルドし、`cargo xtask licenses`も済ませる。その後、`windows`・`verify-windows`・`verify-setup`の成功を待ち、31秒置く。
 4. 署名用Secretsを渡すstepでは**cargoを動かさず**、先にビルドしたxtaskを直接実行して`velopack-pack --sign --binary <plumivox.exe>`を行う（Sigiluneの署名テンプレートで全PEとSetupに署名し、Setupとnupkg内の全PEの署名者・Certumの発行者・タイムスタンプを検証する）。
 5. Sigiluneからサインアウトし、R2のSecretsだけを渡すstepで`velopack-publish`を実行する。版付きの成果物（nupkg・版付きSetup）は`If-None-Match: *`の新規作成のみで、既存なら内容を照合して違えば失敗する。固定名（`PlumivoxApp-win-Setup.exe`・`assets.win.json`・`RELEASES`）は置き換え、`releases.win.json`を最後に置く。置いた全オブジェクトを読み直してSHA256を照合する。
 6. 配信の全工程に成功した後にだけ、旧版を清掃する（[旧版の清掃](#旧版の清掃)）。

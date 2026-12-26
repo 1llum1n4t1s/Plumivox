@@ -54,7 +54,7 @@ fn no_guard(env: &Env) -> Result<()> {
     Ok(())
 }
 
-fn one_account(h: &mut Harness, scene: &str) -> Result<Env> {
+fn one_account(h: &Harness, scene: &str) -> Result<Env> {
     let env = h.env(&[("main", "alice")], Some("main"))?;
     env.scene("alice", scene)?;
     Ok(env)
@@ -98,19 +98,18 @@ fn all_tools() -> [(&'static str, Value); 4] {
     ]
 }
 
-pub async fn run(h: &mut Harness) -> Result<()> {
-    contract(h).await?;
-    reading(h).await?;
-    continuation(h).await?;
-    failures(h).await?;
-    accounts(h).await?;
-    guard_and_cancel(h).await?;
-    delayed_screens(h).await?;
-    Ok(())
+pub fn run(h: &Arc<Harness>) {
+    contract(h);
+    reading(h);
+    continuation(h);
+    failures(h);
+    accounts(h);
+    guard_and_cancel(h);
+    delayed_screens(h);
 }
 
 /// 遅れて届く・描画される画面と、時間の上限
-async fn delayed_screens(h: &mut Harness) -> Result<()> {
+fn delayed_screens(h: &Arc<Harness>) {
     case!(h, "get_tweets keeps what it read when the time runs out", {
         // (場面, 取れる数)。応答が無い・別の投稿の応答だけ・読み込みが終わらない（応答は無い・届く）・
         // レート制限の確認が返らない
@@ -407,10 +406,9 @@ async fn delayed_screens(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
-    Ok(())
 }
 
-async fn contract(h: &mut Harness) -> Result<()> {
+fn contract(h: &Arc<Harness>) {
     case!(h, "Read tools are listed with the browser-era inputs", {
         let env = one_account(h, "")?;
         let mut c = env.spawn(&Opts::default()).await?;
@@ -499,10 +497,9 @@ async fn contract(h: &mut Harness) -> Result<()> {
         );
         close(&mut c).await?;
     });
-    Ok(())
 }
 
-async fn reading(h: &mut Harness) -> Result<()> {
+fn reading(h: &Arc<Harness>) {
     case!(
         h,
         "get_my_posts reads the profile and scrolls to the end",
@@ -819,10 +816,9 @@ async fn reading(h: &mut Harness) -> Result<()> {
         );
         close(&mut c).await?;
     });
-    Ok(())
 }
 
-async fn continuation(h: &mut Harness) -> Result<()> {
+fn continuation(h: &Arc<Harness>) {
     case!(h, "get_my_posts continues from a v3 cursor", {
         let env = one_account(h, "")?;
         let mut c = env.spawn(&Opts::default()).await?;
@@ -924,10 +920,9 @@ async fn continuation(h: &mut Harness) -> Result<()> {
         ids_are(&next, &["898", "897", "896", "895"])?;
         close(&mut c).await?;
     });
-    Ok(())
 }
 
-async fn failures(h: &mut Harness) -> Result<()> {
+fn failures(h: &Arc<Harness>) {
     case!(h, "An X rate limit is RATE_LIMITED and is not retried", {
         for scene in ["read-429", "read-rate-screen"] {
             let env = one_account(h, scene)?;
@@ -1192,10 +1187,9 @@ async fn failures(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
-    Ok(())
 }
 
-async fn accounts(h: &mut Harness) -> Result<()> {
+fn accounts(h: &Arc<Harness>) {
     case!(
         h,
         "Read account selection: omitted, explicit, startup and invalid",
@@ -1290,10 +1284,9 @@ async fn accounts(h: &mut Harness) -> Result<()> {
             close(&mut c).await?;
         }
     );
-    Ok(())
 }
 
-async fn guard_and_cancel(h: &mut Harness) -> Result<()> {
+fn guard_and_cancel(h: &Arc<Harness>) {
     case!(
         h,
         "Reads work during a post cooldown and leave the guard untouched",
@@ -1362,5 +1355,4 @@ async fn guard_and_cancel(h: &mut Harness) -> Result<()> {
         ids_are(&v, &ALL)?;
         close(&mut c).await?;
     });
-    Ok(())
 }

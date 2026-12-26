@@ -1,6 +1,19 @@
 //! CI固有の処理。checkout前の最小bootstrapだけはworkflow内のRustで行う。
 use crate::{Result, build, root};
-use std::{env, fs, io::Write, process::Command};
+use serde_json::Value;
+use std::{
+    env, fs,
+    io::Write,
+    process::Command,
+    thread,
+    time::{Duration, Instant},
+};
+
+/// 同じ実行の別jobを待つ上限。jobの`timeout-minutes`より先に、理由を示して失敗させる。
+const JOB_WAIT_LIMIT: Duration = Duration::from_secs(40 * 60);
+const JOB_POLL_INTERVAL: Duration = Duration::from_secs(10);
+/// 一時的なAPIの失敗を、続けて何回まで許すか。
+const JOB_POLL_FAILURES: u32 = 5;
 
 fn required(name: &str) -> Result<String> {
     let value = env::var(name).map_err(|_| format!("{name}が必要です"))?;
@@ -88,6 +101,74 @@ fn artifact_upload() -> Result {
     Ok(())
 }
 
+/// 名前を挙げたjobがすべて成功したか。まだ無い・終わっていないjobがあればfalse、成功以外で終わったjobがあれば失敗。
+fn jobs_succeeded(response: &Value, names: &[&str]) -> Result<bool> {
+    let jobs = response["jobs"]
+        .as_array()
+        .ok_or("job一覧の形式が不正です")?;
+    let mut done = true;
+    for name in names {
+        let mut found = jobs.iter().filter(|job| job["name"] == *name);
+        let job = found.next();
+        if found.next().is_some() {
+            return Err(format!("同じ名前のjobが複数あります: {name}").into());
+        }
+        match job {
+            Some(job) if job["status"] == "completed" => {
+                if job["conclusion"] != "success" {
+                    return Err(format!("{name}が成功していません: {}", job["conclusion"]).into());
+                }
+            }
+            _ => done = false,
+        }
+    }
+    Ok(done)
+}
+
+/// 同じ実行で並行して動く検証jobの成功を待つ。ビルドを検証と並行させつつ、署名・保存・配信は検証の成功後にだけ進める。
+/// `WAIT_JOBS`はjob名を`;`で区切ったもの。`WAIT_SETTLE_SECONDS`は、成功を確かめた後にさらに置く間隔。
+fn wait_jobs() -> Result {
+    let jobs = required("WAIT_JOBS")?;
+    let names: Vec<&str> = jobs.split(';').map(str::trim).collect();
+    if names.iter().any(|name| name.is_empty()) {
+        return Err("WAIT_JOBSが不正です".into());
+    }
+    let settle = match env::var("WAIT_SETTLE_SECONDS") {
+        Ok(value) => Duration::from_secs(value.parse()?),
+        Err(_) => Duration::ZERO,
+    };
+    let path = format!(
+        "repos/{}/actions/runs/{}/jobs?filter=latest&per_page=100",
+        required("GITHUB_REPOSITORY")?,
+        required("GITHUB_RUN_ID")?
+    );
+    let deadline = Instant::now() + JOB_WAIT_LIMIT;
+    let mut failures = 0;
+    loop {
+        match output("gh", &["api", &path]) {
+            Ok(body) => {
+                failures = 0;
+                if jobs_succeeded(&serde_json::from_slice(&body)?, &names)? {
+                    break;
+                }
+            }
+            Err(error) => {
+                failures += 1;
+                if failures >= JOB_POLL_FAILURES {
+                    return Err(error);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("検証jobの完了を待つ上限を超えました: {jobs}").into());
+        }
+        thread::sleep(JOB_POLL_INTERVAL);
+    }
+    println!("検証jobの成功を確認しました: {jobs}");
+    thread::sleep(settle);
+    Ok(())
+}
+
 /// workflowの単独cargo呼出しから呼ぶ。
 pub fn execute(command: &str) -> Result {
     match command {
@@ -139,6 +220,7 @@ pub fn execute(command: &str) -> Result {
             crate::windows_signing::verify(&root().join("dist/plumivox.exe"))
         }
         "ci-artifact-upload" => artifact_upload(),
+        "ci-wait-jobs" => wait_jobs(),
         // distribution.yml の velopack job の最初の確認。タグ（GITHUB_REF_TYPE=tag）で、タグ名が `v<版>`（Cargo.toml の版）と
         // 一致するときだけ進める（配信する版を取り違えないため。版の読み取りは cargo を動かさない）。
         "ci-velopack-tag" => {
@@ -235,6 +317,83 @@ mod tests {
                 refused("tag", "V1.0.14"),
                 "Setupの配信はタグv1.0.14で実行してください（現在のタグ: V1.0.14）"
             );
+        }
+    }
+
+    mod jobs_succeeded {
+        use super::*;
+        use serde_json::json;
+
+        const NAMES: &[&str] = &["verify (check)", "verify (test-e2e)"];
+
+        fn job(name: &str, status: &str, conclusion: Value) -> Value {
+            json!({"name": name, "status": status, "conclusion": conclusion})
+        }
+
+        fn passed(name: &str) -> Value {
+            job(name, "completed", json!("success"))
+        }
+
+        fn state(jobs: Vec<Value>) -> std::result::Result<bool, String> {
+            jobs_succeeded(&json!({"jobs": jobs}), NAMES).map_err(|error| error.to_string())
+        }
+
+        #[test]
+        fn every_named_job_succeeded() {
+            let jobs = vec![passed(NAMES[0]), passed(NAMES[1])];
+            assert_eq!(state(jobs), Ok(true));
+        }
+
+        #[test]
+        fn a_failure_of_an_unnamed_job_is_ignored() {
+            let other = job("unix", "completed", json!("failure"));
+            let jobs = vec![other, passed(NAMES[0]), passed(NAMES[1])];
+            assert_eq!(state(jobs), Ok(true));
+        }
+
+        #[test]
+        fn a_job_that_is_not_listed_yet_is_waited_for() {
+            assert_eq!(state(vec![passed(NAMES[0])]), Ok(false));
+        }
+
+        #[test]
+        fn a_running_job_is_waited_for() {
+            let running = job(NAMES[1], "in_progress", Value::Null);
+            assert_eq!(state(vec![passed(NAMES[0]), running]), Ok(false));
+        }
+
+        #[test]
+        fn a_failed_job_is_refused_while_another_is_running() {
+            let running = job(NAMES[0], "in_progress", Value::Null);
+            let failed = job(NAMES[1], "completed", json!("failure"));
+            assert_eq!(
+                state(vec![running, failed]),
+                Err("verify (test-e2e)が成功していません: \"failure\"".into())
+            );
+        }
+
+        #[test]
+        fn a_skipped_job_is_refused() {
+            let skipped = job(NAMES[1], "completed", json!("skipped"));
+            assert_eq!(
+                state(vec![passed(NAMES[0]), skipped]),
+                Err("verify (test-e2e)が成功していません: \"skipped\"".into())
+            );
+        }
+
+        #[test]
+        fn a_name_shared_by_two_jobs_is_refused() {
+            let jobs = vec![passed(NAMES[0]), passed(NAMES[0]), passed(NAMES[1])];
+            assert_eq!(
+                state(jobs),
+                Err("同じ名前のjobが複数あります: verify (check)".into())
+            );
+        }
+
+        #[test]
+        fn a_response_without_jobs_is_refused() {
+            let error = jobs_succeeded(&json!({"message": "Not Found"}), NAMES).unwrap_err();
+            assert_eq!(error.to_string(), "job一覧の形式が不正です");
         }
     }
 
