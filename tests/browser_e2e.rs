@@ -124,7 +124,7 @@ pub struct Opts {
     pub hooks: Option<Value>,
     /// 起動時のアカウント指定（第5引数）
     pub account_arg: Option<&'static str>,
-    /// `PLUMIVOX_READ_WAIT_MS`（読み取りの応答待ちの上限。既定 800）
+    /// `PLUMIVOX_READ_WAIT_MS`（読み取りの応答待ちの上限。既定 3000。短いと、遅い CI で画面を 2 回読む前に切れる）
     pub read_wait_ms: Option<&'static str>,
     /// `PLUMIVOX_DETAILS_BUDGET_MS`（`get_tweets` 全体の時間。指定がなければ既定の 90 秒）
     pub details_budget_ms: Option<&'static str>,
@@ -206,7 +206,7 @@ impl Env {
             ),
             (
                 "PLUMIVOX_READ_WAIT_MS".into(),
-                opts.read_wait_ms.unwrap_or("800").into(),
+                opts.read_wait_ms.unwrap_or("3000").into(),
             ),
             ("PLUMIVOX_LANGUAGE".into(), "en".into()),
         ];
