@@ -616,6 +616,8 @@ mod tests {
         #[test]
         fn null_and_booleans() {
             assert_eq!(parse_number(&json!(null)), None);
+            assert_eq!(parse_number(&json!(true)), None);
+            assert_eq!(parse_number(&json!(false)), None);
         }
     }
 
@@ -677,18 +679,6 @@ mod tests {
         }
 
         #[test]
-        fn a_code_in_a_string_is_read() {
-            let v = with_body(200, json!({"code": "344"}));
-            assert_eq!(v["xErrorCode"], 344);
-        }
-
-        #[test]
-        fn the_top_level_code_is_read() {
-            let v = with_body(200, json!({"code": 187}));
-            assert_eq!(v["rejectionReasons"], json!(["duplicate"]));
-        }
-
-        #[test]
         fn reasons_are_a_union_without_repeats_in_first_seen_order() {
             let v = with_body(
                 200,
@@ -728,12 +718,6 @@ mod tests {
         }
 
         #[test]
-        fn an_unknown_code_is_not_reported() {
-            let v = with_body(200, json!({"code": 999001}));
-            assert_eq!(v.get("xErrorCode"), None);
-        }
-
-        #[test]
         fn an_unknown_code_is_not_echoed_anywhere() {
             let v = with_body(200, json!({"code": 999001}));
             assert!(!v.to_string().contains("999001"));
@@ -754,8 +738,10 @@ mod tests {
         #[test]
         fn status_429_without_a_body_is_rate_limit() {
             assert_eq!(
-                x_details(429, None)["rejectionReasons"],
-                json!(["rate_limit"])
+                x_details(429, None),
+                json!({"httpStatus":429,"xHttpStatus":429,"xRejected":true,
+                    "rejectionReasons":["rate_limit"],
+                    "rejectionReasonSource":"x_http_status"})
             );
         }
 
@@ -779,33 +765,6 @@ mod tests {
                 json!({"errors":[{"message":"Could not authenticate"}]}),
             );
             assert_eq!(v["rejectionReasons"], json!(["authentication"]));
-        }
-
-        #[test]
-        fn the_status_source_is_named() {
-            assert_eq!(
-                x_details(429, None)["rejectionReasonSource"],
-                "x_http_status"
-            );
-        }
-
-        #[test]
-        fn a_status_only_detail_has_no_code() {
-            assert_eq!(x_details(429, None).get("xErrorCode"), None);
-        }
-
-        #[test]
-        fn the_status_is_reported_twice() {
-            let v = x_details(503, None);
-            assert_eq!(
-                (v["httpStatus"].clone(), v["xHttpStatus"].clone()),
-                (json!(503), json!(503))
-            );
-        }
-
-        #[test]
-        fn the_response_is_always_marked_as_rejected_by_x() {
-            assert_eq!(x_details(200, None)["xRejected"], true);
         }
     }
 

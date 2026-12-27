@@ -60,6 +60,14 @@
 //   `read-mixed-second`・`read-mixed-burst`（`read-dom,read-dom-mixed` と併せる。2 ページ目の本文だけを読めない・画面を
 //   1 回読んだ後に残りの投稿が描画される）・`read-dom-promoted`（同じく併せるか、`read-first-lost` と併せる。画面の先頭に広告が出る）・`read-pinned-long`（固定投稿つきの 70 件）
 //   （内容は `docs/design/fake-chrome-scenarios.md`）
+// - 読み取りの止まり方と最初のページの場面: `read-tail-more`・`read-tail-stuck`（投稿と Bottom cursor の後に、続きが遅れて届く・
+//   来ない）・`read-tail-empty`（末尾の空ページの cursor が前と違う）・`read-first-overlap`（`read-first-lost` と併せる。続きの
+//   ページが画面の 2 件目を含む）・`read-post-ad`・`read-post-repost`・`read-post-pinned`（最初のページの要求が POST で、画面の先頭が広告・
+//   リポスト・固定投稿）・`read-home-unread`（`read-relay,following-selected` と併せる。ホームの HTML の本文が取れない）・
+//   `following-next-first`・`following-next-only`・`following-next-last`（切り替え後に、続きのページの応答が先に届く・
+//   だけが届く・要求は先で応答は後に届く）・`following-next-post`（切り替え後の要求が POST で、画面も変わる。
+//   `following-next-late` と併せると画面が遅れて変わる）・`read-first-repost`（`read-first-lost` と併せる。続きにリポストの元）・
+//   `read-first-empty`（`read-first-lost` と併せる。続きのページが空）・`read-top-hidden`（先頭の投稿が窓の外）
 // - S9 の場面: `unexpected-dialog`（どのページにも、閉じるまで覆い（ダイアログ）が出る。「Not now」の座標のクリックか
 //   Escape で閉じる。覆いの中に、名前が Post のボタン・設定へのリンク・外部リンク・メールアドレスと password の値を持つ欄が
 //   ある）、`dialog-once`（同じ覆いを、最初の `/home` の読み込みの間だけ出す）、`back-offsite`（履歴の1つ前が外部サイト）。`Page.getNavigationHistory` は履歴を2件返す
@@ -71,7 +79,11 @@
 // - 画像の Network 観測の場面: `network-noise`（画像を選んだ直後、upload の前に無関係な要求（pbs.twimg.com）の
 //   イベントを 5000 要求×3 件出す）、`upload-unobserved`（添付の枠だけが増え、upload.x.com のイベントは出ない）
 // - 投稿欄が消える場面（クリック後に投稿欄と投稿ボタンが画面から消える）: `composer-vanish`（`/home` のまま）、
-//   `composer-to-compose`（`/compose/post` へ移る）、`composer-to-account`（`/account/access` へ移る）
+//   `composer-to-compose`（`/compose/post` へ移る）、`composer-to-account`（`/account/access` へ移る）、
+//   `composer-to-status`（個別投稿ページ `/alice/status/<19桁>` へ移る）
+// - 候補が遅れて開く場面: `hashtag-late-view=N`（最初の Escape の後の N 回目の収集から開く）・
+//   `hashtag-late-hover`（マウスを投稿ボタンへ運んだ後に開く）。開く前の Escape は効かない。
+//   呼び出しの間に作る `<user-data-dir>/fake-path.txt`（中身のパスの画面へ移ったことにする）
 // - testid の無い画面の場面: `untagged-ui`（投稿欄が `textarea` で、CreateTweet は api.x.com へ出る）、
 //   `post-note`（`untagged-ui` と併せる。長文の投稿の操作名と応答の欄になる）、
 //   `two-post-buttons`（投稿ボタンの候補は1つだが、ページ全体では窓の外にもう1つある）、`untagged-preview`（投稿欄に、頼んでいない画像のプレビューが付いている）
@@ -164,6 +176,10 @@ struct PageModel {
     scroll_margin: f64,
     /// `hashtag-wall`: Escape を受けて、候補（と透明な壁）を閉じたか（文字を入れ直すと開き直す）
     typeahead_closed: bool,
+    /// `hashtag-late-view`: 本文を入れた後の最初の Escape の時点の `views`
+    escaped_at: Option<u32>,
+    /// `hashtag-late-hover`: マウスを投稿ボタンの上へ運んだか
+    button_hovered: bool,
     /// `unexpected-dialog` の覆いを閉じたか（`Page.navigate` で元に戻る）
     dialog_dismissed: bool,
     next_request: u64,
@@ -202,6 +218,8 @@ struct ReadModel {
     shown: usize,
     /// `read-mixed-burst` の残りの投稿が描画されたか
     burst: std::cell::Cell<bool>,
+    /// 切り替えの後に画面が読まれた回数（`following-next-late`）
+    late_reads: std::cell::Cell<u32>,
 }
 
 /// 投稿欄・投稿ボタンの位置（ビューポート座標。クリックの判定に使う）
@@ -223,6 +241,10 @@ const CURSOR: u64 = 2;
 const SILENT: u64 = 3;
 /// この印を足した ID は、固定投稿の項目になる
 const PINNED: u64 = 1 << 40;
+/// この印を足した ID は、投稿 777 のリポストの項目になる
+const REPOSTED: u64 = 1 << 41;
+/// 値の違う Bottom cursor の項目を表す印
+const CURSOR_NEXT: u64 = 4;
 
 type Shared = Arc<Mutex<State>>;
 
@@ -530,7 +552,9 @@ fn handle_connection(stream: TcpStream, port: u16, state: &Shared) {
     };
     if head[..n].starts_with(b"GET /json/version") {
         serve_version(stream, port, state);
-    } else if let Ok(ws) = tungstenite::accept(stream) {
+    } else if !scenario_is(state, "refuse-websocket")
+        && let Ok(ws) = tungstenite::accept(stream)
+    {
         serve_cdp(ws, state);
     }
 }
@@ -552,8 +576,26 @@ fn serve_version(mut stream: TcpStream, port: u16, state: &Shared) {
         "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=UTF-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
+    // `exit-after-version`: 生存確認に答えた直後に終わる Chrome のふり。後始末を先に済ませてから答える
+    let exits = scenario_is(state, "exit-after-version");
+    if exits {
+        let dir = state.lock().expect("state").user_data_dir.clone();
+        let _ = fs::remove_file(dir.join("DevToolsActivePort"));
+    }
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
+    if exits {
+        shutdown(state);
+    }
+}
+
+fn scenario_is(state: &Shared, name: &str) -> bool {
+    state
+        .lock()
+        .expect("state")
+        .scenarios
+        .iter()
+        .any(|s| s == name)
 }
 
 fn product(headless: bool) -> &'static str {
@@ -897,6 +939,10 @@ fn handle_command(
                 let shifted = state.user_data_dir.join("fake-shift-hit.txt").exists();
                 let hit = match found {
                     Some(c) if shifted && c["testid"] == "ixShift" => like_hit(),
+                    // 遅れて開いた候補の壁が、押す点を覆う
+                    Some(c) if c["testid"] == "tweetButtonInline" && suggestions_open(&state) => {
+                        like_hit()
+                    }
                     Some(c)
                         if state.has("post-button-shifts")
                             && c["testid"] == "tweetButtonInline" =>
@@ -937,13 +983,24 @@ fn handle_command(
             {
                 state.page.composer_hovered = true;
             }
+            if text("type") == "mouseMoved"
+                && inside(
+                    POST_BUTTON_RECT,
+                    params["x"].as_f64().unwrap_or(-1.0),
+                    params["y"].as_f64().unwrap_or(-1.0),
+                )
+            {
+                state.page.button_hovered = true;
+            }
             if text("type") == "mousePressed" {
                 let x = params["x"].as_f64().unwrap_or(-1.0);
                 let y = params["y"].as_f64().unwrap_or(-1.0);
                 if inside(COMPOSER_RECT, x, y) {
                     state.page.focused = true;
                     // クリックの後に投稿欄が消える場面（`/home` のまま・`/compose/post`・`/account/access` へ移る）
-                    let moved = if state.has("composer-to-compose") {
+                    let moved = if state.has("composer-to-status") {
+                        Some("/alice/status/1234567890123456789")
+                    } else if state.has("composer-to-compose") {
                         Some("/compose/post")
                     } else if state.has("composer-to-account") {
                         Some("/account/access")
@@ -1008,7 +1065,12 @@ fn handle_command(
             if text("key") == "Escape" && text("type") == "rawKeyDown" {
                 state.page.dialog_dismissed = true;
                 state.page.sort_open = false;
-                if !state.has("hashtag-wall-stuck") {
+                if !state.page.composer.is_empty() && state.page.escaped_at.is_none() {
+                    state.page.escaped_at = Some(state.page.views.get());
+                }
+                // 開く前の候補は、Escape では閉じない（後から開く）
+                let not_yet = late_suggestions(&state) == Some(false);
+                if !state.has("hashtag-wall-stuck") && !not_yet {
                     state.page.typeahead_closed = true;
                 }
             }
@@ -1151,9 +1213,23 @@ fn suggestions_open(state: &State) -> bool {
         .rsplit(char::is_whitespace)
         .next()
         .is_some_and(|w| w.starts_with('#') && w.len() > 1);
-    (state.has("hashtag-wall") || state.has("hashtag-wall-stuck"))
-        && tag_end
-        && !page.typeahead_closed
+    let wall = late_suggestions(state)
+        .unwrap_or_else(|| state.has("hashtag-wall") || state.has("hashtag-wall-stuck"));
+    wall && tag_end && !page.typeahead_closed
+}
+
+/// 候補が遅れて開く場面で、もう開く時点に達したか（その場面でなければ `None`）。
+/// `hashtag-late-view=N` は最初の Escape の後の N 回目の収集から、`hashtag-late-hover` はマウスを投稿ボタンへ運んだ後
+fn late_suggestions(state: &State) -> Option<bool> {
+    let page = &state.page;
+    if state.has("hashtag-late-hover") {
+        return Some(page.button_hovered);
+    }
+    let after = scenario_millis(&state.scenarios, "hashtag-late-view")?;
+    Some(
+        page.escaped_at
+            .is_some_and(|at| u64::from(page.views.get().saturating_sub(at)) >= after),
+    )
 }
 
 /// HTML に埋め込まれた最初のページを読めず、続きのページの応答が先に届く場面か
@@ -1163,9 +1239,35 @@ fn first_page_lost(state: &State) -> bool {
         .any(|scene| state.has(scene))
 }
 
+/// `following-next-post` の画面が「フォロー中」に変わったか（`following-next-late` では、切り替えの後 4 回読まれるまで前のまま）
+fn new_following_drawn(state: &State) -> bool {
+    let late = state.has("following-next-late") && state.page.read.late_reads.get() < 4;
+    following_shown(state) && !late
+}
+
 /// DOM 方式の場面で画面に出る投稿の ID（`read-dom` は一覧に 700、`detail-dom-late` は 3 回目の収集から開いた投稿）
 fn dom_posts(state: &State) -> Vec<String> {
     let detail = state.page.path.strip_prefix("/i/status/");
+    // `following-next-post`: 「フォロー中」へ切り替えると画面が変わる
+    if state.has("following-next-post") {
+        let shown: &[&str] = if new_following_drawn(state) {
+            &["900", "899"]
+        } else {
+            // `following-next-late` では、900 が広告として出ている
+            &["600", "900"]
+        };
+        return shown.iter().map(|id| (*id).to_string()).collect();
+    }
+    // `read-post-ad`・`read-post-repost`: 画面の先頭が、印の無い広告・リポストの元の投稿
+    if state.has("read-post-ad") {
+        return vec!["5000".to_string(), "900".to_string()];
+    }
+    if state.has("read-post-pinned") {
+        return vec!["850".to_string(), "900".to_string()];
+    }
+    if state.has("read-post-repost") || state.has("read-first-repost") {
+        return vec!["777".to_string(), "899".to_string()];
+    }
     if state.has("read-dom-mixed") || first_page_lost(state) && detail.is_none() {
         // 一覧の始めなら 900・899、一番下なら 896・895 が見える
         let top = 900 - state.page.read.shown;
@@ -1231,9 +1333,12 @@ fn dom_contents(state: &State) -> Value {
         let mut shown = article(format!("/carol/status/{id}"), "window text");
         // `read-dom-promoted`: 先頭は広告。印は最初に読まれたときだけ付いている
         let first = !state.page.read.burst.get();
-        shown["ad"] = json!(state.has("read-dom-promoted") && i == 0 && first);
+        let old_ad = state.has("following-next-late") && !new_following_drawn(state) && id == "900";
+        shown["ad"] = json!(state.has("read-dom-promoted") && i == 0 && first || old_ad);
         out.push(shown);
     }
+    let reads = &state.page.read.late_reads;
+    reads.set(reads.get() + 1);
     // `read-mixed-burst`: 1 回読んだ後に、残りの投稿が描画される。`read-dom-promoted`: 広告の印が外れる
     state.page.read.burst.set(true);
     Value::Array(out)
@@ -1256,6 +1361,9 @@ fn page_view(state: &State) -> Value {
     let signed_out = state.has("login-wall");
     let path = if signed_out {
         "/i/flow/login".to_string()
+    } else if let Ok(moved) = fs::read_to_string(state.user_data_dir.join("fake-path.txt")) {
+        // 呼び出しの間に X が別の画面へ移したふり
+        moved.trim().to_string()
     } else if page.path.is_empty() {
         "/".to_string()
     } else {
@@ -1283,7 +1391,13 @@ fn page_view(state: &State) -> Value {
         if !state.has("no-profile-link") {
             candidates.push(profile);
         }
+        // `read-top-hidden`: 広告（5000）を除く先頭の投稿が窓の外にあり、候補に入らない（本文の一覧には入る）
+        let mut hidden = state.has("read-top-hidden");
         for (i, id) in dom_posts(state).into_iter().enumerate() {
+            if hidden && id != "5000" {
+                hidden = false;
+                continue;
+            }
             let top = 300.0 + 100.0 * i as f64;
             let mut article = element(
                 candidates.len(),
@@ -1750,6 +1864,14 @@ fn timeline_body(ids: &[u64]) -> Value {
             if *id == CURSOR {
                 json!({ "entryId": "cursor-bottom-1", "content": {
                     "cursorType": "Bottom", "value": "fake-bottom-token" } })
+            } else if *id == CURSOR_NEXT {
+                json!({ "entryId": "cursor-bottom-2", "content": {
+                    "cursorType": "Bottom", "value": "fake-bottom-token-2" } })
+            } else if *id & REPOSTED != 0 {
+                let mut entry = tweet_entry(id & !REPOSTED);
+                entry["content"]["itemContent"]["tweet_results"]["result"]["legacy"]
+                    ["retweeted_status_result"] = json!({ "result": tweet_entry_result(777) });
+                entry
             } else if *id == PROMOTED {
                 json!({ "entryId": "promoted-tweet-1", "content": { "itemContent": {
                     "promotedMetadata": { "advertiser_results": {} },
@@ -1839,6 +1961,38 @@ fn read_pages(state: &State) -> Vec<Vec<u64>> {
     if state.page.path == "/home" && has_sort_menu(state) && !sorted_by_latest(state) {
         // 人気順の一覧（最新順の結果に混ざってはならない）
         vec![vec![111], vec![110], vec![]]
+    } else if state.has("read-tail-more") {
+        // 投稿と Bottom cursor の後、最初のスクロールでは応答が無く、次のスクロールで続きが届く
+        vec![
+            vec![900, 899, 898, CURSOR],
+            vec![SILENT],
+            vec![897, 896, 895],
+            vec![],
+        ]
+    } else if state.has("read-tail-stuck") {
+        vec![vec![900, 899, 898, CURSOR]]
+    } else if state.has("read-tail-empty") {
+        // 末尾の空ページの cursor が、前のページのものと違う
+        vec![
+            vec![900, 899, 898, CURSOR],
+            vec![897, 896, 895, CURSOR],
+            vec![CURSOR_NEXT],
+        ]
+    } else if state.has("read-first-repost") {
+        // 画面の先頭にあるリポストの、元の投稿が続きのページの先頭にある
+        vec![vec![900 | REPOSTED, 899, 898], vec![777, 896, 895], vec![]]
+    } else if state.has("read-first-empty") {
+        // 続きのページが、投稿も Bottom cursor も無い
+        vec![vec![900, 899, 898], vec![]]
+    } else if state.has("read-first-overlap") {
+        // 続きのページが、画面の 2 件目の投稿を含む
+        vec![vec![900, 899, 898], vec![899, 897, 896], vec![]]
+    } else if state.has("read-post-pinned") {
+        vec![vec![850 | PINNED, 900, 899], vec![]]
+    } else if state.has("read-post-ad") {
+        vec![vec![PROMOTED, 900, 899, 898], vec![]]
+    } else if state.has("read-post-repost") {
+        vec![vec![900 | REPOSTED, 899, 898], vec![]]
     } else if state.has("read-zero")
         || state.has("read-errors-only")
         || state.has("read-data-empty")
@@ -1985,7 +2139,17 @@ fn open_read_page(state: &mut State, url: &str) -> Vec<Value> {
         next: 0,
         shown: 0,
         burst: std::cell::Cell::new(false),
+        late_reads: std::cell::Cell::new(0),
     };
+    // `read-home-unread`: ホームの HTML の本文が取れず、一覧の応答も出ない
+    if relay && state.has("read-home-unread") {
+        let first = timeline_body(&state.page.read.pages[0]);
+        state.page.read.next = state.page.read.pages.len();
+        let events = relay_document(state, url, operation, &first);
+        let id = events[0]["params"]["requestId"].as_str().unwrap_or("");
+        state.page.bodies.remove(id);
+        return events;
+    }
     if relay {
         let first = timeline_body(&state.page.read.pages[0]);
         state.page.read.next = 1;
@@ -2014,6 +2178,15 @@ fn open_read_page(state: &mut State, url: &str) -> Vec<Value> {
         return events;
     }
     let mut events = Vec::new();
+    // `read-post-ad`・`read-post-repost`: 最初のページの要求が POST
+    if ["read-post-ad", "read-post-repost", "read-post-pinned"]
+        .iter()
+        .any(|scene| state.has(scene))
+    {
+        events = next_read_page(state);
+        events[0]["params"]["request"]["method"] = json!("POST");
+        return events;
+    }
     if state.has("read-stale-loader") {
         // 遷移前の文書（別の loaderId）が出した同じ操作の要求が、遷移の確定前に混ざる
         events = read_response(state, operation, timeline_body(&[111]));
@@ -2054,8 +2227,37 @@ fn open_following(state: &mut State) -> Vec<Value> {
         next: 0,
         shown: 0,
         burst: std::cell::Cell::new(false),
+        late_reads: std::cell::Cell::new(0),
     };
-    let mut events = next_read_page(state);
+    // `following-next-first`: 最初のページより先に、別の一覧の続きのページ（投稿 111）が届く
+    let mut events = Vec::new();
+    if state.has("following-next-first") {
+        state.page.read.next = 2;
+        events = read_response(state, "HomeLatestTimeline", timeline_body(&[111]));
+        state.page.read.next = 0;
+    }
+    // `following-next-last`: 同じ続きのページの要求が先に出て、最初のページより後に終わる
+    let mut last = Vec::new();
+    if state.has("following-next-last") {
+        state.page.read.next = 2;
+        events = read_response(state, "HomeLatestTimeline", timeline_body(&[111]));
+        state.page.read.next = 0;
+        last = events.split_off(1);
+    }
+    // `following-next-only`: 続きのページだけが届く
+    if state.has("following-next-only") {
+        state.page.read.next = 1;
+    }
+    events.extend(next_read_page(state));
+    events.append(&mut last);
+    // `following-next-post`: 切り替え後の要求がどれも POST
+    if state.has("following-next-post") {
+        for event in &mut events {
+            if event["method"] == "Network.requestWillBeSent" {
+                event["params"]["request"]["method"] = json!("POST");
+            }
+        }
+    }
     // 切り替えの前から通信中だった要求は、切り替え後の応答より後に終わる
     events.append(&mut state.page.inflight);
     events

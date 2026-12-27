@@ -1,7 +1,7 @@
 //! ブラウザ（Chrome DevTools Protocol）で X を操作する層。
 //!
-//! 同期の CDP クライアントとページ操作を持つ。Node.js・npm・ブラウザ操作クレートは使わない。
-//! 後続の段階で埋めるモジュール（chrome・launcher・host・network・script・select・snapshot）は今は空。
+//! 同期の CDP クライアントとページ操作に、Chrome の起動と排他・通信の観測・ページ内スクリプト・要素の選択と
+//! 禁止判定・画面構造の伏字を持つ。Node.js・npm・ブラウザ操作クレートは使わない。
 
 pub mod cancel;
 pub mod cdp;

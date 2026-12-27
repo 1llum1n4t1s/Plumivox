@@ -2,7 +2,7 @@
 
 実装前に想定する失敗を以下に定義する。利用者経路はMCPクライアントから独立したネイティブサーバープロセスを呼び出すE2Eで検証する。署名・文字数・OSの保存・CDPの通信・画面構造の判定などの境界はRustテストでも確認し、両方の結果を区別する。
 
-Chromeは、E2Eではすべて偽Chrome（`tests/fake-chrome.rs`、バイナリ`plumivox-fake-chrome`）に置き換える。偽Chromeは`--user-data-dir`に`DevToolsActivePort`を書き、`/json/version`とCDPのWebSocketを提供して、場面（投稿成功・投稿拒否・ログイン壁・別アカウント・想定外のダイアログなど）を再現し、受けたCDPのメソッドを`cdp-trace.json`へ記録する。本物のChrome・本物のプロファイル・x.comには触れない。`cargo test --locked --lib`はChromeを起動せず、純粋な関数だけを確認する。本物のChromeで手元のHTMLだけを開いてページ内スクリプトなどを確かめる任意の系統（`cargo test --locked --lib real_chrome_ -- --ignored --nocapture`、3件）はあるが、x.comに触れず、必須の5コマンドには含めない。実際のXへの投稿・ログインは、どの検証にも含めない。
+Chromeは、E2Eではすべて偽Chrome（`tests/fake-chrome.rs`、バイナリ`plumivox-fake-chrome`）に置き換える。偽Chromeは`--user-data-dir`に`DevToolsActivePort`を書き、`/json/version`とCDPのWebSocketを提供して、場面（投稿成功・投稿拒否・ログイン壁・別アカウント・想定外のダイアログなど）を再現し、受けたCDPのメソッドを`cdp-trace.json`へ記録する。本物のChrome・本物のプロファイル・x.comには触れない。`cargo test --locked --lib`はChromeを起動せず、外部通信と本物の利用者データを使わない。本物のChromeで手元のHTMLだけを開いてページ内スクリプトなどを確かめる任意の系統（`cargo test --locked --lib real_chrome_ -- --ignored --nocapture`、3件）はあるが、x.comに触れず、必須の5コマンドには含めない。実際のXへの投稿・ログインは、どの検証にも含めない。
 
 macOSの対話セットアップE2EはRustで`libc::openpty`により制御TTYを作り、入力が端末から行われることを確認する。PythonやNode.jsは使わない。Windowsの対話セットアップE2Eは、テストが`AllocConsole`で見えるコンソールを作らず、`CREATE_NO_WINDOW`で起動した子の窓を持たない専用コンソールで入力・コードページ・Ctrl+Cを検証する。`xtask`・`tests`が起動する子プロセスは、Windowsでコンソール窓を出さない。
 
@@ -160,7 +160,7 @@ PCセットアップはWindows・macOSともネイティブの`--setup`を対象
 | (15) 引数なしの起動 | 遅い登録の完了を待たずにMCPが応答し、標準入力がすぐEOFでも登録を終えてから終了する |
 | (16) `--uninstall-setup --apply`の失敗 | フックより長く待ち、`remove`や`get`の失敗が残れば`incomplete`・終了コード1、再実行で`removed` |
 
-このE2Eの合格は、署名済みパッケージの適用、R2からの実取得、実際のClaude Code・Codex CLIでの登録、macOSでの動作を確かめたことにはなりません。署名者の照合は`cargo test --locked --lib`の未署名拒否と、`PLUMIVOX_TEST_SIGNED_FILE`・`PLUMIVOX_TEST_SIGNED_CN`を指定したときだけ走る照合テストで確認します。Run値の単体テストは非公開のapp hive（`RegLoadAppKeyW`）を使い、本物のRunキーに触れません。
+このE2Eの合格は、署名済みパッケージの適用、R2からの実取得、実際のClaude Code・Codex CLIでの登録、macOSでの動作を確かめたことにはなりません。署名者の照合は`cargo test --locked --lib`の未署名拒否と、`PLUMIVOX_TEST_SIGNED_FILE`・`PLUMIVOX_TEST_SIGNED_CN`を指定して`cargo test --locked --lib signed_file_probe -- --ignored`で実行する照合テストで確認します。Run値の単体テストは非公開のapp hive（`RegLoadAppKeyW`）を使い、本物のRunキーに触れません。
 
 ## ビルドと実行
 
@@ -176,7 +176,7 @@ cargo xtask check
 cargo xtask test-e2e
 ```
 
-開発・CIの基準はRust/Cargo 1.100.1です。PCセットアップ・ビルド・ライセンス生成・E2EもRustで実行するため、開発環境にもNode.js・pnpm・npmパッケージは不要です。`cargo xtask build`はホストOS向けのRust releaseビルドを`dist/`へ配置し、`cargo xtask licenses`はCargoの依存と`third-party/emoji-regex/`のライセンスから同梱文書を生成します。Windowsの正式実行物は`dist/plumivox.exe`、macOSは`dist/plumivox`です。利用者はネイティブ実行ファイルを直接使います。
+開発・CIの基準はRust/Cargo 1.101.0です。PCセットアップ・ビルド・ライセンス生成・E2EもRustで実行するため、開発環境にもNode.js・pnpm・npmパッケージは不要です。`cargo xtask build`はホストOS向けのRust releaseビルドを`dist/`へ配置し、`cargo xtask licenses`はCargoの依存と`third-party/emoji-regex/`のライセンスから同梱文書を生成します。Windowsの正式実行物は`dist/plumivox.exe`、macOSは`dist/plumivox`です。利用者はネイティブ実行ファイルを直接使います。
 
 `xtask build`とE2Eは、Cargoの`compiler-artifact`メッセージが返す実行ファイルを使います。`CARGO_TARGET_DIR`・`CARGO_BUILD_TARGET_DIR`・Cargo設定の`build.target-dir`による出力先を尊重し、既存の`target/debug`・`target/release`から推測して選びません。Windowsの配布ビルドはx64を保証するため、xtaskのMSVC／GNU／GNU LLVM環境に応じて`--target x86_64-pc-windows-msvc`／`--target x86_64-pc-windows-gnu`／`--target x86_64-pc-windows-gnullvm`を明示します。macOS ARM64もaarch64-apple-darwinを明示し、それ以外のビルドとE2Eは`CARGO_BUILD_TARGET`・`build.target`を尊重します。同じバイナリに複数の異なる実行ファイルが返る設定はエラーにします。E2Eのビルド対象は実行環境で起動できるターゲットにしてください。
 

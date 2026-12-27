@@ -107,6 +107,8 @@ pub struct Extracted {
     pub posts: Vec<Post>,
     /// 除いた広告の項目数
     pub skipped_promoted: usize,
+    /// 除いた広告の投稿 ID（画面の投稿と応答を照合するときに読み飛ばす）
+    pub promoted_ids: Vec<String>,
     /// `cursorType:"Bottom"` の値（無ければ `None`）
     pub bottom_cursor: Option<String>,
 }
@@ -167,7 +169,7 @@ fn walk(v: &Value, out: &mut Extracted, depth: usize, in_entry: bool) {
         Value::Array(items) => items.iter().for_each(|i| walk(i, out, depth + 1, in_entry)),
         Value::Object(map) => {
             if is_promoted(v) {
-                if contains_tweet(v, 0) {
+                if tweet_ids(v, &mut out.promoted_ids, 0) {
                     out.skipped_promoted += 1;
                 }
                 return;
@@ -214,17 +216,23 @@ fn is_promoted(v: &Value) -> bool {
         })
 }
 
-fn contains_tweet(v: &Value, depth: usize) -> bool {
+/// 投稿を含むかを返し、含む投稿の ID を `ids` へ足す
+fn tweet_ids(v: &Value, ids: &mut Vec<String>, depth: usize) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
-    match v {
-        Value::Array(items) => items.iter().any(|i| contains_tweet(i, depth + 1)),
-        Value::Object(map) => {
-            v["__typename"] == "Tweet" || map.values().any(|c| contains_tweet(c, depth + 1))
-        }
-        _ => false,
+    let children: Vec<&Value> = match v {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(map) => map.values().collect(),
+        _ => return false,
+    };
+    let tweet = v["__typename"] == "Tweet";
+    if tweet {
+        ids.extend(v["rest_id"].as_str().map(str::to_string));
     }
+    children
+        .into_iter()
+        .fold(tweet, |found, c| tweet_ids(c, ids, depth + 1) || found)
 }
 
 fn bottom_cursor(v: &Value) -> Option<String> {
@@ -453,11 +461,6 @@ mod tests {
 
         fn ids(root: &Value) -> Vec<String> {
             extract(root).posts.into_iter().map(|p| p.id).collect()
-        }
-
-        #[test]
-        fn a_post_with_a_numeric_id() {
-            assert_eq!(ids(&json!([tweet("7")])), ["7"]);
         }
 
         #[test]

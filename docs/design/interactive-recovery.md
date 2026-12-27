@@ -22,7 +22,7 @@
 
 ## 投稿の再開（submitRef）
 
-投稿ボタンを押すのは冷却ガードの下の`post_tweet`だけ。クリック前に止まった`post_tweet`が返す`browserSession`と`submitRef`を付けて、同じ本文・同じ画像か動画で呼び直す。通常と同じ順序で冷却ガードを通り、クリックは1回。セッション・内容・場所・投稿欄などの7条件のどれかが外れれば、クリックも添付の送信もせず止まる。ファイルを選んだ後に止まった投稿はタブを残さず、添付済みの投稿欄は再開しない。[条件](../agents/interactive-action-limits.md#投稿の再開submitref)。
+投稿ボタンを押すのは冷却ガードの下の`post_tweet`だけ。`/home`でクリック前に止まった`post_tweet`が返す`browserSession`と`submitRef`を付けて（`/home`以外で止まったときは`submitRef`を返さず、閉じて最初から呼び直す。残したタブがログイン画面へ移っていれば`SESSION_REQUIRED`、人間チェックなら`HUMAN_CHECK_REQUIRED`でセッションを終える）、同じ本文・同じ画像か動画で呼び直す。通常と同じ順序で冷却ガードを通り、クリックは1回。セッション・内容・場所・投稿欄などの7条件のどれかが外れれば、クリックも添付の送信もせず止まる。ファイルを選んだ後に止まった投稿はタブを残さず、添付済みの投稿欄は再開しない。[条件](../agents/interactive-action-limits.md#投稿の再開submitref)。
 
 ## 伏字
 

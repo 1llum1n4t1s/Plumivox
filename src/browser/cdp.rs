@@ -22,6 +22,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket};
 use url::{Host, Url};
 
@@ -70,6 +71,9 @@ pub struct CdpClient {
     thread: Mutex<Option<JoinHandle<()>>>,
     disposed: AtomicBool,
 }
+
+/// 受け取る 1 フレームの上限（本文の上限 10 MiB × JSON のエスケープで最悪 6 倍）
+const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 /// 接続が閉じられたときのエラー（応答待ち・送信・イベント待ちで共通）
 fn connection_closed() -> BrowserError {
@@ -120,8 +124,10 @@ impl CdpClient {
         let _ = stream.set_nodelay(true);
         // ハンドシェイクは同期で済ませ、その後で非ブロッキングに切り替える
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let (ws, _response) = tungstenite::client(ws_url.trim(), stream)
-            .map_err(|_| BrowserError::Cdp("the CDP WebSocket handshake failed".to_string()))?;
+        let config = WebSocketConfig::default().max_frame_size(Some(MAX_FRAME_BYTES));
+        let (ws, _response) =
+            tungstenite::client::client_with_config(ws_url.trim(), stream, Some(config))
+                .map_err(|_| BrowserError::Cdp("the CDP WebSocket handshake failed".to_string()))?;
         ws.get_ref().set_read_timeout(None)?;
         ws.get_ref().set_nonblocking(true)?;
 
@@ -478,6 +484,29 @@ fn handle_message(text: &str, shared: &Shared) {
 
 #[cfg(test)]
 mod tests {
+    /// tungstenite の既定（16 MiB）を超える 1 フレームの応答（大きい本文の `Network.getResponseBody`）も受け取る
+    #[test]
+    fn a_response_frame_larger_than_the_default_limit_is_received() {
+        const SIZE: usize = 17 * 1024 * 1024;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/devtools/browser/x", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut ws = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            ws.read().unwrap();
+            let body = "a".repeat(SIZE);
+            let reply = format!(r#"{{"id":1,"result":{{"body":"{body}"}}}}"#);
+            // 受け側が断ると送信は失敗しうる。結果は受け側で確かめる
+            let _ = ws.send(tungstenite::Message::text(reply));
+            let _ = ws.read();
+        });
+        let client = super::CdpClient::connect(&url).unwrap();
+        let result = client.send("Test.body", None, None, std::time::Duration::from_secs(60));
+        client.close();
+        drop(client);
+        server.join().unwrap();
+        assert_eq!(result.unwrap()["body"].as_str().unwrap().len(), SIZE);
+    }
+
     use super::*;
     use tokio_util::sync::CancellationToken;
 

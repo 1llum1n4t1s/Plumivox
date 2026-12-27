@@ -36,6 +36,9 @@ macro_rules! case {
     }};
 }
 
+#[path = "support/kill.rs"]
+mod kill;
+
 mod browser_account_cases;
 mod browser_interactive_cases;
 mod browser_post_cases;

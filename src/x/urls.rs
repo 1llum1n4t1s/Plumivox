@@ -12,7 +12,6 @@ pub const X_HOST: &str = "x.com";
 
 /// 開かせない X 内のパスの先頭（`/i/premium*` のように先頭一致で見る。大文字小文字は区別しない）
 const FORBIDDEN_PATH_PREFIXES: &[&str] = &[
-    "/settings",
     "/i/premium",
     "/i/verified",
     "/i/monetization",
@@ -23,25 +22,28 @@ const FORBIDDEN_PATH_PREFIXES: &[&str] = &[
     "/i/grok",
     "/i/spaces",
     "/i/jobs",
-    "/jobs",
     "/i/tipjar",
     "/i/payments",
     "/i/ads",
     "/i/report",
     "/i/safety",
+    "/i/bookmarks",
+];
+
+/// 開かせない X 内のパスの根（そのもの、または `<根>/…`。`/account/switch` などアカウントの切り替え・追加。
+/// `/accounting` のようなプロフィールのパスは含めない）
+const FORBIDDEN_PATH_ROOTS: &[&str] = &[
+    "/account",
+    "/settings",
+    "/jobs",
     "/messages",
     "/compose",
-    "/i/bookmarks",
     "/intent",
     "/share",
     "/logout",
     "/login",
     "/signup",
 ];
-
-/// 開かせない X 内のパスの根（そのもの、または `<根>/…`。`/account/switch` などアカウントの切り替え・追加。
-/// `/accounting` のようなプロフィールのパスは含めない）
-const FORBIDDEN_PATH_ROOTS: &[&str] = &["/account"];
 
 /// X のユーザー名として使える形か（英数字と `_`、1〜15 文字）
 pub fn valid_user_name(name: &str) -> bool {
@@ -58,11 +60,6 @@ pub fn valid_status_id(id: &str) -> bool {
 /// ホーム（投稿の入口。ホームの上部に投稿欄がある）
 pub fn home_url() -> String {
     format!("https://{X_HOST}/home")
-}
-
-/// 投稿の作成画面
-pub fn compose_url() -> String {
-    format!("https://{X_HOST}/compose/post")
 }
 
 /// プロフィール。`with_replies` は返信つきの一覧。ユーザー名の形が不正なら `None`
@@ -140,7 +137,7 @@ pub fn page_area(host: &str, path: &str) -> &'static str {
     };
     if under("/home") {
         "home"
-    } else if lower.starts_with("/compose") {
+    } else if under("/compose") {
         "compose"
     } else if under("/account/access") {
         // 人間チェック（captcha 等）を求める画面
@@ -205,6 +202,27 @@ mod tests {
         }
         assert!(!is_forbidden_path("/alice/status/123"));
         assert!(!is_forbidden_path("/accounting_firm"));
+    }
+
+    /// 単語の根はそのものか `<根>/…` だけ。同じ字で始まるユーザー名のページは開ける
+    #[test]
+    fn word_roots_do_not_forbid_user_names_that_start_with_them() {
+        for root in [
+            "settings", "jobs", "messages", "compose", "intent", "share", "logout", "login",
+            "signup",
+        ] {
+            for path in [
+                format!("/{root}"),
+                format!("/{root}/"),
+                format!("/{root}/x"),
+                format!("/{}", root.to_uppercase()),
+            ] {
+                assert!(is_forbidden_path(&path), "{path}");
+            }
+            let user = format!("/{root}_fan");
+            assert!(!is_forbidden_path(&user), "{user}");
+        }
+        assert_eq!(page_area("x.com", "/composer"), "otherAllowed");
     }
 
     #[test]

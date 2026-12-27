@@ -368,6 +368,8 @@ mod tests {
 <div role="link" data-testid="wrapLink" id="wrapLink" style="display:block;width:240px;height:40px"><button aria-label="Inner" data-testid="inner" style="width:100%;height:100%"></button></div>
 <div role="button" data-testid="frameWrap" id="frameWrap" aria-label="Frame wrap" style="width:240px;height:60px"><iframe srcdoc="<button style='width:200px;height:50px'>inner</button>" style="width:240px;height:60px;border:0"></iframe></div>
 <div role="button" data-testid="shadowWrap" id="shadowWrap" aria-label="Shadow wrap" style="width:240px;height:40px"></div>
+<dialog open style="position:static"><button aria-label="Confirm order" style="width:120px;height:30px">ok</button><button aria-label="Cancel" style="width:90px;height:30px">c</button></dialog>
+<div role="menu"><div role="menuitemradio" style="width:200px;height:30px">Latest first</div></div>
 <button aria-label="Help" id="help" style="width:90px;height:30px">?</button>
 <div data-testid="tweetTextarea_0" id="composerEmpty" contenteditable="true" role="textbox" style="width:300px;height:60px"><div data-contents="true"><div data-block="true"><br data-text="true"></div></div></div>
 <div data-testid="tweetTextarea_0" id="composerFilled" contenteditable="true" role="textbox" style="width:300px;height:60px"><div data-contents="true"><div data-block="true"><span data-text="true">abc</span></div></div></div>
@@ -453,7 +455,8 @@ document.getElementById("shadowWrap").attachShadow({mode:"open"}).innerHTML="<bu
         with_real_chrome("s9c", UNTAGGED_FIXTURE, inspect_untagged);
     }
 
-    const UNTAGGED_FIXTURE: &str = r##"<!doctype html><meta charset="utf-8">
+    /// `<base>` は、リンクを本物と同じ x.com のパスとして解決させる（`file:` のままだとパスが取れない。読み込みは起きない）
+    const UNTAGGED_FIXTURE: &str = r##"<!doctype html><meta charset="utf-8"><base href="https://x.com/">
 <style>body{margin:0} a,button{display:inline-block;min-width:36px;height:30px}</style>
 <div data-rail-overflow=""><nav aria-label="Main menu" id="menu">
 <a href="/home" aria-label="Home">h</a><a href="/explore" aria-label="Search">e</a>
@@ -565,7 +568,12 @@ document.getElementById("shadowWrap").attachShadow({mode:"open"}).innerHTML="<bu
                 &ArticleText::Text("off screen text".into())
             ]
         );
-        let found = crate::x::dom_timeline::articles(&view.candidates);
+        // 手元の HTML には自分のホストが無いので、x.com を同じホストとして扱う
+        let mut candidates = view.candidates.clone();
+        for c in &mut candidates {
+            c.href_host.take_if(|host| host == "x.com");
+        }
+        let found = crate::x::dom_timeline::articles(&candidates);
         let posts = crate::x::dom_timeline::build_posts(&found, &contents);
         assert!(
             posts.iter().any(|p| p.id == "12" && p.text == "own text"),
@@ -581,6 +589,32 @@ document.getElementById("shadowWrap").attachShadow({mode:"open"}).innerHTML="<bu
             "document.getElementById('me').remove();document.getElementById('other').remove(); 0",
         );
         assert_eq!(count(&view, "AppTabBar_Profile_Link"), 0);
+
+        // レート制限の画面は、画面そのものが案内のときだけ。投稿・トレンド・自己紹介の文にこの句があっても違う
+        for (html, limited) in [
+            ("Rate limit exceeded", true),
+            ("<main><div><p>Rate limit exceeded.</p></div></main>", true),
+            ("<main><article>Rate limit exceeded</article></main>", false),
+            (
+                "<main><p>posts</p></main><aside><p>Rate limit exceeded</p></aside>",
+                false,
+            ),
+            (
+                "<main><p data-testid='UserDescription'>Rate limit exceeded</p></main>",
+                false,
+            ),
+            (
+                "<main><p>No results for Rate limit exceeded</p></main>",
+                false,
+            ),
+        ] {
+            page.evaluate(&format!("document.body.innerHTML = {html:?}; 0"), cancel)
+                .unwrap();
+            let shown = page
+                .evaluate(crate::x::read::RATE_LIMIT_PROBE, cancel)
+                .unwrap();
+            assert_eq!(shown, limited, "{html}");
+        }
     }
 
     fn with_real_chrome(dir: &str, fixture: &str, inspect: fn(&CdpPage, &CancelSignal)) {
@@ -674,7 +708,7 @@ document.getElementById("shadowWrap").attachShadow({mode:"open"}).innerHTML="<bu
         );
         assert_eq!(select::check_click(&post), Err(Forbidden::Article));
         // aria-labelledby の無いダイアログ（投稿を含む）の名前は空
-        let dialog = by(&view, &|c| c.role == "dialog");
+        let dialog = by(&view, &|c| c.role == "dialog" && c.tag == "div");
         assert!(
             dialog.contains_article && dialog.name.is_empty(),
             "{dialog:?}"
@@ -685,6 +719,16 @@ document.getElementById("shadowWrap").attachShadow({mode:"open"}).innerHTML="<bu
         assert_eq!(select::check_click(&close), Ok(()));
         let notif = by(&view, &|c| c.name == "Turn on notifications");
         assert_eq!(select::check_click(&notif), Err(Forbidden::DialogButton));
+        // ネイティブの <dialog> の中も同じ扱い
+        let confirm = by(&view, &|c| c.name == "Confirm order");
+        assert!(confirm.in_dialog);
+        assert_eq!(select::check_click(&confirm), Err(Forbidden::DialogButton));
+        let cancel_button = by(&view, &|c| c.name == "Cancel");
+        assert!(cancel_button.in_dialog);
+        assert_eq!(select::check_click(&cancel_button), Ok(()));
+        // 選択式のメニューの項目も、表示の文字が名前になる
+        let radio = by(&view, &|c| c.role == "menuitemradio");
+        assert_eq!(radio.name, "Latest first");
         // リンクの中心に子のボタン、iframe、shadow root
         let wrap = by(&view, &|c| c.testid == "wrapLink");
         assert_eq!(

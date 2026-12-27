@@ -188,6 +188,10 @@ pub fn read_image(path: &str) -> Result<Attachment> {
         return Err(err("INVALID_IMAGE", "Specify absolute paths for images."));
     }
     let invalid = || err("INVALID_IMAGE", "The image file could not be read.");
+    // 通常ファイルだけを開く（名前付きパイプなどは開くと止まる）
+    if !std::fs::metadata(path).map_err(|_| invalid())?.is_file() {
+        return Err(invalid());
+    }
     let file = std::fs::File::open(path).map_err(|_| invalid())?;
     let info = file.metadata().map_err(|_| invalid())?;
     if !info.is_file() || info.len() < 4 || info.len() > MAX_IMAGE as u64 {
@@ -226,7 +230,12 @@ pub fn weighted_text(text: &str) -> Result<usize> {
     if text.trim().is_empty() {
         return Err(invalid());
     }
-    let normalized: String = text.nfc().collect();
+    // 改行は X の投稿欄と同じ LF 1文字として数える（送る本文は変えない）
+    let normalized: String = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .nfc()
+        .collect();
     // Apply v3 weights directly. The Rust parser's emoji segmentation differs
     // for adjacent newer sequences; the bundled Unicode 17 data is authoritative.
     fn character_weight(c: char) -> usize {
@@ -403,6 +412,25 @@ mod tests {
             );
         }
 
+        /// 名前付きパイプは開くと書き手を待って止まる
+        #[cfg(unix)]
+        #[test]
+        fn a_named_pipe() {
+            use std::os::unix::ffi::OsStrExt;
+            let dir = TestDir::new("compose-image");
+            let path = dir.join("pipe.png");
+            let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `name` は NUL 終端の有効な文字列
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            assert_eq!(
+                failure(read_image(&path.to_string_lossy())),
+                (
+                    "INVALID_IMAGE".into(),
+                    "The image file could not be read.".into()
+                )
+            );
+        }
+
         #[test]
         fn a_file_shorter_than_a_signature() {
             let dir = TestDir::new("compose-image");
@@ -484,6 +512,7 @@ mod tests {
         assert!(weighted_text(&format!("https://#️⃣.com/{}", "a".repeat(300))).is_err());
         assert_eq!(weighted_text(&"あ".repeat(140)).unwrap(), 280);
         assert_eq!(weighted_text("e\u{301}").unwrap(), 1);
+        assert_eq!(weighted_text("a\r\nb\rc").unwrap(), 5);
     }
     #[test]
     fn over_limit_reports_weight_numbers_only_for_excess() {

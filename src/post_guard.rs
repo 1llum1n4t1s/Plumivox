@@ -406,8 +406,8 @@ pub(crate) struct Pause {
 }
 
 const NEXT_STEP_IN_PROGRESS: &str = "Nothing was sent. Another post for this account is being sent right now and this is not an X rejection. Send posts one at a time: if the user still wants this post, call post_tweet once with the same content after retryAfter.";
-const NEXT_STEP_STATE: &str = "Nothing was sent. The pause state for this account was written by a newer Plumivox and was left untouched. Update Plumivox, or run `plumivox --post-guard clear` in a shell to reset it, then call post_tweet again as a new call (Plumivox never resends by itself).";
-const NEXT_STEP_X_LIMITED: &str = "Nothing was sent. X itself limited or rejected posts from this account, and Plumivox paused posting. Tell the user the retryAfter time. You may lift the pause by running `plumivox --post-guard clear` in a shell and then calling post_tweet again as a new call (Plumivox never resends by itself), but sending again right after an X rejection can make X's limit longer.";
+const NEXT_STEP_STATE: &str = "Nothing was sent. The pause state for this account was written by a newer Plumivox and was left untouched. Update Plumivox, or run this server's executable (the path registered as the MCP command) with `--post-guard clear` in a shell to reset it, then call post_tweet again as a new call (Plumivox never resends by itself).";
+const NEXT_STEP_X_LIMITED: &str = "Nothing was sent. X itself limited or rejected posts from this account, and Plumivox paused posting. Tell the user the retryAfter time. You may lift the pause by running this server's executable (the path registered as the MCP command) with `--post-guard clear` in a shell and then calling post_tweet again as a new call (Plumivox never resends by itself), but sending again right after an X rejection can make X's limit longer.";
 
 impl Pause {
     fn retry_after_seconds(&self) -> u64 {
@@ -503,7 +503,8 @@ fn is_locked(dir: &Path, hash: &str) -> bool {
     let Ok(file) = options.open(lock_path(dir, hash)) else {
         return false;
     };
-    matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+    // 共有ロックで調べる（調べる側どうしを「送信中」と取り違えない）
+    matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock))
 }
 
 enum Loaded {
@@ -573,7 +574,7 @@ fn write_state(dir: &Path, hash: &str, state: &State) -> Result<()> {
 // ---- 取得・完了 ----
 
 /// 送信前に取得した、同じユーザー名の投稿の排他と状態。`finish`・`release` を呼ばずに破棄すると
-/// `inFlight` が残り、次の取得が `interrupted` として冷却をかける。
+/// `inFlight` が残り、次の取得が履歴に `interrupted` を残して消す（冷却は付かない）。
 pub(crate) struct Guard {
     _lock: File,
     dir: PathBuf,
@@ -790,14 +791,18 @@ fn check_open_at(
         // 読めない状態は作り直して進める（冷却にしない）。新しい版の状態は、上書きしないために拒否のままにする。
         Ok(Loaded::Corrupt) => Ok(()),
         Ok(Loaded::Newer) => Err(pause("guard_state_reset", NEWER_SCHEMA_MINUTES * 60)),
-        Ok(Loaded::State(state)) => match state.active_cooldown(now) {
-            Some(cooldown) => Err(Refusal::Pause(Pause {
-                reason: cooldown.reason.clone(),
-                until: cooldown.until,
-                now,
-            })),
-            None => Ok(()),
-        },
+        Ok(Loaded::State(mut state)) => {
+            // 時計が戻った場合の置き直しを、読んだ写しにだけ掛ける（保存しない）
+            fix_clock(&mut state, now, rules);
+            match state.active_cooldown(now) {
+                Some(cooldown) => Err(Refusal::Pause(Pause {
+                    reason: cooldown.reason.clone(),
+                    until: cooldown.until,
+                    now,
+                })),
+                None => Ok(()),
+            }
+        }
         Err(_) => Err(unavailable()),
     }
 }
@@ -890,7 +895,13 @@ fn state_files(root: &Path) -> Result<StateFiles> {
     Ok((Some(dir), files))
 }
 
-fn entry_of(path: PathBuf, loaded: Result<Loaded>, locked: bool, now: u64) -> Entry {
+fn entry_of(
+    path: PathBuf,
+    loaded: Result<Loaded>,
+    locked: bool,
+    now: u64,
+    rules: Option<Rules>,
+) -> Entry {
     let empty = |status| Entry {
         path: path.clone(),
         account: None,
@@ -903,7 +914,7 @@ fn entry_of(path: PathBuf, loaded: Result<Loaded>, locked: bool, now: u64) -> En
         updated_at: None,
         history: Vec::new(),
     };
-    let state = match loaded {
+    let mut state = match loaded {
         Ok(Loaded::State(state)) => state,
         Ok(Loaded::Newer) => {
             return Entry {
@@ -913,6 +924,10 @@ fn entry_of(path: PathBuf, loaded: Result<Loaded>, locked: bool, now: u64) -> En
         }
         _ => return empty(Status::Unreadable),
     };
+    // 時計が戻った場合の置き直しを、読んだ写しにだけ掛ける（保存しない）
+    if let Some(rules) = rules {
+        fix_clock(&mut state, now, rules);
+    }
     let paused = state.active_cooldown(now);
     let (status, reason) = match (locked, paused, state.in_flight.is_some()) {
         (true, _, _) => (Status::Sending, None),
@@ -934,7 +949,7 @@ fn entry_of(path: PathBuf, loaded: Result<Loaded>, locked: bool, now: u64) -> En
     }
 }
 
-fn list_at(root: &Path, now: u64) -> Result<Vec<Entry>> {
+fn list_at(root: &Path, now: u64, rules: Option<Rules>) -> Result<Vec<Entry>> {
     let (dir, files) = state_files(root)?;
     let Some(dir) = dir else {
         return Ok(Vec::new());
@@ -944,14 +959,14 @@ fn list_at(root: &Path, now: u64) -> Result<Vec<Entry>> {
         .map(|(hash, path)| {
             let locked = is_locked(&dir, &hash);
             let loaded = load(&dir, &hash);
-            entry_of(path, loaded, locked, now)
+            entry_of(path, loaded, locked, now, rules)
         })
         .collect())
 }
 
 /// 全ユーザー名の状態の一覧（ロックは取らず、送信中かどうかだけ調べる）。
 pub(crate) fn list(root: &Path) -> Result<Vec<Entry>> {
-    list_at(root, now_unix())
+    list_at(root, now_unix(), active_rules())
 }
 
 /// 解除の対象。
@@ -1377,7 +1392,7 @@ mod tests {
         assert_eq!(report.cleared.len(), 1);
         let status_of = |user: &str| {
             let hash = key_hash(user);
-            let entries = list_at(&temp, NOW + 3).unwrap();
+            let entries = list_at(&temp, NOW + 3, Some(R)).unwrap();
             let path = state_path(&temp.join(DIRECTORY), &hash);
             entries.into_iter().find(|e| e.path == path).unwrap().status
         };
@@ -1489,7 +1504,7 @@ mod tests {
         assert_eq!(pause.reason, "guard_state_reset");
         assert_eq!(pause.until, NOW + 1 + 15 * MIN);
         assert_eq!(fs::read(&path).unwrap(), body);
-        let entry = &list_at(&temp, NOW + 1).unwrap()[0];
+        let entry = &list_at(&temp, NOW + 1, Some(R)).unwrap()[0];
         assert_eq!(entry.status, Status::Newer);
         assert_eq!(entry.reason.as_deref(), Some("guard_state_reset"));
     }
@@ -1527,25 +1542,56 @@ mod tests {
     fn list_and_clear_report_states() {
         let temp = TestDir::new("post-guard");
         let guard = acquire_user(&temp, NOW).ok().unwrap();
-        let sending = list_at(&temp, NOW + 1).unwrap();
+        // 調べる側どうしの共有ロックは、送信中と数えない
+        let dir = directory(&temp, false).unwrap().unwrap();
+        let probe = storage::read_options()
+            .open(lock_path(&dir, &key_hash("Some_User")))
+            .unwrap();
+        let sending = list_at(&temp, NOW + 1, Some(R)).unwrap();
         assert_eq!(sending.len(), 1);
         assert_eq!(sending[0].status, Status::Sending);
         let report = clear_at(&temp, Target::All, NOW + 1).unwrap();
         assert_eq!((report.cleared.len(), report.busy.len()), (0, 1));
         let rejection = post_error("API_REJECTED", &["automation_suspected"], json!({}));
         guard.finish_at(&judge(&rejection), NOW + 2);
-        let paused = list_at(&temp, NOW + 3).unwrap();
+        let paused = list_at(&temp, NOW + 3, Some(R)).unwrap();
         assert_eq!(paused[0].status, Status::Paused);
         assert_eq!(paused[0].reason.as_deref(), Some("automation_suspected"));
         assert_eq!(paused[0].remaining_secs, 3 * HOUR - 1);
         assert_eq!(paused[0].account.as_deref(), Some("main"));
+        probe.try_lock_shared().unwrap();
+        assert_eq!(
+            list_at(&temp, NOW + 3, Some(R)).unwrap()[0].status,
+            Status::Paused
+        );
+        drop(probe);
+        // 時計が戻っても、残り時間と期限は24時間を超えない（保存した状態は変えない）
+        let back = NOW - 100 * HOUR;
+        assert_eq!(
+            list_at(&temp, back, Some(R)).unwrap()[0].remaining_secs,
+            3 * HOUR
+        );
+        match check_open_at(&temp, "Some_User", back, R) {
+            Err(Refusal::Pause(pause)) => assert_eq!(pause.until - back, 3 * HOUR),
+            _ => panic!("expected a pause"),
+        }
+        assert_eq!(
+            list_at(&temp, NOW + 3, Some(R)).unwrap()[0].until,
+            paused[0].until
+        );
         let wrong = clear_at(&temp, Target::UserName("someone_else"), NOW + 3).unwrap();
         assert!(wrong.cleared.is_empty() && wrong.busy.is_empty());
-        assert_eq!(list_at(&temp, NOW + 3).unwrap()[0].status, Status::Paused);
+        assert_eq!(
+            list_at(&temp, NOW + 3, Some(R)).unwrap()[0].status,
+            Status::Paused
+        );
         let by_user = clear_at(&temp, Target::UserName(" some_USER "), NOW + 3).unwrap();
         assert_eq!(by_user.cleared.len(), 1);
         assert!(by_user.cleared[0].was_paused);
-        assert_eq!(list_at(&temp, NOW + 4).unwrap()[0].status, Status::Clear);
+        assert_eq!(
+            list_at(&temp, NOW + 4, Some(R)).unwrap()[0].status,
+            Status::Clear
+        );
         assert!(acquire_user(&temp, NOW + 4).is_ok());
     }
 

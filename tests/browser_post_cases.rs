@@ -141,9 +141,10 @@ fn check_cooldown(e: &Value, reason: &str, max_seconds: u64) -> Result<String> {
     );
     check_retry(e, max_seconds)?;
     // 解除のコマンドを示すのは、送信中以外の冷却の nextStep だけ。
-    let shows_clear = e["nextStep"]
-        .as_str()
-        .is_some_and(|s| s.contains("plumivox --post-guard clear"));
+    let shows_clear = e["nextStep"].as_str().is_some_and(|s| {
+        s.contains("the path registered as the MCP command) with `--post-guard clear`")
+            && !s.contains("plumivox --post-guard")
+    });
     ensure!(
         shows_clear == (reason != "post_in_progress"),
         "Unexpected clear hint in nextStep ({reason}): {e}"
@@ -208,29 +209,6 @@ pub(crate) async fn close(c: &mut McpClient) -> Result<()> {
     Ok(())
 }
 
-fn kill_pid(pid: u32) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/PID", &pid.to_string()])
-            .creation_flags(0x0800_0000)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(unix)]
-    {
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
 /// `plumivox --post-guard <args>` を、隔離した状態ルートで端末なしに実行する
 async fn guard_cli(root: &Path, args: &[&str]) -> Result<(i32, String, String)> {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_plumivox"));
@@ -252,6 +230,23 @@ async fn guard_cli(root: &Path, args: &[&str]) -> Result<(i32, String, String)> 
         String::from_utf8_lossy(&output.stdout).into_owned(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
     ))
+}
+
+/// フォルダーへのリンク（Windows はジャンクション）を作る
+fn directory_link(link: &std::path::Path, target: &std::path::Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(Stdio::null())
+            .status()?;
+        ensure!(status.success(), "mklink failed");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link)?;
+    Ok(())
 }
 
 fn one_account(h: &Harness) -> Result<Env> {
@@ -710,7 +705,10 @@ fn posting(h: &Arc<Harness>) {
             let env = one_account(h)?;
             let mut c = env.spawn(&Opts::default()).await?;
             let e = call_err(&c, "post_tweet", text_args(&japanese(141))).await?;
-            ensure!(e["code"] == "INVALID_TEXT", "Unexpected error: {e}");
+            ensure!(
+                e["code"] == "INVALID_TEXT" && e["stage"] == "input_validation",
+                "Unexpected error: {e}"
+            );
             let missing = path_str(&env.dir.join("missing.png"));
             let e = call_err(
                 &c,
@@ -718,7 +716,10 @@ fn posting(h: &Arc<Harness>) {
                 json!({"text":"image check","images":[missing]}),
             )
             .await?;
-            ensure!(e["code"] == "INVALID_IMAGE", "Unexpected error: {e}");
+            ensure!(
+                e["code"] == "INVALID_IMAGE" && e["stage"] == "input_validation",
+                "Unexpected error: {e}"
+            );
             let movie = video_file(&env)?;
             for args in [
                 json!({"text":"video check","video":path_str(&env.dir.join("missing.mp4"))}),
@@ -1300,6 +1301,11 @@ fn image_upload(h: &Arc<Harness>) {
                 );
                 let trace = env.trace("alice");
                 ensure!(post_clicks(&trace) == 0, "A post was clicked: {scene}");
+                // 画像の再試行を禁じる失敗は、画像つきの再開を案内するタブを残さない
+                ensure!(
+                    scene != "post-ok,untagged-ui" || e["browserSession"].is_null(),
+                    "A tab was kept for unsupported attachments: {e}"
+                );
                 ensure!(
                     !trace.iter().any(|e| e["method"] == "DOM.setFileInputFiles"),
                     "A file was chosen: {scene}"
@@ -1594,6 +1600,70 @@ fn post_button(h: &Arc<Harness>) {
                 escapes(&trace) == 2,
                 "Expected two Escapes: {}",
                 escapes(&trace)
+            );
+            close(&mut c).await?;
+        }
+    );
+    case!(
+        h,
+        "Suggestions that open late are closed with Escape and the post is clicked once",
+        {
+            // 3回目: クリック前の確認の周回。5回目: 送信直前の周回。hover: 移動と押下の間。2回目: 添付の待ち
+            for (scene, image) in [
+                ("hashtag-late-view=3", false),
+                ("hashtag-late-view=5", false),
+                ("hashtag-late-hover", false),
+                ("hashtag-late-view=2", true),
+                ("hashtag-late-hover", true),
+            ] {
+                let env = one_account(h)?;
+                env.scene("alice", &format!("post-ok,{scene}"))?;
+                let mut c = env
+                    .spawn(&Opts {
+                        upload_wait_ms: Some("5000"),
+                        ..Opts::default()
+                    })
+                    .await?;
+                let mut args = json!({"text":"tagged #ClaudeCode"});
+                if image {
+                    args["images"] = json!([path_str(&env.png)]);
+                }
+                let v = call_ok(&c, "post_tweet", args)
+                    .await
+                    .with_context(|| format!("scene {scene}, image {image}"))?;
+                ensure!(v["tweetId"].is_string(), "No post ID: {v}");
+                let trace = env.trace("alice");
+                ensure!(post_clicks(&trace) == 1, "Expected one click: {scene}");
+                ensure!(
+                    escapes(&trace) == 2,
+                    "Expected two Escapes for {scene}, image {image}: {}",
+                    escapes(&trace)
+                );
+                close(&mut c).await?;
+            }
+        }
+    );
+    case!(
+        h,
+        "A post removes attachment copies left by a killed process and leaves links alone",
+        {
+            let env = one_account(h)?;
+            env.scene("alice", "post-ok")?;
+            let uploads = env.profile("alice")?.join("uploads");
+            let left = uploads.join("upload-0000000000000000");
+            std::fs::create_dir_all(&left)?;
+            std::fs::write(left.join("image-0.png"), b"left")?;
+            let outside = env.dir.join("outside");
+            std::fs::create_dir_all(&outside)?;
+            std::fs::write(outside.join("keep.txt"), b"keep")?;
+            let link = uploads.join("upload-link");
+            directory_link(&link, &outside)?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            call_ok(&c, "post_tweet", text_args("sweep")).await?;
+            ensure!(!left.exists(), "The leftover copy remains");
+            ensure!(
+                std::fs::symlink_metadata(&link).is_ok() && outside.join("keep.txt").exists(),
+                "The link or its target was removed"
             );
             close(&mut c).await?;
         }
@@ -2047,7 +2117,7 @@ fn guard_cases(h: &Arc<Harness>) {
         let trace = env.trace("alice");
         for pid in trace.iter().filter(|e| e["event"] == "launch") {
             if let Some(pid) = pid["pid"].as_u64() {
-                kill_pid(pid as u32);
+                crate::kill::kill_pid(pid as u32);
             }
         }
         let states = guard_files(&env, &["guard killed", "alice"])?;

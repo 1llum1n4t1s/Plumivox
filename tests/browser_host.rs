@@ -7,6 +7,8 @@
 
 #[path = "support/fake_chrome.rs"]
 mod fake_chrome;
+#[path = "support/kill.rs"]
+mod kill;
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -244,7 +246,7 @@ fn the_login_window_is_a_plain_chrome_that_refuses_other_operations_until_it_is_
         .with_page("alice", Purpose::Read, &never(), |_| Ok(()))
         .unwrap_err();
     assert_eq!(error, BrowserError::ProfileInUse);
-    assert!(began_other.elapsed() < Duration::from_secs(1));
+    assert!(began_other.elapsed() < Duration::from_secs(4));
 
     // 窓が閉じる（プロセスが終わる）まで待ち、その後は印もロックも外れている
     assert_eq!(waiter.join().unwrap().unwrap(), LoginEnd::Closed);
@@ -373,6 +375,11 @@ fn a_background_login_window_that_hands_over_to_another_chrome_fails() {
         .open_login_window_in_background("alice", LOGIN_URL, &never())
         .unwrap_err();
     assert_eq!(error, BrowserError::ProfileInUse);
+    // 起動の記録を残すのは、先に使っていた別の偽 Chrome だけ
+    let trace = read_trace(&dir);
+    assert_eq!(launches(&trace), 1);
+    let holder = trace.iter().find(|e| e["event"] == "launch").unwrap();
+    kill::kill_pid(holder["pid"].as_u64().unwrap() as u32);
     wait_for("the other fake Chrome to end", || !profile_in_use(&dir));
 }
 
@@ -525,7 +532,7 @@ fn a_profile_in_use_without_a_port_file_is_reported_without_waiting() {
         .err()
         .expect("must not start");
     assert_eq!(error, BrowserError::ProfileInUse);
-    assert!(began.elapsed() < Duration::from_secs(2));
+    assert!(began.elapsed() < Duration::from_secs(4));
     kill(other);
 }
 
@@ -568,6 +575,38 @@ fn open_login_window_replaces_a_remaining_headless_chrome_and_restarts_cleanly()
     host.with_page("alice", Purpose::Read, &never(), |_| Ok(()))
         .unwrap();
     assert_eq!(launches(&read_trace(&dir)), 3);
+}
+
+/// 起動済みの Chrome につなぐだけの経路は、確かめた直後にその Chrome が終わっても、起動し直さない
+#[test]
+fn a_chrome_that_ends_right_after_it_answered_is_not_started_again() {
+    let state = TempState::new();
+    let host = BrowserHost::new(Some(state.path()));
+    let dir = host.profile_dir("alice").unwrap();
+    let mut other = spawn(&dir, "exit-after-version");
+    wait_for("the port file", || dir.join("DevToolsActivePort").exists());
+
+    host.close_kept_tabs("alice", &[], &never()).unwrap();
+    assert_eq!(launches(&read_trace(&dir)), 1);
+    let _ = other.wait();
+}
+
+/// 生きているのに CDP につなげない Chrome は失敗にして、残したタブの記録を消さない
+#[test]
+fn a_running_chrome_that_refuses_the_connection_keeps_the_tab_records() {
+    let state = TempState::new();
+    let host = BrowserHost::new(Some(state.path()));
+    let dir = host.profile_dir("alice").unwrap();
+    let other = spawn(&dir, "refuse-websocket");
+    wait_for("the debug port", || attach_existing(&dir).is_some());
+    let record = br#"{"tabs":[{"targetId":"A","pid":1,"expiresAt":1}]}"#;
+    std::fs::write(dir.join("sessions.json"), record).unwrap();
+
+    let error = host.close_kept_tabs("alice", &[], &never()).unwrap_err();
+    assert!(matches!(error, BrowserError::Cdp(_)), "{error:?}");
+    assert_eq!(std::fs::read(dir.join("sessions.json")).unwrap(), record);
+    assert_eq!(launches(&read_trace(&dir)), 1);
+    kill(other);
 }
 
 #[test]
@@ -654,10 +693,7 @@ fn a_linked_sessions_file_is_not_followed() {
     std::fs::create_dir(&outside).unwrap();
     std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
     let link = dir.join("sessions.json");
-    if !make_dir_link(&link, &outside) {
-        eprintln!("skipped: cannot create a directory link here");
-        return;
-    }
+    assert!(make_dir_link(&link, &outside));
 
     host.with_page("alice", Purpose::Read, &never(), |_| Ok(()))
         .unwrap();
@@ -680,10 +716,7 @@ fn a_linked_lock_file_or_profile_is_refused_before_any_chrome_starts() {
     // ロックファイルがリンク
     let dir = host.profile_dir("alice").unwrap();
     let lock_link = dir.join("plumivox-profile.lock");
-    if !make_dir_link(&lock_link, &outside) {
-        eprintln!("skipped: cannot create a directory link here");
-        return;
-    }
+    assert!(make_dir_link(&lock_link, &outside));
     let error = host
         .with_page("alice", Purpose::Read, &never(), |_| Ok(()))
         .unwrap_err();

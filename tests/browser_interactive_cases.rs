@@ -154,6 +154,7 @@ async fn refused_for(c: &McpClient, session: &str, reference: u64, why: &str) ->
 }
 
 pub fn run(h: &Arc<Harness>) {
+    moved_pages(h);
     keeping(h);
     actions(h);
     targets(h);
@@ -433,6 +434,66 @@ fn actions(h: &Arc<Harness>) {
     });
 }
 
+/// 残したタブがログイン画面・人間チェックへ移されたときと、再開できないページで止まったとき
+fn moved_pages(h: &Arc<Harness>) {
+    case!(
+        h,
+        "A kept tab moved to a sign-in page or a human check ends with the next step for the user",
+        {
+            for (path, code) in [
+                ("/login", "SESSION_REQUIRED"),
+                ("/i/flow/login", "SESSION_REQUIRED"),
+                ("/account/access", "HUMAN_CHECK_REQUIRED"),
+            ] {
+                let env = dialog_env(h, DIALOG)?;
+                let mut c = env.spawn(&guard_opts()).await?;
+                let session = session_of(&stuck_post(&c, "moved tab").await?)?;
+                std::fs::write(env.profile("alice")?.join("fake-path.txt"), path)?;
+                let e =
+                    call_err(&c, "browser_snapshot", json!({"browserSession": session})).await?;
+                ensure!(
+                    e["code"] == code
+                        && e["nextStep"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("login_account")),
+                    "{path}: {e}"
+                );
+                let gone =
+                    call_err(&c, "browser_snapshot", json!({"browserSession": session})).await?;
+                ensure!(gone["code"] == "BROWSER_SESSION_INVALID", "{path}: {gone}");
+                close(&mut c).await?;
+            }
+        }
+    );
+    case!(
+        h,
+        "A post stopped outside the home timeline keeps the tab without offering to resume",
+        {
+            let env = dialog_env(h, "composer-to-status,post-ok")?;
+            let mut c = env.spawn(&guard_opts()).await?;
+            let e = stuck_post(&c, "off home").await?;
+            let session = session_of(&e)?;
+            ensure!(
+                e["submitRef"].is_null()
+                    && e["nextStep"].as_str().is_some_and(|s| {
+                        s.contains("action=close")
+                            && s.contains("without browserSession and submitRef")
+                    }),
+                "{e}"
+            );
+            let v = call_ok(&c, "browser_snapshot", json!({"browserSession": session})).await?;
+            ensure!(
+                v["page"]["path"] == "/alice/status/[number]"
+                    && v["snapshot"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("page: x.com/alice/status/[number]\n")),
+                "{v}"
+            );
+            close(&mut c).await?;
+        }
+    );
+}
+
 const IX: &str = "unexpected-dialog,ix-extra,post-ok";
 const BODY: &str = "SECRET-BODY-TEXT";
 
@@ -656,7 +717,9 @@ fn resuming(h: &Arc<Harness>) {
             let args = |text: &str, session: &str, submit: u64| json!({"text": text, "browserSession": session, "submitRef": submit});
             let other = call_err(&c, "post_tweet", args("another text", &session, submit)).await?;
             ensure!(
-                other["code"] == "BROWSER_SESSION_MISMATCH" && other["postAttempted"] == false,
+                other["code"] == "BROWSER_SESSION_MISMATCH"
+                    && other["stage"] == "input_validation"
+                    && other["postAttempted"] == false,
                 "{other}"
             );
             let half = call_err(
@@ -665,7 +728,10 @@ fn resuming(h: &Arc<Harness>) {
                 json!({"text": "resumed post", "browserSession": session}),
             )
             .await?;
-            ensure!(half["code"] == "BROWSER_ACTION_INVALID", "{half}");
+            ensure!(
+                half["code"] == "BROWSER_ACTION_INVALID" && half["stage"] == "input_validation",
+                "{half}"
+            );
             // 投稿ボタン以外を指す submitRef は、クリックせずに止まり、同じセッションで続けられる
             let field = ref_of(&after, "] textbox")?;
             let wrong = call_err(&c, "post_tweet", args("resumed post", &session, field)).await?;
@@ -689,7 +755,10 @@ fn resuming(h: &Arc<Harness>) {
             );
             // セッションは終わっている。同じ指定では送られない。
             let again = call_err(&c, "post_tweet", args("resumed post", &session, submit)).await?;
-            ensure!(again["code"] == "BROWSER_SESSION_INVALID", "{again}");
+            ensure!(
+                again["code"] == "BROWSER_SESSION_INVALID" && again["stage"] == "browser_prepare",
+                "{again}"
+            );
             ensure!(
                 post_clicks(&env.trace("alice")) == 1,
                 "A second click was sent"
@@ -1170,10 +1239,15 @@ fn lifetime(h: &Arc<Harness>) {
                 .await?;
             let mut b = env.spawn(&Opts::default()).await?;
             let session = session_of(&stuck_post(&a, "busy post").await?)?;
+            let tabs = count_method(&env.trace("alice"), "Target.createTarget");
             let pending = b
                 .start_request("tools/call", json!({"name":"get_my_posts","arguments":{}}))
                 .await?;
-            tokio::time::sleep(Duration::from_millis(800)).await;
+            // 新しいタブはロックを取った後にだけ作られる
+            eventually("the other process to take the profile", || {
+                count_method(&env.trace("alice"), "Target.createTarget") > tabs
+            })
+            .await?;
             let e = call_err(&a, "browser_snapshot", json!({"browserSession": session})).await?;
             ensure!(e["code"] == "BROWSER_BUSY", "{e}");
             let _ = pending.wait_timeout(Duration::from_secs(80)).await?;
@@ -1197,10 +1271,15 @@ fn lifetime(h: &Arc<Harness>) {
             let stuck = stuck_post(&a, "busy resume").await?;
             let session = session_of(&stuck)?;
             let submit = stuck["submitRef"].as_u64().unwrap_or(0);
+            let tabs = count_method(&env.trace("alice"), "Target.createTarget");
             let pending = b
                 .start_request("tools/call", json!({"name":"get_my_posts","arguments":{}}))
                 .await?;
-            tokio::time::sleep(Duration::from_millis(800)).await;
+            // 新しいタブはロックを取った後にだけ作られる
+            eventually("the other process to take the profile", || {
+                count_method(&env.trace("alice"), "Target.createTarget") > tabs
+            })
+            .await?;
             let args =
                 json!({"text": "busy resume", "browserSession": session, "submitRef": submit});
             let e = call_err(&a, "post_tweet", args).await?;

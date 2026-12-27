@@ -605,6 +605,10 @@ fn check(kind: Kind, per_condition: u64) {
             (0, 0, 0, 0, 0),
             "{name}: {t:?}"
         );
+        // 途中で切られる条件のほかは、必ず末尾まで読み切る（止まった回は抜けを数えないので、別に確かめる）
+        if !matches!(kind, Kind::Cuts) {
+            assert_eq!(t.stopped, 0, "{name}: {t:?}");
+        }
         assert!(t.longest_cursor <= 4096);
     }
 }

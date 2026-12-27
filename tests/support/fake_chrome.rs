@@ -150,7 +150,7 @@ pub fn launches(trace: &[Value]) -> usize {
 }
 
 /// `link` から `target`（フォルダー）へのリンクを作る。Windows はジャンクション、Unix はシンボリックリンク。
-/// 作れなければ false（呼び出し側は試験を省く）
+/// 作れなければ false（呼び出し側で失敗にする）
 pub fn make_dir_link(link: &Path, target: &Path) -> bool {
     #[cfg(windows)]
     {

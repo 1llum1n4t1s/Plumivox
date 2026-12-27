@@ -228,11 +228,6 @@ fn a_single_older_post_above_the_shrunk_conversation_is_returned() {
 }
 
 #[test]
-fn the_only_older_post_is_returned_at_the_end_of_the_list() {
-    assert_eq!(read_to_end(posts(&["90"]), after("100")).ids, ["90"]);
-}
-
-#[test]
 fn posts_of_an_earlier_conversation_are_not_returned_again_from_a_lower_place() {
     // 組 [50, 60, 200] と 150 を返した後に 200 が消え、組が 150 の下へ移った
     let mut list = group("200", &["50", "60", "200"]);

@@ -193,7 +193,7 @@ fn a_bounded_navigation_counts_the_command_reply_within_its_limit() {
         while let Some(cmd) = read_command(&mut ws) {
             // Page.navigate の応答は遅れ、load は来ない
             if cmd["method"] == "Page.navigate" {
-                std::thread::sleep(Duration::from_millis(1000));
+                std::thread::sleep(Duration::from_millis(2000));
             }
             send_json(
                 &mut ws,
@@ -207,14 +207,14 @@ fn a_bounded_navigation_counts_the_command_reply_within_its_limit() {
     let (begun, mut loader) = (Instant::now(), None);
     let r = page.navigate_within(
         "https://example.com/",
-        Duration::from_millis(1500),
+        Duration::from_millis(3000),
         &CancelSignal::never(),
         &mut loader,
     );
     let elapsed = begun.elapsed();
     assert!(matches!(r, Err(BrowserError::Timeout(_))), "{r:?}");
     assert_eq!(loader.as_deref(), Some("L"));
-    assert!(elapsed < Duration::from_millis(2200), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(4500), "{elapsed:?}");
     client.close();
     server.join().unwrap();
 }

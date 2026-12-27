@@ -31,6 +31,7 @@ use crate::browser::snapshot::{self, Snapshot};
 use crate::error::AppError;
 use crate::x::account_check::{self, SessionState};
 use crate::x::compose::ValidatedPost;
+use crate::x::post;
 
 /// 無操作でセッションが終わるまで
 pub const IDLE_TTL: Duration = Duration::from_secs(600);
@@ -255,16 +256,28 @@ pub struct SessionStore {
     inner: Mutex<Vec<Session>>,
 }
 
-/// 止まったことを知らせる失敗に、`browserSession`（と投稿なら `submitRef`）・次の手順を足す
-pub fn annotate_kept(error: &mut AppError, session: &str, submit_ref: Option<u32>, tool: &str) {
+/// 止まったことを知らせる失敗に、`browserSession`（と投稿なら `submitRef`）・次の手順を足す。
+/// `kept_path` は止まった投稿のページのパス。再開できないパス（`/home` 以外）では `submitRef` を付けない
+pub fn annotate_kept(
+    error: &mut AppError,
+    session: &str,
+    submit_ref: Option<u32>,
+    tool: &str,
+    kept_path: Option<&str>,
+) {
     if !error.details.is_object() {
         error.details = json!({});
     }
     error.details["browserSession"] = json!(session);
-    if let Some(reference) = submit_ref {
+    let resumable = kept_path.is_some_and(|path| post::is_resume_path(path, path));
+    if let Some(reference) = submit_ref
+        && resumable
+    {
         error.details["submitRef"] = json!(reference);
     }
-    let next = if tool == "post_tweet" {
+    let next = if tool == "post_tweet" && !resumable {
+        "The fixed steps stopped on an unexpected screen that is not the X home timeline, so this post cannot be continued (nothing was sent). Call browser_snapshot with this browserSession to check the page, call browser_action with action=close, then call post_tweet again without browserSession and submitRef."
+    } else if tool == "post_tweet" {
         "The fixed steps stopped on an unexpected screen and the tab was kept (nothing was sent). Call browser_snapshot with this browserSession to look at the page, use browser_action to clear what is in the way, then call post_tweet again with the same text and images or video plus browserSession and submitRef (a ref of the post button from the latest browser_snapshot) to continue. The tab is closed after about 10 minutes without use."
     } else {
         "The fixed steps stopped on an unexpected screen and the tab was kept. Call browser_snapshot with this browserSession to look at the page and browser_action to clear what is in the way, then call the same tool again with browserSession to read again from the start. The tab is closed after about 10 minutes without use."
@@ -543,13 +556,23 @@ fn offsite(forbidden: Forbidden) -> Stop {
 /// 画面が許可された場所で、別のアカウントになっていないこと。
 /// 別のアカウントなら `ACCOUNT_MISMATCH` でセッションを終える（判定保留の画面は通す）
 fn check_here(view: &PageView, user_name: &str) -> Step<()> {
+    // ログイン画面・人間チェックは、禁止パスの失敗より先に、利用者の手順が分かる失敗にする
+    account_check::reject_human_check(view).map_err(closing)?;
+    let state = account_check::classify(view, user_name);
+    if state == SessionState::SignedOut {
+        return Err(closing(account_check::session_required()));
+    }
     location_ok(view).map_err(offsite)?;
-    if account_check::classify(view, user_name) == SessionState::Mismatch {
-        let mut error = account_check::account_mismatch();
-        error.message = format!("{} The browser session was closed.", error.message);
-        return Err(Stop::App { error, end: true });
+    if state == SessionState::Mismatch {
+        return Err(closing(account_check::account_mismatch()));
     }
     Ok(())
+}
+
+/// タブを閉じてセッションを終える失敗
+fn closing(mut error: AppError) -> Stop {
+    error.message = format!("{} The browser session was closed.", error.message);
+    Stop::App { error, end: true }
 }
 
 fn fresh_view(page: &CdpPage, cancel: &CancelSignal) -> Step<PageView> {
@@ -576,7 +599,11 @@ fn into_op(step: Step<(Value, Option<Vec<RefKey>>)>) -> Result<Op, BrowserError>
 fn page_json(view: &PageView) -> Value {
     let (host, path) = (
         snapshot::redact(&view.page.host),
-        snapshot::redact(&snapshot::href_path(&view.page.path)),
+        // snapshot の本文の `page:` 行と同じ伏字・長さ
+        snapshot::clean_path(
+            &snapshot::href_path(&view.page.path),
+            snapshot::SHORT_NAME_CHARS,
+        ),
     );
     json!({ "host": host, "path": path })
 }

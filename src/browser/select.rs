@@ -25,7 +25,6 @@ pub struct Query {
     pub name: Option<NameMatch>,
     pub in_article: Option<bool>,
     pub in_dialog: Option<bool>,
-    pub in_composer: Option<bool>,
 }
 
 impl Query {
@@ -60,11 +59,6 @@ impl Query {
 
     pub fn in_dialog(mut self, value: bool) -> Query {
         self.in_dialog = Some(value);
-        self
-    }
-
-    pub fn in_composer(mut self, value: bool) -> Query {
-        self.in_composer = Some(value);
         self
     }
 }
@@ -107,12 +101,13 @@ impl From<SelectError> for AppError {
     }
 }
 
-/// 空白をまとめ、小文字にする
+/// 空白をまとめ、小文字にし、引用符の `’` を `'` にそろえる
 fn normalize(s: &str) -> String {
     s.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+        .replace('\u{2019}', "'")
 }
 
 fn name_matches(name: &str, wanted: &NameMatch) -> bool {
@@ -129,7 +124,6 @@ fn matches(c: &Candidate, q: &Query) -> bool {
         && q.name.as_ref().is_none_or(|n| name_matches(&c.name, n))
         && q.in_article.is_none_or(|v| c.in_article == v)
         && q.in_dialog.is_none_or(|v| c.in_dialog == v)
-        && q.in_composer.is_none_or(|v| c.in_composer == v)
 }
 
 /// 条件に一致する候補（順序は元のまま）
@@ -173,16 +167,6 @@ pub fn clickable_point(c: &Candidate) -> Result<Point, SelectError> {
         return Err(SelectError::Covered { by });
     }
     Ok(c.center)
-}
-
-/// 1 つに絞り、押せる状態までまとめて確かめる
-pub fn select_clickable<'a>(
-    candidates: &'a [Candidate],
-    q: &Query,
-) -> Result<(&'a Candidate, Point), SelectError> {
-    let c = select_one(candidates, q)?;
-    let point = clickable_point(c)?;
-    Ok((c, point))
 }
 
 // ---- 汎用操作で押させない判定（設計 §4）----
@@ -371,6 +355,10 @@ const FORBIDDEN_BUTTON_NAMES: &[&str] = &[
     "unmute",
     "send",
     "subscribe",
+    "liked",
+    "reposted",
+    "retweeted",
+    "bookmarked",
     // ja
     "ポスト",
     "ポストする",
@@ -383,6 +371,13 @@ const FORBIDDEN_BUTTON_NAMES: &[&str] = &[
     "引用する",
     "いいね",
     "いいねを取り消す",
+    "いいねする",
+    "いいねしました",
+    "いいね済み",
+    "リポストしました",
+    "リポスト済み",
+    "ブックマークする",
+    "ブックマーク済み",
     "ブックマーク",
     "削除",
     "ポストを削除",
@@ -418,6 +413,9 @@ const FORBIDDEN_BUTTON_NAMES: &[&str] = &[
     "stummschaltung aufheben",
     "senden",
     "abonnieren",
+    "gefällt",
+    "repostet",
+    "gespeichert",
     // es
     "postear",
     "publicar",
@@ -438,6 +436,9 @@ const FORBIDDEN_BUTTON_NAMES: &[&str] = &[
     "dejar de silenciar",
     "enviar",
     "suscribirse",
+    "te gusta",
+    "reposteado",
+    "guardado",
     // fr
     "poster",
     "répondre",
@@ -458,6 +459,10 @@ const FORBIDDEN_BUTTON_NAMES: &[&str] = &[
     "réactiver le son",
     "envoyer",
     "s'abonner",
+    "aimé",
+    "reposté",
+    "enregistré",
+    "ajouté aux signets",
     // ko
     "게시하기",
     "게시",
@@ -479,6 +484,11 @@ const FORBIDDEN_BUTTON_NAMES: &[&str] = &[
     "보내기",
     "구독",
     "구독하기",
+    "마음에 듦",
+    "마음에 들어 함",
+    "리포스트함",
+    "리포스트됨",
+    "북마크됨",
     // pt-BR
     "postar",
     "repostar",
@@ -491,6 +501,10 @@ const FORBIDDEN_BUTTON_NAMES: &[&str] = &[
     "reativar",
     "reativar som",
     "inscrever-se",
+    "curtido",
+    "repostado",
+    "salvo",
+    "sair",
     // zh-CN
     "发帖",
     "发布",
@@ -511,6 +525,11 @@ const FORBIDDEN_BUTTON_NAMES: &[&str] = &[
     "取消静音",
     "发送",
     "订阅",
+    "已喜欢",
+    "已转帖",
+    "已添加书签",
+    "已加入书签",
+    "退出",
     // zh-TW
     "發佈",
     "發文",
@@ -531,6 +550,110 @@ const FORBIDDEN_BUTTON_NAMES: &[&str] = &[
     "傳送",
     "發送",
     "訂閱",
+    "已喜歡",
+    "已轉發",
+    "已加入書籤",
+];
+
+/// `@` の無い名前でも相手への操作とみなす、フォロー・ブロック・ミュート・購読・参加と脱退の動詞。
+/// ラテン文字の言語は単語単位で照合する（`followers` には当てない）
+const FORBIDDEN_VERB_WORDS: &[&str] = &[
+    // en
+    "follow",
+    "unfollow",
+    "block",
+    "unblock",
+    "mute",
+    "unmute",
+    "subscribe",
+    "unsubscribe",
+    "join",
+    "leave",
+    // de
+    "folgen",
+    "entfolgen",
+    "blockieren",
+    "stummschalten",
+    "abonnieren",
+    "beitreten",
+    "verlassen",
+    // es
+    "seguir",
+    "bloquear",
+    "desbloquear",
+    "silenciar",
+    "suscribirse",
+    "suscribirme",
+    "suscríbete",
+    "unirse",
+    "unirme",
+    "únete",
+    "abandonar",
+    "salir",
+    // fr
+    "suivre",
+    "bloquer",
+    "débloquer",
+    "sourdine",
+    "abonner",
+    "désabonner",
+    "rejoindre",
+    "quitter",
+    // pt-BR（単独の "sair" はログアウトなので、完全一致の表だけに置く）
+    "inscrever",
+    "assinar",
+    "participar",
+    "sair da comunidade",
+];
+
+/// [`FORBIDDEN_VERB_WORDS`] の日本語・韓国語・中国語（部分一致）
+const FORBIDDEN_VERB_FRAGMENTS: &[&str] = &[
+    // ja
+    "フォロー",
+    "ブロック",
+    "ミュート",
+    "購読",
+    "サブスク",
+    "登録する",
+    "参加",
+    "退出する",
+    "脱退",
+    // ko
+    "팔로우",
+    "차단",
+    "뮤트",
+    "구독",
+    "가입",
+    "탈퇴",
+    // zh-CN
+    "关注",
+    "屏蔽",
+    "静音",
+    "订阅",
+    "加入",
+    "退出社群",
+    "退出社区",
+    "离开社群",
+    // zh-TW
+    "跟隨",
+    "追蹤",
+    "封鎖",
+    "靜音",
+    "訂閱",
+    "退出社團",
+    "離開社群",
+];
+
+/// 動詞を含むが一覧や人を指す語（部分一致の前に除く。それ自体が操作の名前は完全一致の表が止める）
+const LIST_NAMES: &[&str] = &[
+    "フォロー中",
+    "参加者",
+    "正在关注",
+    "关注者",
+    "跟隨中",
+    "跟隨者",
+    "追蹤中",
+    "追蹤者",
 ];
 
 /// 名前の前に付く動詞（`Follow @name` など。正規化した前方一致）
@@ -627,10 +750,56 @@ fn is_notification_setting(name: &str) -> bool {
         .any(|f| name.contains(f))
 }
 
+/// 件数（`12`・`1.2k`・`1.2万` など）だけの語か
+fn is_count(word: &str) -> bool {
+    word.starts_with(|c: char| c.is_ascii_digit())
+        && word
+            .chars()
+            .all(|c| c.is_ascii_digit() || ".,+kmb件万億亿萬천만억".contains(c))
+}
+
+/// 区分の前後の件数を除いた名前
+fn without_counts(segment: &str) -> String {
+    let words: Vec<&str> = segment.trim_end_matches('.').split_whitespace().collect();
+    let start = words
+        .iter()
+        .position(|w| !is_count(w))
+        .unwrap_or(words.len());
+    let end = words
+        .iter()
+        .rposition(|w| !is_count(w))
+        .map_or(start, |i| i + 1);
+    words[start..end].join(" ")
+}
+
+/// 名前そのもの、または件数つきの名前（`12 Likes. Like`）の区分が、操作の名前の表にあるか
+fn has_forbidden_segment(name: &str) -> bool {
+    name.split(". ")
+        .flat_map(|part| part.split(['。', '、', '，']))
+        .any(|segment| FORBIDDEN_BUTTON_NAMES.contains(&without_counts(segment).as_str()))
+}
+
+/// 相手を指す `@` が無くても、相手への操作の動詞を含むか
+fn has_forbidden_verb(name: &str) -> bool {
+    let words: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let words = format!(" {} ", words.join(" "));
+    let rest = LIST_NAMES
+        .iter()
+        .fold(name.to_string(), |rest, list| rest.replace(list, " "));
+    FORBIDDEN_VERB_WORDS
+        .iter()
+        .any(|v| words.contains(&format!(" {v} ")))
+        || FORBIDDEN_VERB_FRAGMENTS.iter().any(|v| rest.contains(v))
+}
+
 fn is_forbidden_button_name(name: &str) -> bool {
     let name = normalize(name);
     FORBIDDEN_ACCOUNT_FRAGMENTS.iter().any(|f| name.contains(f))
-        || FORBIDDEN_BUTTON_NAMES.contains(&name.as_str())
+        || has_forbidden_segment(&name)
+        || has_forbidden_verb(&name)
         || FORBIDDEN_NAME_PREFIXES
             .iter()
             .any(|prefix| name.starts_with(prefix))
@@ -825,7 +994,7 @@ fn is_account_item(c: &Candidate) -> bool {
 /// 1 つの要素についての click の判定
 fn check_element(c: &Candidate) -> Result<(), Forbidden> {
     // 一覧の切り替えのタブ（「いいね」など）は、名前が操作と同じでも押せる
-    let pressable = c.tag == "button" || (is_button_like(c) && c.role != "tab") || is_menu_item(c);
+    let pressable = c.role != "tab" && (c.tag == "button" || is_button_like(c) || is_menu_item(c));
     if is_forbidden_testid(&c.testid) || (pressable && is_forbidden_button_name(&c.name)) {
         return Err(Forbidden::Testid);
     }
@@ -1449,6 +1618,81 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pressables_naming_an_action_without_a_handle_are_blocked() {
+        for name in [
+            "Follow all",
+            "Join",
+            "Leave community",
+            "Subscribe to Premium",
+            "Block all",
+            "Beitreten",
+            "Unirse",
+            "Quitter la communauté",
+            "Participar",
+            "Sair da comunidade",
+            "すべてフォロー",
+            "フォローバック",
+            "コミュニティに参加",
+            "退出する",
+            "가입하기",
+            "加入社群",
+            "退出社区",
+            "全部追蹤",
+            "12 Likes. Like",
+            "3 reposts. Repost",
+            "5 件のいいね。いいねする",
+            "1.2万 いいね、いいね",
+            "1.2K Reply",
+            "Liked",
+            "Reposted",
+            "Bookmarked",
+            "いいねする",
+            "已喜欢",
+            "Sair",
+            "退出",
+            "J’aime",
+        ] {
+            for role in ["button", "switch", "checkbox", "radio", "option"] {
+                assert_eq!(
+                    check_click(&cand("", role, name)),
+                    Err(Forbidden::Testid),
+                    "{role} {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn names_that_only_resemble_an_action_stay_allowed() {
+        for name in [
+            "Posts",
+            "12 Likes",
+            "12 Posts. Media",
+            "More",
+            "Learn more",
+            "Close",
+            "Show more",
+            "Followers",
+            "Blocked accounts",
+            "Passing",
+            "フォロワー",
+            "フォロー中のアカウント",
+            "参加者",
+            "关注者",
+            "跟隨中的帳號",
+        ] {
+            assert_eq!(check_click(&cand("", "button", name)), Ok(()), "{name}");
+        }
+        for name in ["Following", "フォロー中", "Join", "Liked"] {
+            assert_eq!(check_click(&cand("", "tab", name)), Ok(()), "{name}");
+        }
+        // タブの役割を持つ button 要素も、一覧を切り替えるだけ
+        let mut tab = cand("", "tab", "Following");
+        tab.tag = "button".into();
+        assert_eq!(check_click(&tab), Ok(()));
+    }
+
     /// `check_element` の分岐の隙間（アカウント項目の判定と、判定の優先順位）
     mod check_element {
         use super::*;
@@ -1491,12 +1735,6 @@ mod tests {
         fn a_link_naming_an_action_on_a_handle_is_an_account_item() {
             let c = cand("", "link", "Follow @bob");
             assert_eq!(check_click(&c), Err(Forbidden::Testid));
-        }
-
-        #[test]
-        fn a_link_with_a_handle_and_no_verb_outside_a_dialog() {
-            let c = cand("", "link", "Bob @bob");
-            assert_eq!(check_click(&c), Ok(()));
         }
 
         #[test]

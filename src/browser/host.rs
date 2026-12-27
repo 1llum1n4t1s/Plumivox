@@ -25,7 +25,7 @@ use super::cancel::CancelSignal;
 use super::cdp::{CdpClient, DEFAULT_TIMEOUT};
 use super::chrome::find_chrome;
 use super::launcher::{
-    ChromeInstance, ChromeLaunchOptions, LoginChrome, LoginEnd, attach_existing,
+    ChromeInstance, ChromeLaunchOptions, LoginChrome, LoginEnd, attach_existing, attach_instance,
     headless_ua_override_params, launch_login_chrome, launch_or_attach, process_alive,
     profile_in_use, visible_user_agent,
 };
@@ -161,23 +161,12 @@ impl BrowserHost {
     ) -> Result<T> {
         let dir = self.profile_dir(user_name)?;
         let _lock = ProfileLock::acquire(&dir, self.lock_wait_for(purpose), cancel)?;
-        let mut chrome = launch_or_attach(
-            &ChromeLaunchOptions {
-                chrome_path: find_chrome()?,
-                user_data_dir: dir.clone(),
-                headless: true,
-            },
-            cancel,
-        )?;
-        let client = match CdpClient::connect(chrome.browser_ws_url()) {
-            Ok(client) => client,
-            Err(e) => {
-                if chrome.owned_by_tool() {
-                    chrome.close(None);
-                }
-                return Err(e);
-            }
+        let options = ChromeLaunchOptions {
+            chrome_path: find_chrome()?,
+            user_data_dir: dir.clone(),
+            headless: true,
         };
+        let (mut chrome, client) = connect_chrome(launch_or_attach(&options, cancel)?)?;
         let mut op = Operation::default();
         let result = run_operation(&client, cancel, &mut op, f);
         let settled = settle(&dir, &mut chrome, &client, &op);
@@ -211,7 +200,7 @@ impl BrowserHost {
         if !is_own_live_tab(&dir, target_id) {
             return Ok(None);
         }
-        let Some((mut chrome, client)) = attach_running(&dir, cancel)? else {
+        let Some((mut chrome, client)) = attach_running(&dir)? else {
             // Chrome は既に終わっている。残っている記録はすべて古い
             let _ = write_tabs(&dir, &[]);
             return Ok(None);
@@ -278,7 +267,7 @@ impl BrowserHost {
         let dir = self.profile_dir(user_name)?;
         let lock = ProfileLock::acquire(&dir, self.lock_wait_for(Purpose::Post), cancel)?;
         let chrome_path = find_chrome()?;
-        if let Some((mut chrome, client)) = attach_running(&dir, cancel)? {
+        if let Some((mut chrome, client)) = attach_running(&dir)? {
             let headless = visible_user_agent(&client, cancel);
             if !matches!(headless, Ok(Some(_))) {
                 client.close();
@@ -382,7 +371,7 @@ fn close_tabs_in(
     cancel: &CancelSignal,
 ) -> Result<()> {
     let _lock = ProfileLock::acquire(dir, lock_wait, cancel)?;
-    let Some((mut chrome, client)) = attach_running(dir, cancel)? else {
+    let Some((mut chrome, client)) = attach_running(dir)? else {
         let _ = write_tabs(dir, &[]);
         return Ok(());
     };
@@ -413,12 +402,8 @@ fn close_tabs_in(
     outcome
 }
 
-/// 起動または接続して、CDP に繋ぐ。繋げなければ、自分が起動した Chrome は閉じる
-fn connect_chrome(
-    options: &ChromeLaunchOptions,
-    cancel: &CancelSignal,
-) -> Result<(ChromeInstance, Arc<CdpClient>)> {
-    let mut chrome = launch_or_attach(options, cancel)?;
+/// 起動または接続した Chrome の CDP に繋ぐ。繋げなければ、自分が起動した Chrome は閉じる
+fn connect_chrome(mut chrome: ChromeInstance) -> Result<(ChromeInstance, Arc<CdpClient>)> {
     match CdpClient::connect(chrome.browser_ws_url()) {
         Ok(client) => Ok((chrome, client)),
         Err(e) => {
@@ -550,20 +535,17 @@ fn run_existing<T>(
     Ok(Some(value))
 }
 
-/// 起動済みの Chrome に接続する（起動はしない）。動いていなければ `None`
-fn attach_running(
-    dir: &Path,
-    cancel: &CancelSignal,
-) -> Result<Option<(ChromeInstance, Arc<CdpClient>)>> {
-    if attach_existing(dir).is_none() {
+/// 起動済みの Chrome に接続する（起動はしない）。動いていなければ `None`。
+/// 繋げないときは、まだ動いていれば失敗にする（呼び出し側はタブの記録を消さない）
+fn attach_running(dir: &Path) -> Result<Option<(ChromeInstance, Arc<CdpClient>)>> {
+    let Some(chrome) = attach_instance(dir) else {
         return Ok(None);
-    }
-    let options = ChromeLaunchOptions {
-        chrome_path: find_chrome()?,
-        user_data_dir: dir.to_path_buf(),
-        headless: true,
     };
-    connect_chrome(&options, cancel).map(Some)
+    match connect_chrome(chrome) {
+        Ok(connected) => Ok(Some(connected)),
+        Err(e) if attach_existing(dir).is_some() => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// `sessions.json` に、このプロセスが残した期限内のタブとして記録されているか

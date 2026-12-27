@@ -110,6 +110,8 @@ pub fn run(h: &Arc<Harness>) {
 
 /// 遅れて届く・描画される画面と、時間の上限
 fn delayed_screens(h: &Arc<Harness>) {
+    stopping_points(h);
+    first_pages(h);
     case!(h, "get_tweets keeps what it read when the time runs out", {
         // (場面, 取れる数)。応答が無い・別の投稿の応答だけ・読み込みが終わらない（応答は無い・届く）・
         // レート制限の確認が返らない
@@ -404,6 +406,138 @@ fn delayed_screens(h: &Arc<Harness>) {
                 ids_are(&v, &ALL)?;
             }
             close(&mut c).await?;
+        }
+    );
+}
+
+/// 応答が止まった所が、末尾か時間切れか
+fn stopping_points(h: &Arc<Harness>) {
+    case!(h, "Posts with a Bottom cursor are not taken for the end", {
+        for (scene, shown, stopped) in [
+            ("read-tail-more", ALL.len(), "end"),
+            ("read-tail-stuck", 3, "timeout"),
+        ] {
+            let env = one_account(h, scene)?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            for (tool, args) in all_tools() {
+                if tool == "get_tweets" {
+                    continue;
+                }
+                let v = call_ok(&c, tool, args).await?;
+                ids_are(&v, &ALL[..shown]).with_context(|| format!("{scene} {tool}"))?;
+                ensure!(
+                    v["coverage"]["stoppedBy"] == stopped
+                        && v["nextCursor"].is_string() == (stopped == "timeout"),
+                    "{scene}: Unexpected stop for {tool}: {v}"
+                );
+            }
+            close(&mut c).await?;
+        }
+        // 続きで返す投稿が無くても、空のページで末尾が確かなら end
+        let env = one_account(h, "read-tail-empty")?;
+        let mut c = env.spawn(&Opts::default()).await?;
+        let first = call_ok(&c, "get_my_posts", json!({"limit": 6})).await?;
+        ids_are(&first, &ALL)?;
+        let args = json!({"cursor": first["nextCursor"]});
+        let v = call_ok(&c, "get_my_posts", args).await?;
+        ids_are(&v, &[])?;
+        ensure!(
+            v["coverage"]["stoppedBy"] == "end" && v["hasNextPage"] == false,
+            "The confirmed end was a dead end: {v}"
+        );
+        close(&mut c).await?;
+    });
+}
+
+/// 最初に届いた応答が、最初のページかどうか
+fn first_pages(h: &Arc<Harness>) {
+    case!(h, "The posts on screen tell the first page", {
+        for (scene, source, expected) in [
+            (
+                "read-relay,read-first-lost,read-first-post,read-first-overlap",
+                "dom",
+                &["900", "899"][..],
+            ),
+            ("read-post-ad", "network", &["900", "899", "898"][..]),
+            ("read-post-repost", "network", &["900", "899", "898"][..]),
+            // 固定投稿は、応答では一覧の後ろにある
+            ("read-post-pinned", "network", &["850", "900", "899"][..]),
+            // 先頭の投稿が窓の外でも、描画されている一覧の先頭で比べる
+            (
+                "read-post-ad,read-top-hidden",
+                "network",
+                &["900", "899", "898"][..],
+            ),
+            (
+                "read-relay,read-first-lost,read-first-post,read-first-overlap,read-top-hidden",
+                "dom",
+                &[][..],
+            ),
+            // 画面の先頭と同じ投稿が、続きのページにもある
+            (
+                "read-relay,read-first-lost,read-first-post,read-first-repost",
+                "dom",
+                &["777", "899"][..],
+            ),
+            // 空の続きのページは、末尾の 0 件ではない
+            (
+                "read-relay,read-first-lost,read-first-post,read-first-empty",
+                "dom",
+                &["900", "899"][..],
+            ),
+        ] {
+            let env = one_account(h, scene)?;
+            let mut c = env.spawn(&Opts::default()).await?;
+            let v = call_ok(&c, "get_my_posts", json!({})).await?;
+            ids_are(&v, expected).context(scene)?;
+            ensure!(
+                v["coverage"]["source"] == source
+                    && (source == "network" || v["coverage"]["reachedEnd"] == false),
+                "{scene}: {v}"
+            );
+            close(&mut c).await?;
+        }
+    });
+    case!(h, "A selected Following tab falls back to the screen", {
+        let env = one_account(h, "read-relay,following-selected,read-home-unread,read-dom")?;
+        let mut c = env.spawn(&Opts::default()).await?;
+        let v = call_ok(&c, "get_following_feed", json!({})).await?;
+        ids_are(&v, &["700"])?;
+        ensure!(v["coverage"]["source"] == "dom", "{v}");
+        close(&mut c).await?;
+    });
+    case!(
+        h,
+        "A continuation page after the Following switch is not the first",
+        {
+            for (scene, source, shown) in [
+                ("following-next-first", "network", 3),
+                ("following-next-only", "dom", 0),
+                ("following-next-last", "network", 3),
+                ("following-next-first,following-next-post", "dom", 2),
+                // 切り替える前の画面で広告だった 900 も、切り替えた後は落とさない
+                (
+                    "following-next-first,following-next-post,following-next-late",
+                    "dom",
+                    2,
+                ),
+                ("following-next-post", "network", ALL.len()),
+            ] {
+                let env = one_account(h, scene)?;
+                let mut c = env.spawn(&Opts::default()).await?;
+                let v = call_ok(&c, "get_following_feed", json!({})).await?;
+                ids_are(&v, &ALL[..shown]).context(scene)?;
+                // 飛ばした続きが今の一覧のものなら間が抜けるので、最初のページで止めて続きの cursor を返す
+                ensure!(
+                    v["coverage"]["source"] == source
+                        && v["coverage"]["reachedEnd"] == (shown == ALL.len())
+                        && (shown == ALL.len()
+                            || v["coverage"]["stoppedBy"] == "timeout"
+                                && v["nextCursor"].is_string() == (shown > 0)),
+                    "{scene}: {v}"
+                );
+                close(&mut c).await?;
+            }
         }
     );
 }

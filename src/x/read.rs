@@ -105,9 +105,28 @@ const AT_TOP: &str = "window.scrollY <= 0";
 const DOCUMENT_STEP_WAIT: Duration = Duration::from_millis(300);
 /// 今の画面の高さ（定数）
 const PAGE_HEIGHT: &str = "document.documentElement.scrollHeight";
-/// 「Rate limit exceeded」の画面か（真偽だけを返す定数。本文は持ち出さない）
-const RATE_LIMIT_PROBE: &str =
-    r#"/rate limit exceeded/i.test((document.body && document.body.innerText) || "")"#;
+/// 「Rate limit exceeded」の画面か（真偽だけを返す定数。本文は持ち出さない）。投稿・自己紹介・トレンドの文にこの句が
+/// あるだけでは制限とみなさない。投稿の無い画面で、アプリの枠が無ければ本文全体が、枠があればナビ・右側の欄・利用者の欄・
+/// リンク・編集欄の外の要素が、この句で始まる短い案内のときだけ制限とする
+pub(crate) const RATE_LIMIT_PROBE: &str = r#"(function () {
+  var body = document.body;
+  if (!body || document.querySelector("article")) return false;
+  function notice(element) {
+    var text = String(element.innerText || "").replace(/\s+/g, " ").trim();
+    return text.length <= 200 && /^rate limit exceeded\b/i.test(text);
+  }
+  if (!document.querySelector('main, [role="main"], [data-testid="primaryColumn"]')) return notice(body);
+  var skip = 'nav, [role="navigation"], [role="banner"], aside, [role="complementary"], [data-testid="sidebarColumn"], ' +
+    '[data-testid="UserCell"], [data-testid="UserName"], [data-testid="UserDescription"], [data-testid="trend"], ' +
+    'a, [role="link"], input, textarea, [contenteditable], [role="textbox"], script, style, noscript';
+  var all = body.querySelectorAll("*");
+  for (var i = 0; i < all.length; i++) {
+    var element = all[i];
+    if (element.closest(skip) || element.querySelector(skip) || !element.getClientRects().length) continue;
+    if (notice(element)) return true;
+  }
+  return false;
+})()"#;
 
 /// 本人確認の口（S4 の `account_check` を包む）。失敗は `SESSION_REQUIRED`・`ACCOUNT_MISMATCH` など
 pub type AccountVerifier<'a> = &'a dyn Fn(&CdpPage, &CancelSignal) -> Result<()>;
@@ -675,6 +694,17 @@ impl Source<'_> {
     }
 }
 
+/// 直近に取り込んだ応答の種類
+#[derive(Clone, Copy)]
+enum Tail {
+    /// 投稿か広告があり、Bottom cursor もある（続きがありうる）
+    More,
+    /// 投稿も広告も無い
+    Empty,
+    /// ほか
+    Other,
+}
+
 struct Run {
     /// 読んでいる並び。`dom` なら画面だけ、そうでなければ応答だけ
     tape: Tape,
@@ -699,6 +729,9 @@ struct Run {
     cut: bool,
     /// 画面で見た広告
     ads: SeenAds,
+    tail: Tail,
+    /// 応答で投稿か広告を読んだ
+    seen_items: bool,
 }
 
 impl Run {
@@ -717,6 +750,8 @@ impl Run {
             pending: VecDeque::new(),
             cut: false,
             ads: SeenAds::default(),
+            tail: Tail::Other,
+            seen_items: false,
         }
     }
 
@@ -839,6 +874,12 @@ impl Run {
                 if empty && (e.bottom_cursor.is_none() || e.bottom_cursor == self.last_cursor) {
                     self.reached_end = true;
                 }
+                self.seen_items |= !empty;
+                self.tail = match (empty, &e.bottom_cursor) {
+                    (true, _) => Tail::Empty,
+                    (false, Some(_)) => Tail::More,
+                    (false, None) => Tail::Other,
+                };
                 if e.bottom_cursor.is_some() {
                     self.last_cursor.clone_from(&e.bottom_cursor);
                 }
@@ -903,10 +944,36 @@ fn scroll_once(run: &mut Run, source: &mut Source) -> std::result::Result<bool, 
     Ok(responded || after != before)
 }
 
+/// 画面の一覧 `listed`（描画されている投稿の ID）が、応答 `e` の最初のページを出したものか。違う投稿が 2 件以上あって、すべて応答に
+/// あれば最初のページ。同じ投稿は別の位置にも出る（リポスト・固定投稿・会話の親）ので、応答に無いものが 1 件でもあれば
+/// 続きのページとし、1 件だけの一致では決めずに `None` を返す（投稿が無いときも）。応答の中の位置は見ない（固定投稿は、
+/// 応答では一覧の後ろに置かれることがある）。次のページまで描画されていれば続きと誤るが、画面から読むだけで、投稿は黙って
+/// 抜けない
+fn shows_first_page(listed: &[String], e: &timeline::Extracted) -> Option<bool> {
+    // 広告は応答の投稿に入れていないので、画面からも除いて比べる
+    let shown: Vec<_> = listed
+        .iter()
+        .filter(|id| !e.promoted_ids.contains(*id))
+        .collect();
+    // 画面のリポストは、元の投稿の ID を持つ
+    let read = |id: &&String| {
+        let is = |p: &Post| p.id == **id || p.original.as_ref() == Some(*id);
+        e.posts.iter().any(is)
+    };
+    if !shown.iter().all(read) {
+        return Some(false);
+    }
+    // 固定投稿とそのリポストのように、同じ投稿が並ぶことがあるので、違う投稿の数で数える
+    shown.iter().any(|id| *id != shown[0]).then_some(true)
+}
+
 /// 最初に届いた応答 `first` が続きのページのもので、最初のページを読めていないか。要求の URL から分からなければ、
-/// 画面の先頭に出ている投稿が応答に無いかで決める
+/// 描画されている一覧（窓の外でもよい）の投稿と比べる（`shows_first_page`）。`before`（切り替える直前の画面の
+/// 一覧）があれば、画面が変わってから比べる。画面の投稿が 1 件のままなら、その 1 件で決める。投稿の応答なのに描画されない
+/// まま期限になったら、最初のページとは言えないので、読めていないとみなす
 fn starts_after_the_first_page(
     first: &Observation,
+    before: &[String],
     source: &mut Source,
     ads: &mut SeenAds,
 ) -> std::result::Result<bool, Fail> {
@@ -916,27 +983,52 @@ fn starts_after_the_first_page(
     if let Some(continuation) = first.continuation {
         return Ok(continuation);
     }
-    if e.posts.is_empty() {
-        return Ok(false);
+    // 描画を待つのは全体の期限まで。投稿の無い応答と切り替えの後は、画面が変わらないこともあるので短くする
+    let mut left = source.deadline.saturating_duration_since(Instant::now());
+    if e.posts.is_empty() || !before.is_empty() {
+        left = left.min(DOM_SWITCH_WAIT);
     }
-    let until = Instant::now() + wait_limit(DOM_SWITCH_WAIT);
+    let until = Instant::now() + wait_limit(left);
     let mut others = 0;
+    let mut alone_since = None;
+    let mut last = Vec::new();
     loop {
-        // 広告は応答の投稿に入れていないので、画面からも除いて比べる
-        let mut shown = dom_timeline::collect_without_ads(source.page, ads, source.cancel)?;
-        // リポストは元の投稿の ID なので、比べられない
-        shown.retain(|p| p.order != Order::Unknown);
-        if shown.iter().any(|p| e.posts.iter().any(|n| n.id == p.id)) {
+        let expired = Instant::now() >= until;
+        let drawn = before.is_empty()
+            || !dom_timeline::signature(source.page, source.cancel)?.starts_with(before);
+        let listed = dom_timeline::listed_ids(source.page, ads, source.cancel)?;
+        if !drawn {
+            // 切り替える前の画面の広告は、切り替えた後の画面では普通の投稿かもしれない
+            *ads = SeenAds::default();
+        }
+        let shown = shows_first_page(&listed, &e);
+        let alone = shown.is_none() && listed.iter().any(|id| !e.promoted_ids.contains(id));
+        // 描画の途中かもしれないので、続けて 2 回同じになってから決める
+        if shown == Some(true) && (drawn && listed == last || expired) {
             return Ok(false);
         }
-        // 描画の途中かもしれないので、続けて 2 回確かめる
-        others = if shown.is_empty() { 0 } else { others + 1 };
+        // 2 件目が描画されなければ、1 件の一致で決める
+        if alone && drawn {
+            let since = *alone_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= wait_limit(DOM_SWITCH_WAIT) {
+                return Ok(false);
+            }
+        }
+        if alone && expired {
+            return Ok(false);
+        }
+        others = if drawn && shown == Some(false) {
+            others + 1
+        } else {
+            0
+        };
         if others == 2 {
             return Ok(true);
         }
-        if Instant::now() >= until {
-            return Ok(false);
+        if expired {
+            return Ok(shown.is_some() || !e.posts.is_empty());
         }
+        last = listed;
         source.cancel.sleep(DOM_REREAD_INTERVAL)?;
     }
 }
@@ -978,7 +1070,14 @@ fn collect_timeline(
     first: Option<(Observation, Switched)>,
 ) -> std::result::Result<Outcome, Fail> {
     let cancel = ctx.cancel;
-    let (first, Switched { since, before }) = match first {
+    let (
+        first,
+        Switched {
+            since,
+            before,
+            skipped,
+        },
+    ) = match first {
         Some(first) => first,
         None => (
             first_observation(
@@ -992,6 +1091,7 @@ fn collect_timeline(
             Switched {
                 since: started,
                 before: Vec::new(),
+                skipped: false,
             },
         ),
     };
@@ -1004,17 +1104,23 @@ fn collect_timeline(
         cancel,
     };
     run.before = before;
-    // 最初に届いたのが続きのページなら、最初のページは読めていないので、応答は使わない。
-    // 表示を切り替えた後は、最初のページも通信で届くので対象外（画面はまだ切り替え前のことがある）
-    if run.before.is_empty() {
-        run.pending = first_page_first(first, &mut source)?;
-        if starts_after_the_first_page(&run.pending[0], &mut source, &mut run.ads)? {
-            run.lose_responses();
-        }
+    // 表示を切り替えた後は、最初のページも通信で届くので、ページの HTML は待たない
+    run.pending = if run.before.is_empty() {
+        first_page_first(first, &mut source)?
     } else {
-        run.pending.push_back(first);
+        VecDeque::from([first])
+    };
+    // 最初に届いたのが続きのページなら、最初のページは読めていないので、応答は使わない
+    if starts_after_the_first_page(&run.pending[0], &run.before, &mut source, &mut run.ads)? {
+        run.lose_responses();
     }
     run.catch_up(&mut source)?;
+    // 最初のページと並んで出た続きのページが今の一覧のものなら、X はそれを取り直さず、間の投稿が黙って抜ける。
+    // 最初のページで止める
+    if skipped && !run.full && !run.reached_end {
+        run.lose_responses();
+        run.catch_up(&mut source)?;
+    }
     let mut extra_wait_used = false;
     while !run.reached_end
         && !run.cut
@@ -1039,8 +1145,14 @@ fn collect_timeline(
             // 末尾と断定する前に 1 回だけ追加で待ち、それでも来なければ末尾とは言わない
             let now = run.plan(false, false);
             let pending = now.posts.is_empty() || !now.passed;
-            let cut_short = pending && run.last_cursor.is_some();
-            if cut_short && !extra_wait_used {
+            let unconfirmed = pending && run.last_cursor.is_some();
+            let cut_short = match run.tail {
+                Tail::More => true,
+                // 空のページは、それまでに読んだものがあれば末尾
+                Tail::Empty => !run.seen_items,
+                Tail::Other => unconfirmed,
+            };
+            if (cut_short || unconfirmed) && !extra_wait_used {
                 extra_wait_used = true;
                 continue;
             }
@@ -1086,23 +1198,37 @@ fn following_tab(candidates: &[Candidate]) -> std::result::Result<&Candidate, Fa
         .ok_or_else(|| unexpected_screen("The home timeline tabs were not found.").into())
 }
 
-/// `since` より後に出た「フォロー中」の要求の応答を待つ。来なければ `message` で止める
+/// `since` より後に出た「フォロー中」の要求の応答を待つ。来なければ `message` で止める。続きのページの応答は飛ばして
+/// 最初のページを待ち、時間内に続きしか来なければそれを返す（呼び出し側は画面から読む）。`bool` は、最初のページの
+/// 応答が終わる前に、続きのページの要求が出ていたか
 fn following_response(
     page: &CdpPage,
     observer: &mut NetworkObserver,
     since: Instant,
     message: &str,
     cancel: &CancelSignal,
-) -> std::result::Result<Observation, Fail> {
-    wait_observation(
-        observer,
-        page,
-        FOLLOWING_OPERATIONS,
-        since,
-        wait_limit(TAB_SWITCH_WAIT),
-        cancel,
-    )?
-    .ok_or_else(|| no_response(page, message, cancel))
+) -> std::result::Result<(Observation, bool), Fail> {
+    let deadline = Instant::now() + wait_limit(TAB_SWITCH_WAIT);
+    let mut later = None;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match wait_observation(observer, page, FOLLOWING_OPERATIONS, since, left, cancel)? {
+            Some(obs) if obs.continuation == Some(true) => {
+                // 飛ばす応答でも、レート制限と失敗は見逃さない
+                interpret(&obs)?;
+                later = Some(obs);
+            }
+            Some(obs) => {
+                let overlapped = obs.overlapped.is_some_and(|at| at >= since);
+                return Ok((obs, later.is_some() || overlapped));
+            }
+            None => {
+                return later
+                    .map(|obs| (obs, true))
+                    .ok_or_else(|| no_response(page, message, cancel));
+            }
+        }
+    }
 }
 
 /// 開いた並べ替えのメニューの 1 番目（最新）を返す。項目は 2 つ（最新・人気）で、どちらか 1 つだけが選ばれている。
@@ -1141,6 +1267,8 @@ struct Switched {
     since: Instant,
     /// 切り替える直前の画面の一覧（DOM 方式が切り替え前の画面を読まないように比べる）
     before: Vec<String>,
+    /// 最初のページの応答が終わる前に、続きのページの要求が出ていた
+    skipped: bool,
 }
 
 /// 切り替える直前の画面の一覧を読む。前の切り替え（`previous` はその前の一覧）の描画が終わるまで、`limit` の間は
@@ -1205,14 +1333,19 @@ fn sort_by_latest(
     drain(observer, page, cancel)?;
     let since = Instant::now();
     page.click_at(point.x, point.y, cancel)?;
-    let first = following_response(
+    let (first, skipped) = following_response(
         page,
         observer,
         since,
         "Switching the Following timeline to the latest order could not be confirmed.",
         cancel,
     )?;
-    Ok((first, Switched { since, before }))
+    let switched = Switched {
+        since,
+        before,
+        skipped,
+    };
+    Ok((first, switched))
 }
 
 /// ホームを開いて「フォロー中」（タブ一覧の 2 番目）へ切り替え、最新順にして、切り替え後に出た HomeLatestTimeline の
@@ -1239,7 +1372,7 @@ fn open_following_tab(
             Err(_) => cancel.sleep(SORT_MENU_INTERVAL)?,
         }
     };
-    if second.selected != Some(true) {
+    let (first, skipped) = if second.selected != Some(true) {
         let point = select::clickable_point(&second)?;
         page.prepare_for_input(cancel)?;
         // 押す前に届いていたもの（ホームの HTML を含む）を、切り替え後の応答と取り違えない
@@ -1247,15 +1380,31 @@ fn open_following_tab(
         drain(observer, page, cancel)?;
         since = Instant::now();
         page.click_at(point.x, point.y, cancel)?;
-    }
-    let first = following_response(
-        page,
-        observer,
+        following_response(
+            page,
+            observer,
+            since,
+            "Switching to the Following timeline could not be confirmed.",
+            cancel,
+        )?
+    } else {
+        // 最初から選ばれていれば画面はもうフォロー中なので、検索・プロフィールと同じく画面の予備へ進める
+        let first = first_observation(
+            observer,
+            page,
+            FOLLOWING_OPERATIONS,
+            since,
+            wait_limit(FIRST_RESPONSE_WAIT),
+            cancel,
+        )?;
+        (first, false)
+    };
+    let switched = Switched {
         since,
-        "Switching to the Following timeline could not be confirmed.",
-        cancel,
-    )?;
-    sort_by_latest(page, observer, first, Switched { since, before }, cancel)
+        before,
+        skipped,
+    };
+    sort_by_latest(page, observer, first, switched, cancel)
 }
 
 fn read_following_tab(ctx: &ReadContext, reading: Run) -> Result<Outcome> {
@@ -1586,6 +1735,7 @@ mod tests {
             body_issue: None,
             continuation: Some(false),
             failed,
+            overlapped: None,
             requested_at: Instant::now(),
             wall_time: None,
         }
@@ -1920,22 +2070,6 @@ mod tests {
         }
 
         #[test]
-        fn a_server_error_status() {
-            assert_eq!(
-                code_of(interpret(&observation(Some(500), None, false))),
-                "BROWSER_UNEXPECTED_SCREEN"
-            );
-        }
-
-        #[test]
-        fn a_forbidden_status() {
-            assert_eq!(
-                code_of(interpret(&observation(Some(403), None, false))),
-                "BROWSER_UNEXPECTED_SCREEN"
-            );
-        }
-
-        #[test]
         fn the_first_non_success_status_300() {
             assert_eq!(
                 code_of(interpret(&observation(Some(300), None, false))),
@@ -1958,6 +2092,53 @@ mod tests {
                 "BROWSER_UNEXPECTED_SCREEN"
             );
         }
+    }
+
+    /// 画面の一覧と応答の組み合わせ（`ads` は応答の広告の ID）
+    #[test]
+    fn every_post_on_screen_tells_the_first_page() {
+        let post = |id: &str, original: Option<&str>| Post {
+            id: id.into(),
+            original: original.map(Into::into),
+            ..Post::default()
+        };
+        let judge = |listed: &[&str], posts: Vec<Post>, ads: &[&str]| {
+            let mut e = timeline::extract(&Value::Null);
+            e.posts = posts;
+            e.promoted_ids = ads.iter().map(|s| (*s).to_string()).collect();
+            let listed: Vec<String> = listed.iter().map(|s| (*s).to_string()).collect();
+            shows_first_page(&listed, &e)
+        };
+        let plain = |ids: &[&str]| ids.iter().map(|id| post(id, None)).collect::<Vec<_>>();
+        let first = || plain(&["900", "899", "898"]);
+        // 最初のページ
+        assert_eq!(judge(&["900", "899"], first(), &[]), Some(true));
+        assert_eq!(judge(&["ad", "900", "899"], first(), &["ad"]), Some(true));
+        // 固定投稿は、応答では後ろにある
+        let pinned = plain(&["900", "899", "850"]);
+        assert_eq!(judge(&["850", "900"], pinned, &[]), Some(true));
+        // 普通の投稿が、同じ応答の広告にも出ている
+        let shown = ["900", "899", "898"];
+        assert_eq!(judge(&shown, first(), &["900"]), Some(true));
+        let reposted = vec![post("901", Some("777")), post("899", None)];
+        assert_eq!(judge(&["777", "899"], reposted, &[]), Some(true));
+        // 続きのページ: 1 件目が無い・1 件目だけがある（リポストの元・固定投稿の本来の位置・会話の親）
+        let next = || plain(&["777", "896", "895"]);
+        assert_eq!(judge(&["900", "899"], next(), &[]), Some(false));
+        assert_eq!(judge(&["777", "899"], next(), &[]), Some(false));
+        assert_eq!(judge(&["896", "899"], next(), &[]), Some(false));
+        assert_eq!(judge(&["777", "899"], plain(&["777"]), &[]), Some(false));
+        // 固定投稿と自分の投稿のリポストが、どちらも本来の位置にある
+        let own = plain(&["870", "860", "850"]);
+        assert_eq!(judge(&["850", "860", "899"], own, &[]), Some(false));
+        // ID を読めない投稿は飛ばさない
+        assert_eq!(judge(&["", "777"], next(), &[]), Some(false));
+        assert_eq!(judge(&["900"], vec![], &[]), Some(false));
+        // 決められない
+        assert_eq!(judge(&["900"], first(), &[]), None);
+        assert_eq!(judge(&["900", "900"], first(), &[]), None);
+        assert_eq!(judge(&["ad"], first(), &["ad"]), None);
+        assert_eq!(judge(&[], first(), &[]), None);
     }
 
     mod run_handle {

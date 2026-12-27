@@ -10,7 +10,7 @@
 //! 記録そのもの（`show` の出力）は人向けの辞書を通さない。
 use crate::{
     error::Result,
-    locale::{tr, tr_with},
+    locale::{current_command, tr, tr_with},
     storage::{self, date_text},
 };
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -280,6 +280,7 @@ fn cmd_on(root: &Path, days: u64, now: DateTime<Utc>, out: &mut dyn Write) -> Re
             ("days", &days.to_string()),
             ("until", &date_text(until)),
             ("path", &dir.join(LOG_FILE).display().to_string()),
+            ("executable", &current_command()),
         ],
     );
     let _ = writeln!(out, "{text}");
@@ -291,7 +292,11 @@ fn cmd_off(root: &Path, now: DateTime<Utc>, out: &mut dyn Write) -> Result<()> {
         let until = now.timestamp().max(1) as u64;
         write_setting(&dir, until, until - 1)?;
     }
-    let _ = writeln!(out, "{}", tr("cli.rejection_log.off"));
+    let text = tr_with(
+        "cli.rejection_log.off",
+        &[("executable", &current_command())],
+    );
+    let _ = writeln!(out, "{text}");
     Ok(())
 }
 

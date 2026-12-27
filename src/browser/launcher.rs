@@ -321,14 +321,8 @@ pub fn launch_or_attach(
 
     let settle_deadline = Instant::now() + PROFILE_SETTLE_WAIT;
     loop {
-        if let Some((port, ws)) = attach_existing(&options.user_data_dir) {
-            return Ok(ChromeInstance {
-                process: None,
-                browser_ws_url: ws,
-                port,
-                user_data_dir: options.user_data_dir.clone(),
-                closed: false,
-            });
+        if let Some(chrome) = attach_instance(&options.user_data_dir) {
+            return Ok(chrome);
         }
         if !profile_in_use(&options.user_data_dir) {
             break;
@@ -384,6 +378,18 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub fn attach_existing(user_data_dir: &Path) -> Option<(u16, String)> {
     let (port, ws_path) = try_read_port_file(&user_data_dir.join("DevToolsActivePort"))?;
     probe(port, &ws_path).map(|ws| (port, ws))
+}
+
+/// 既にデバッグポート付きで開いている Chrome があれば、起動せずに接続先を返す
+pub fn attach_instance(user_data_dir: &Path) -> Option<ChromeInstance> {
+    let (port, browser_ws_url) = attach_existing(user_data_dir)?;
+    Some(ChromeInstance {
+        process: None,
+        browser_ws_url,
+        port,
+        user_data_dir: user_data_dir.to_path_buf(),
+        closed: false,
+    })
 }
 
 /// DevToolsActivePort（1 行目: ポート、2 行目: ws パス）を読む

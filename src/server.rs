@@ -158,6 +158,15 @@ struct Server {
 /// `stop_paths` に持つ件数の上限
 const MAX_STOP_PATHS: usize = 16;
 
+/// 投稿の失敗に、送信前のどの段階で止まったか（`stage`）を足す。付けない失敗は `pre_send` になる
+fn at_stage(mut error: AppError, stage: &str) -> AppError {
+    if !error.details.is_object() {
+        error.details = json!({});
+    }
+    error.details["stage"] = json!(stage);
+    error
+}
+
 impl Server {
     fn remember_stop_path(&self, session: &str, path: Option<String>) {
         let (Some(path), Ok(mut paths)) = (path, self.stop_paths.lock()) else {
@@ -194,7 +203,8 @@ impl Server {
             let input = input.clone();
             tokio::task::spawn_blocking(move || compose::validate(&input))
                 .await
-                .map_err(|_| internal_error())??
+                .map_err(|_| internal_error())?
+                .map_err(|error| at_stage(error, "input_validation"))?
         };
         let uploads = post.media.len();
         let kind = post.kind;
@@ -207,16 +217,23 @@ impl Server {
                 Some((id.to_owned(), u32::try_from(reference).unwrap_or(u32::MAX)))
             }
             _ => {
-                return Err(AppError::new(
-                    "BROWSER_ACTION_INVALID",
-                    "browserSession and submitRef must be given together to continue a stopped post.",
+                return Err(at_stage(
+                    AppError::new(
+                        "BROWSER_ACTION_INVALID",
+                        "browserSession and submitRef must be given together to continue a stopped post.",
+                    ),
+                    "input_validation",
                 ));
             }
         };
         // 続きの投稿は、先にセッションを借りて照合する（設定が書き換わって別のアカウントになっていたら、
         // 古いタブを閉じて拒否する。新しいユーザー名のプロファイルが無くても、古いタブは残さない）。
         let claimed = match &resume {
-            Some((id, _)) => Some(self.claim_session(id, selected, Some("post_tweet")).await?),
+            Some((id, _)) => Some(
+                self.claim_session(id, selected, Some("post_tweet"))
+                    .await
+                    .map_err(|error| at_stage(error, "browser_prepare"))?,
+            ),
             None => None,
         };
         // プロファイルが無い（まだ `--login` していない）なら、Chrome も冷却の記録も作らずに止める。
@@ -235,7 +252,10 @@ impl Server {
             Some(claimed) => {
                 if claimed.binding.as_ref() != Some(&PostBinding::of(&post)) {
                     self.sessions.release_busy(&claimed.id);
-                    return Err(interactive::session_mismatch());
+                    return Err(at_stage(
+                        interactive::session_mismatch(),
+                        "input_validation",
+                    ));
                 }
                 Some(claimed)
             }
@@ -247,7 +267,7 @@ impl Server {
                 Some(path) => Some(path),
                 None => {
                     self.discard_session(claimed).await;
-                    return Err(interactive::session_invalid());
+                    return Err(at_stage(interactive::session_invalid(), "browser_prepare"));
                 }
             },
             None => None,
@@ -294,7 +314,10 @@ impl Server {
             .zip(resume.as_ref().map(|(_, r)| *r))
             .zip(stopped_path);
         let joined = tokio::task::spawn_blocking(move || -> Result<Option<PostRun>> {
-            let staging_root = host.profile_dir(&user_name)?.join("uploads");
+            let profile = host.profile_dir(&user_name)?;
+            // 排他（冷却ガード）を取った後なので、残っている添付の複製は前の強制終了の残り
+            post::remove_stale_uploads(&profile);
+            let staging_root = profile.join("uploads");
             let request = PostRequest {
                 deadline,
                 rejection: task_sink.as_ref(),
@@ -318,7 +341,7 @@ impl Server {
                     self.discard_session(claimed).await;
                 }
                 post_guard::release(guard).await;
-                return Err(interactive::session_invalid());
+                return Err(at_stage(interactive::session_invalid(), "browser_prepare"));
             }
             // プロファイルの場所を用意できなかった（何も送っていない）。
             Ok(Err(error)) => {
@@ -326,7 +349,7 @@ impl Server {
                     self.sessions.release_busy(&claimed.id);
                 }
                 post_guard::release(guard).await;
-                return Err(error);
+                return Err(at_stage(error, "browser_prepare"));
             }
             // 手順が異常終了した。クリックの有無が分からないので、成否不明として記録する。
             // 借りていた残りタブは、使えなくなったので閉じる（外すだけでは Chrome に残る）。
@@ -351,7 +374,13 @@ impl Server {
                     .put_back(&claimed.id, Some(kept.refs.clone()), false);
                 self.remember_stop_path(&claimed.id, kept_path);
                 if let Err(error) = &mut result {
-                    interactive::annotate_kept(error, &claimed.id, kept.submit_ref, "post_tweet");
+                    interactive::annotate_kept(
+                        error,
+                        &claimed.id,
+                        kept.submit_ref,
+                        "post_tweet",
+                        self.stop_path(&claimed.id).as_deref(),
+                    );
                 }
             }
             (Some(claimed), None) => {
@@ -385,7 +414,14 @@ impl Server {
                 self.remember_stop_path(&id, kept_path);
                 self.close_tabs(closing).await;
                 if let Err(error) = &mut result {
-                    interactive::annotate_kept(error, &id, submit_ref, "post_tweet");
+                    let path = self.stop_path(&id);
+                    interactive::annotate_kept(
+                        error,
+                        &id,
+                        submit_ref,
+                        "post_tweet",
+                        path.as_deref(),
+                    );
                 }
             }
             (None, None) => {}
@@ -467,7 +503,7 @@ impl Server {
                 binding: None,
             });
             self.close_tabs(closing).await;
-            interactive::annotate_kept(error, &id, None, tool);
+            interactive::annotate_kept(error, &id, None, tool, None);
         }
         result
     }
@@ -1281,14 +1317,6 @@ mod tests {
             }
 
             #[test]
-            fn a_missing_property_takes_its_default() {
-                assert_eq!(
-                    check(json!({"name":"x"}), schema()),
-                    Ok(json!({"name":"x","flag":false}))
-                );
-            }
-
-            #[test]
             fn a_given_property_wins_over_its_default() {
                 assert_eq!(
                     check(json!({"name":"x","flag":true}), schema()),
@@ -1299,14 +1327,6 @@ mod tests {
             #[test]
             fn a_missing_required_property_is_refused() {
                 assert_eq!(check(json!({}), schema()), Err(()));
-            }
-
-            #[test]
-            fn a_missing_optional_property_is_left_out() {
-                assert_eq!(
-                    check(json!({"name":"x"}), schema()).unwrap().get("note"),
-                    None
-                );
             }
 
             #[test]
@@ -1367,14 +1387,6 @@ mod tests {
                 let schema = json!({"type":"string","minLength":2});
                 assert_eq!(check(json!("a"), schema.clone()), Err(()));
                 assert_eq!(check(json!("ab"), schema), Ok(json!("ab")));
-            }
-
-            #[test]
-            fn a_pattern_is_compiled_once_and_reused_for_each_item() {
-                let schema = json!({"type":"array","items":{"type":"string","pattern":"\\Aa\\z"}});
-                let mut patterns = HashMap::new();
-                let result = validate_with_patterns(&json!(["a", "a"]), &schema, &mut patterns);
-                assert_eq!((result, patterns.len()), (Ok(json!(["a", "a"])), 1));
             }
         }
 

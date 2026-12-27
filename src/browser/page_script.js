@@ -24,12 +24,15 @@ function (opts) {
   // Room kept between the post button and the window edge when it is scrolled (see placePostButton)
   var MARGIN = num(o.scrollMargin, 0, 400, 160);
 
+  // A dialog, whether it is the native element or only marked by ARIA.
+  var DIALOG = 'dialog,[role="dialog"],[role="alertdialog"],[aria-modal="true"]';
   var SELECTOR =
     "a[href], button, input, textarea, select, [role], [data-testid], [contenteditable], h1, h2, h3, article, dialog, " +
     '[data-composer] img[src^="blob:"], [data-composer] video, [data-testid="attachments"] video';
   var NAME_FROM_CONTENT = {
     button: 1, link: 1, heading: 1, tab: 1, menuitem: 1, option: 1, checkbox: 1, radio: 1,
-    switch: 1, alert: 1, status: 1, dialog: 1, alertdialog: 1, tooltip: 1
+    switch: 1, alert: 1, status: 1, dialog: 1, alertdialog: 1, tooltip: 1,
+    menuitemradio: 1, menuitemcheckbox: 1
   };
   var IMPLICIT_ROLE = {
     button: "button", textarea: "textbox", dialog: "dialog", nav: "navigation", main: "main",
@@ -171,7 +174,8 @@ function (opts) {
   function untaggedProfileLink() {
     var menus = Array.from(document.querySelectorAll('nav, [role="navigation"]')).filter(function (nav) {
       return (
-        !nav.closest('main, [role="main"], article, [role="dialog"]') &&
+        !nav.closest('main, [role="main"], article') &&
+        !nav.closest(DIALOG) &&
         !nav.querySelector("article") &&
         !!nav.querySelector('a[href="/home"]') &&
         !!nav.querySelector('a[href="/explore"]') &&
@@ -368,7 +372,7 @@ function (opts) {
       inArticle: inArticle,
       hrefHost: href.host,
       hrefPath: href.path,
-      inDialog: !!el.closest('[role="dialog"],[role="alertdialog"],[aria-modal="true"]'),
+      inDialog: !!el.closest(DIALOG),
       inSheet: !!el.closest('[data-testid="sheetDialog"]'),
       opaque: opaque
     };
@@ -521,7 +525,7 @@ function (opts) {
       containsArticle: hasArticle,
       inArticle: inArticle,
       author: authorOf(article),
-      inDialog: !!el.closest('[role="dialog"],[role="alertdialog"],[aria-modal="true"]'),
+      inDialog: !!el.closest(DIALOG),
       inAlert: !!el.closest('[role="alert"]'),
       inSheet: !!el.closest('[data-testid="sheetDialog"]'),
       inComposer: inComposer(el),

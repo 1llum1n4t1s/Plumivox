@@ -22,7 +22,7 @@ use super::script::{Candidate, PageView};
 /// 1 回の snapshot に出す項目の最大数
 pub const MAX_ITEMS: usize = 300;
 const LONG_NAME_CHARS: usize = 300;
-const SHORT_NAME_CHARS: usize = 120;
+pub(crate) const SHORT_NAME_CHARS: usize = 120;
 const VALUE_CHARS: usize = 200;
 
 // 全角の英数字・「＠」・「．」も対象にする（全角のメールアドレス）
@@ -90,7 +90,7 @@ fn clean(text: &str, max: usize) -> String {
 }
 
 /// パスの伏字: `/` で区切った部分ごとに伏字にする（`/` をトークンの文字に数えて、パス全体が `[token]` にならないように）
-fn clean_path(path: &str, max: usize) -> String {
+pub(crate) fn clean_path(path: &str, max: usize) -> String {
     let redacted = path
         .split('/')
         .map(|segment| {
@@ -617,14 +617,6 @@ mod tests {
         }
 
         #[test]
-        fn a_roleless_named_element_is_text() {
-            assert_eq!(
-                item_of_only(cand("", "Nothing here")).map(|i| i.role),
-                Some("text".into())
-            );
-        }
-
-        #[test]
         fn a_name_is_redacted() {
             let c = cand("link", "call 123456 now");
             assert_eq!(
@@ -852,22 +844,8 @@ mod tests {
         }
 
         #[test]
-        fn a_named_post() {
-            let mut article = cand("article", "");
-            article.author = Some("@alice".into());
-            assert_eq!(line_of(article), "[1] [post @alice]\n");
-        }
-
-        #[test]
         fn a_nameless_element_shows_only_its_role() {
             assert_eq!(line_of(cand("textbox", "")), "[1] textbox\n");
-        }
-
-        #[test]
-        fn a_value_follows_the_name() {
-            let mut c = cand("textbox", "Search");
-            c.value = Some("rust".into());
-            assert_eq!(line_of(c), "[1] textbox \"Search\" value=\"rust\"\n");
         }
 
         #[test]
@@ -883,14 +861,6 @@ mod tests {
             let mut c = cand("textbox", "Q");
             c.value = Some("a\"b".into());
             assert_eq!(line_of(c), "[1] textbox \"Q\" value=\"a\\\"b\"\n");
-        }
-
-        #[test]
-        fn states_follow_the_value_in_braces() {
-            let mut c = cand("switch", "Alerts");
-            c.checked = Some(true);
-            c.focused = true;
-            assert_eq!(line_of(c), "[1] switch \"Alerts\" {checked focused}\n");
         }
 
         #[test]

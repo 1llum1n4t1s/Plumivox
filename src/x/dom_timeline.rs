@@ -271,25 +271,21 @@ pub fn collect(page: &CdpPage, cancel: &CancelSignal) -> Result<Vec<Post>, Brows
     Ok(build_posts(&articles(&view.candidates), &contents))
 }
 
-/// 今の画面から、広告を除いた投稿を拾う（表示範囲だけ）
-pub fn collect_without_ads(
+/// 描画されている広告でない投稿の ID を上から並べる（窓の外・投稿者を読めないものも含む。ID を読めないものは空）
+pub fn listed_ids(
     page: &CdpPage,
     ads: &mut SeenAds,
     cancel: &CancelSignal,
-) -> Result<Vec<Post>, BrowserError> {
-    let view = script::collect(page, &ScriptOptions::default(), cancel)?;
+) -> Result<Vec<String>, BrowserError> {
     let contents = read_texts(page, cancel)?;
-    let posts = build_posts(&articles(&view.candidates), &contents);
-    Ok(without_ads(posts, &contents, &ads.mark(&contents)))
-}
-
-/// 広告としてだけ出ている投稿を除く
-fn without_ads(mut posts: Vec<Post>, contents: &[ArticleContent], ads: &[bool]) -> Vec<Post> {
-    posts.retain(|p| {
-        let mut shown = contents.iter().zip(ads).filter(|(c, _)| shows(c, p));
-        shown.clone().next().is_none() || shown.any(|(_, ad)| !ad)
-    });
-    posts
+    let marks = ads.mark(&contents);
+    Ok(contents
+        .iter()
+        .zip(&marks)
+        .filter(|(c, ad)| !**ad && is_listed(c))
+        .filter_map(|(c, _)| c.links.first())
+        .map(|link| status_path(link).map_or_else(String::new, |(_, id)| id.to_string()))
+        .collect())
 }
 
 /// 今の画面の投稿を、描画されている一覧の始めから続いている分だけ拾い、その間にあった広告の数と一緒に返す。候補に無い
@@ -519,29 +515,24 @@ mod tests {
                 .collect();
             let contents: Vec<_> = screen.iter().map(|(id, ad)| shown(*id, *ad)).collect();
             let marks = ads.mark(&contents);
-            let left = without_ads(build_posts(&found, &contents), &contents, &marks);
             let (posts, skipped) = from_top(&found, contents, &marks);
-            let ids = |posts: Vec<Post>| posts.into_iter().map(|p| p.id).collect::<Vec<_>>();
-            (ids(posts), skipped, ids(left))
+            let ids: Vec<_> = posts.into_iter().map(|p| p.id).collect();
+            (ids, skipped)
         };
         let own = |ids: &[&str]| ids.iter().map(|id| (*id).to_string()).collect::<Vec<_>>();
         let mut ads = SeenAds::default();
         let screen = [(9, false), (5, true), (8, false), (4, true)];
-        let expected = (own(&["9", "8"]), 2, own(&["9", "8"]));
+        let expected = (own(&["9", "8"]), 2);
         assert_eq!(read(&mut ads, &screen), expected);
         // 描き直しの間、印が外れている
         assert_eq!(read(&mut ads, &screen.map(|(id, _)| (id, false))), expected);
         // 広告と同じ投稿が、一覧の本来の位置にもある
         let both = [(5, true), (9, false), (5, false)];
-        let (posts, skipped, _) = read(&mut ads, &both);
-        assert_eq!((posts, skipped), (own(&["9", "5"]), 1));
+        assert_eq!(read(&mut ads, &both), (own(&["9", "5"]), 1));
         // 広告の枠ごと消えても、普通の方は残る
-        let (posts, skipped, left) = read(&mut ads, &[(9, false), (5, false)]);
-        assert_eq!(
-            (posts, skipped, left),
-            (own(&["9", "5"]), 0, own(&["9", "5"]))
-        );
+        let screen = [(9, false), (5, false)];
+        assert_eq!(read(&mut ads, &screen), (own(&["9", "5"]), 0));
         // 広告しか無い画面
-        assert_eq!(read(&mut ads, &[(5, true)]), (vec![], 1, vec![]));
+        assert_eq!(read(&mut ads, &[(5, true)]), (vec![], 1));
     }
 }

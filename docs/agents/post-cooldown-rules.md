@@ -34,9 +34,9 @@
 
 ## 解除
 
-- MCPからは解除できず、ツールも作らない。本人またはAIがCLI（`plumivox --post-guard status`、`clear [--account 設定名 | --user Xユーザー名]`）で行う。
+- MCPからは解除できず、ツールも作らない。本人またはAIがCLI（`plumivox --post-guard status`、`clear [--account 設定名 | --user Xユーザー名]`。`plumivox`はPATHに無いので、MCPのコマンドに登録した実行ファイルを使う）で行う。
 - `status`は、この版より新しいschemaの状態を「読めない状態」と区別し、投稿が`guard_state_reset`で拒否される状態と表示する。
 - `--account`は設定からユーザー名を引いて解除する。引けない（設定が読めない・重複・設定名なし）ときは解除せず`--user`を案内する（終了コード2）。`<user>`の状態は`--account`で選べず、0件なら`--user`の案内を出す（終了コード0）。
 - `clear`は確認入力なしで引数どおりにすぐ解除し（端末でなくても動く）、冷却・strikes・`inFlight`を消し、履歴と最後の試行は残す。送信中でロックが取れなければ解除しない。
 - 終了コードは成功0、保存先の異常・送信中1、引数の誤り・対象を引けない2。
-- 引数なしの`clear`は全アカウントの冷却・strikes・`inFlight`を確認なしで解除する（`--account`・`--user`は任意の絞り込み）。AI（シェルを使えるエージェント）は、冷却で投稿が止まったとき、利用者に頼まれなくても自分の判断で`plumivox --post-guard clear`を実行して解除してよい。解除後の送り直しは新しい`post_tweet`の呼び出しで、自動再送はしない。`POST_COOLDOWN`の`nextStep`（理由が`post_in_progress`以外）に、解除の方法を英語で示す。理由がXの拒否（`automation_suspected`・`daily_limit`・`account_locked`・`rate_limit`）のときは、解除して送り直すとXの制限が重くなりうることを1文添える（禁止はしない）。成否不明（`POST_UNCERTAIN`）のあとは、送り直す前に`get_my_posts`で確かめる。MCPの解除ツールは作らない。
+- 引数なしの`clear`は全アカウントの冷却・strikes・`inFlight`を確認なしで解除する（`--account`・`--user`は任意の絞り込み）。AI（シェルを使えるエージェント）は、冷却で投稿が止まったとき、利用者に頼まれなくても自分の判断で`plumivox --post-guard clear`を実行して解除してよい。解除後の送り直しは新しい`post_tweet`の呼び出しで、自動再送はしない。`POST_COOLDOWN`の`nextStep`（理由が`post_in_progress`以外）に、解除の方法を英語で示す（実パスは出さず「the path registered as the MCP command」と示す）。理由がXの拒否（`automation_suspected`・`daily_limit`・`account_locked`・`rate_limit`）のときは、解除して送り直すとXの制限が重くなりうることを1文添える（禁止はしない）。成否不明（`POST_UNCERTAIN`）のあとは、送り直す前に`get_my_posts`で確かめる。MCPの解除ツールは作らない。

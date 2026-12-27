@@ -9,6 +9,7 @@
 //! 戻り値の [`PostRun::record`] が真なら `finish(guard, result)`、偽なら `release(guard)`（記録しない）。
 //! 投稿を自動再試行しない。画像のアップロードも再試行しない。
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,7 +31,7 @@ use crate::browser::select::{
     Query, SelectError, check_same_hit, clickable_point, find, select_one,
 };
 use crate::error::AppError;
-use crate::storage::{new_private_file, private_directory};
+use crate::storage::{checked_directory, is_link, new_private_file, private_directory};
 use crate::x::account_check::{self, SETTLE_WAIT};
 use crate::x::compose::{Attachment, MediaKind, ValidatedPost, is_upload_stage};
 use crate::x::interactive::{self, Claimed, KeptTab};
@@ -261,6 +262,8 @@ pub struct PreparedPost {
     weighted: usize,
     uploads: usize,
     kind: MediaKind,
+    /// 投稿欄の照合に使う本文（ログ・応答へ出さない）
+    text: String,
     observer: NetworkObserver,
     rejection: Option<RejectionSink>,
     deadline: PostDeadline,
@@ -276,6 +279,23 @@ struct StagedFiles {
 impl Drop for StagedFiles {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// 強制終了で残った添付の一時フォルダー（`uploads\upload-*`）のうち、リンクでない実フォルダーだけを消す。
+/// 同じユーザー名の投稿の排他（冷却ガード）を取った後で呼ぶ。中のリンクはたどらず（`remove_dir_all`）、
+/// 消せなくても投稿は止めない
+pub fn remove_stale_uploads(profile: &Path) {
+    let Ok(Some(uploads)) = checked_directory(profile, "uploads", false) else {
+        return;
+    };
+    for entry in std::fs::read_dir(uploads).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if entry.file_name().to_string_lossy().starts_with("upload-")
+            && std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir() && !is_link(&meta))
+        {
+            let _ = std::fs::remove_dir_all(&path);
+        }
     }
 }
 
@@ -369,6 +389,8 @@ fn should_keep(run: &PostRun) -> bool {
         && run.result.as_ref().is_err_and(|e| {
             e.code == "BROWSER_UNEXPECTED_SCREEN"
                 && e.details["postAttempted"] == false
+                // 添付に対応していない画面は、残したタブでも続けられない
+                && e.details["attachmentsSupported"] != false
                 && !e.details["stage"].as_str().is_some_and(is_upload_stage)
         })
 }
@@ -471,7 +493,7 @@ struct Resume<'a> {
 }
 
 /// 再開のページ: パスが `/home` で、止まった時点のパスと同じ（個別投稿ページの返信欄・コミュニティの投稿欄を除く）
-fn is_resume_path(path: &str, stopped_path: &str) -> bool {
+pub(crate) fn is_resume_path(path: &str, stopped_path: &str) -> bool {
     path.eq_ignore_ascii_case("/home") && path.eq_ignore_ascii_case(stopped_path)
 }
 
@@ -553,8 +575,8 @@ fn resume_prepare(
             sent,
         )?);
     }
-    close_typeahead(page, cancel)?;
-    poll_view_scrolled(page, cancel, SETTLE_BEFORE_CLICK, |view| {
+    let escaped = close_typeahead(page, cancel)?;
+    poll_before_click(page, cancel, escaped, |view| {
         account_check::require_ready(view, request.user_name)?;
         view_is_allowed(view)?;
         if !is_resume_path(&view.page.path, stopped_path) {
@@ -572,6 +594,7 @@ fn resume_prepare(
         weighted: request.post.weighted,
         uploads: expected,
         kind,
+        text: request.post.text.clone(),
         observer,
         rejection: request.rejection.cloned(),
         deadline: request.deadline,
@@ -650,8 +673,8 @@ fn prepare_steps(
     }
 
     // クリック前の最終確認: 覆い・投稿欄の文字・添付の枚数・投稿ボタン
-    close_typeahead(page, cancel)?;
-    poll_view_scrolled(page, cancel, SETTLE_BEFORE_CLICK, |view| {
+    let escaped = close_typeahead(page, cancel)?;
+    poll_before_click(page, cancel, escaped, |view| {
         // 入力・添付の間にアカウントが切り替わっていないか、画面で照合し直す
         account_check::require_ready(view, request.user_name)?;
         check_composer_text(view, &request.post.text)?;
@@ -664,6 +687,7 @@ fn prepare_steps(
         weighted: request.post.weighted,
         uploads: request.post.media.len(),
         kind: request.post.kind,
+        text: request.post.text.clone(),
         observer,
         rejection: request.rejection.cloned(),
         deadline: request.deadline,
@@ -701,13 +725,15 @@ pub fn submit(
         // 入力や添付の直後に押さない。少し待ってから画面を確かめる
         human::pause(cancel, 500, 1500)?;
         // 候補が開いたままなら、Escape を1回だけ送る（ループにしない）
-        close_typeahead(page, cancel)?;
-        // クリックの直前に、どの経路でも添付の枚数が画像の数と等しいことを確かめる
-        let view = poll_view_scrolled(page, cancel, SETTLE_BEFORE_CLICK, |view| {
+        let escaped = close_typeahead(page, cancel)?;
+        // クリックの直前に、どの経路でも本文が同じで、添付の枚数が画像の数と等しいことを確かめる
+        let check = |view: &PageView| {
             account_check::require_ready(view, &prepared.user_name)?;
+            check_composer_text(view, &prepared.text)?;
             check_attachments(view, kind, uploads)?;
             select_post_button(view).map(|_| ())
-        })?;
+        };
+        let view = poll_before_click(page, cancel, escaped, check)?;
         let point = select_post_button(&view)?;
         let (_, button) = post_button(&view)?;
         page.prepare_for_input(cancel)?;
@@ -715,13 +741,26 @@ pub fn submit(
         human::move_to(page, point, cancel)?;
         human::pause(cancel, 150, 450)?;
         // 移動と待ちの間に画面がずれていたら押さない（移動もクリックも繰り返さない）
-        let now = script::probe_hit_target(page, point, cancel)?;
-        if check_same_hit(button, now.as_ref()).is_err() {
-            return Err(moved_before_click(
+        let moved = || {
+            moved_before_click(
                 page,
                 "The post button moved or was covered just before the click. Nothing was sent.",
                 cancel,
-            ));
+            )
+        };
+        let now = script::probe_hit_target(page, point, cancel)?;
+        if check_same_hit(button, now.as_ref()).is_err() {
+            // 移動の間に候補が開いたときだけ、Escape を1回送り、確かめ直して当たり判定を1回だけ取り直す
+            if !collect(page, cancel).is_ok_and(|view| typeahead_open(&view)) {
+                return Err(moved());
+            }
+            press_escape(page, cancel)?;
+            let view = poll_view_scrolled(page, cancel, SETTLE_BEFORE_CLICK, check)?;
+            let (_, button) = post_button(&view)?;
+            let now = script::probe_hit_target(page, point, cancel)?;
+            if check_same_hit(button, now.as_ref()).is_err() {
+                return Err(moved());
+            }
         }
         cancel.check()?;
         Ok(point)
@@ -943,9 +982,11 @@ fn check_media_supported(view: &PageView, kind: MediaKind, count: usize) -> Resu
     let composer = select_one(&view.candidates, &composer_query())?;
     if count > 0 && is_plain_text_area(composer) {
         let noun = kind.noun();
-        return Err(unexpected(&format!(
+        let mut error = unexpected(&format!(
             "Attaching {noun}s is not supported on the version of the X screen shown to this account. Nothing was sent. Do not retry with {noun}s.",
-        )));
+        ));
+        error.details = json!({ "attachmentsSupported": false });
+        return Err(error);
     }
     Ok(())
 }
@@ -1055,6 +1096,10 @@ fn type_text(
         &mut |typed| close_suggestions_before_enter(page, typed, &mut wait_left, cancel),
     )?;
     human::pause(cancel, 250, 700)?;
+    // 候補は入力より遅れて開くので、開きうる本文のときは、改行の前と同じ短い間待つ
+    if may_open_suggestions(text) {
+        wait_for_suggestions(page, human::scaled(SUGGESTION_WAIT), cancel)?;
+    }
     // 本文が #… や @… で終わると、候補（typeahead）と、外側クリック用の透明な全画面の要素が開き、投稿ボタンを覆う。
     // Escape を1回送って閉じる（/home のインライン欄では、本文も作成欄も変わらないことを本物の X で観測した）。
     // その後の本文の照合が、本文が変わっていないことを確かめる
@@ -1219,22 +1264,9 @@ fn close_suggestions_before_enter(
     if !may_open_suggestions(typed) {
         return Ok(());
     }
-    let options = ScriptOptions {
-        limit: CANDIDATE_LIMIT,
-        value_max: VALUE_MAX,
-        ..ScriptOptions::default()
-    };
     let started = Instant::now();
     let limit = human::scaled(SUGGESTION_WAIT).min(*wait_left);
-    let open = loop {
-        if typeahead_open(&script::collect(page, &options, cancel)?) {
-            break true;
-        }
-        if started.elapsed() >= limit {
-            break false;
-        }
-        cancel.sleep(SUGGESTION_POLL)?;
-    };
+    let open = wait_for_suggestions(page, limit, cancel)?;
     *wait_left = wait_left.saturating_sub(started.elapsed());
     if open {
         page.press_key("Escape", 27, cancel)?;
@@ -1243,12 +1275,61 @@ fn close_suggestions_before_enter(
     Ok(())
 }
 
-/// クリック前の確認の直前に、候補が開いたままなら Escape を1回だけ送る（開いていなければ何もしない）
-fn close_typeahead(page: &CdpPage, cancel: &CancelSignal) -> Result<(), AppError> {
-    if typeahead_open(&collect(page, cancel)?) {
+/// 候補（typeahead）が開くまで、`limit` まで待つ（開けば `true`）
+fn wait_for_suggestions(
+    page: &CdpPage,
+    limit: Duration,
+    cancel: &CancelSignal,
+) -> Result<bool, BrowserError> {
+    let options = ScriptOptions {
+        limit: CANDIDATE_LIMIT,
+        value_max: VALUE_MAX,
+        ..ScriptOptions::default()
+    };
+    let started = Instant::now();
+    loop {
+        if typeahead_open(&script::collect(page, &options, cancel)?) {
+            return Ok(true);
+        }
+        if started.elapsed() >= limit {
+            return Ok(false);
+        }
+        cancel.sleep(SUGGESTION_POLL)?;
+    }
+}
+
+/// クリック前の確認の直前に、候補が開いたままなら Escape を1回だけ送る（開いていなければ何もしない）。
+/// 送ったら `true`
+fn close_typeahead(page: &CdpPage, cancel: &CancelSignal) -> Result<bool, AppError> {
+    let open = typeahead_open(&collect(page, cancel)?);
+    if open {
         press_escape(page, cancel)?;
     }
-    Ok(())
+    Ok(open)
+}
+
+/// 投稿ボタンが、開いた候補に覆われているか
+fn covered_by_suggestions(view: &PageView) -> bool {
+    post_button_state(view) == "covered" && typeahead_open(view)
+}
+
+/// クリック前の確認の周回（投稿ボタンを窓の中へ寄せる）。候補が遅れて開いてボタンを覆ったら、この段階で
+/// 1回だけ Escape を送る（`escaped` が真なら、直前の `close_typeahead` で送り済み）。`check` は本文も照合すること
+fn poll_before_click(
+    page: &CdpPage,
+    cancel: &CancelSignal,
+    escaped: bool,
+    check: impl Fn(&PageView) -> Result<(), AppError>,
+) -> Result<PageView, AppError> {
+    let escaped = Cell::new(escaped);
+    poll_view_scrolled(page, cancel, SETTLE_BEFORE_CLICK, |view| {
+        let result = check(view);
+        if result.is_err() && !escaped.get() && covered_by_suggestions(view) {
+            escaped.set(true);
+            press_escape(page, cancel)?;
+        }
+        result
+    })
 }
 
 /// 投稿欄の中の投稿ボタン（1つだけ）の、候補の位置と候補
@@ -1478,6 +1559,8 @@ fn wait_for_uploads(
     let grace = upload_grace();
     // upload の要求が 1 件も無いまま、添付の枠だけが出て投稿ボタンが押せる状態になった時刻
     let mut unobserved_since: Option<Instant> = None;
+    // 候補が遅れて開いたときの Escape は、この待ちで1回だけ（本文は、後のクリック前の確認で照合する）
+    let mut escaped = false;
     loop {
         observer.pump(page, POLL, cancel)?;
         // pump は 1 周 1 件なので、溜まりを空にしてから判定する（空にできたかも早期失敗の条件）
@@ -1512,6 +1595,10 @@ fn wait_for_uploads(
         // 添付中に人間チェックへ移されたら、時間切れまで待たない
         account_check::reject_human_check(&view)?;
         reject_overlay(&view)?;
+        if !escaped && covered_by_suggestions(&view) {
+            escaped = true;
+            press_escape(page, cancel)?;
+        }
         let attached = attachment_count(&view);
         if attached > expected {
             return Err(unexpected(&format!(

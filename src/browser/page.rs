@@ -166,22 +166,6 @@ impl CdpPage {
         .map(|_| ())
     }
 
-    /// 今の URL（Target 情報から取る。遷移中でも失敗しにくい）
-    pub fn get_url(&self, cancel: &CancelSignal) -> Result<Option<String>> {
-        let info = self.client.send_with_cancel(
-            "Target.getTargetInfo",
-            Some(json!({ "targetId": self.target_id })),
-            None,
-            DEFAULT_TIMEOUT,
-            Some(cancel),
-        )?;
-        Ok(info
-            .get("targetInfo")
-            .and_then(|t| t.get("url"))
-            .and_then(Value::as_str)
-            .map(str::to_string))
-    }
-
     /// 式を評価して値を返す。Promise は待つ。ページ側で例外が起きたら `JavaScript` エラー
     pub fn evaluate(&self, expression: &str, cancel: &CancelSignal) -> Result<Value> {
         let mut result = self.send(
@@ -409,24 +393,6 @@ impl CdpPage {
             },
             NAVIGATION_TIMEOUT,
             until,
-            cancel,
-        )
-    }
-
-    /// 読み込み直し、load イベントを待つ
-    pub fn reload(&self, cancel: &CancelSignal) -> Result<()> {
-        self.run_navigation(
-            || {
-                self.send(
-                    "Page.reload",
-                    Some(json!({ "ignoreCache": false })),
-                    DEFAULT_TIMEOUT,
-                    cancel,
-                )
-                .map(|_| ())
-            },
-            NAVIGATION_TIMEOUT,
-            None,
             cancel,
         )
     }

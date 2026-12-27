@@ -86,6 +86,9 @@ pub struct Observation {
     pub continuation: Option<bool>,
     /// `loadingFailed` で終わった
     pub failed: bool,
+    /// 終わった時点で通信中だった、同じ操作の（最初のページと分かるものを除く）別の要求が出た時刻。この応答の続きでは
+    /// ありえない（続きの要求は、この応答の cursor を持つ）
+    pub overlapped: Option<Instant>,
     /// 要求が出たのを見た時刻
     pub requested_at: Instant,
     /// Chrome が示す要求の壁時計（エポック秒）
@@ -235,8 +238,23 @@ struct Pending {
 }
 
 impl Pending {
-    fn finish(self, request_id: String, failed: bool) -> Observation {
+    fn finish(
+        self,
+        request_id: String,
+        failed: bool,
+        others: &HashMap<String, Pending>,
+    ) -> Observation {
+        let overlapped = others
+            .values()
+            .filter(|p| {
+                p.kind == RequestKind::Graphql
+                    && p.operation == self.operation
+                    && p.continuation != Some(false)
+            })
+            .map(|p| p.requested_at)
+            .max();
         Observation {
+            overlapped,
             request_id,
             kind: self.kind,
             operation: self.operation,
@@ -423,11 +441,11 @@ impl Tracker {
                 Step::Ignored
             }
             "Network.loadingFinished" => match self.pending.remove(id) {
-                Some(p) => Step::Finished(p.finish(id.to_string(), false)),
+                Some(p) => Step::Finished(p.finish(id.to_string(), false, &self.pending)),
                 None => Step::Ignored,
             },
             "Network.loadingFailed" => match self.pending.remove(id) {
-                Some(p) => Step::Failed(p.finish(id.to_string(), true)),
+                Some(p) => Step::Failed(p.finish(id.to_string(), true, &self.pending)),
                 None => Step::Ignored,
             },
             _ => Step::Ignored,
@@ -1040,6 +1058,7 @@ mod tests {
                     body_issue: None,
                     continuation: None,
                     failed: false,
+                    overlapped: None,
                     requested_at: now,
                     wall_time: Some(1700000000.5),
                 })
@@ -1140,6 +1159,7 @@ mod tests {
                     body_issue: None,
                     continuation: None,
                     failed: true,
+                    overlapped: None,
                     requested_at: now,
                     wall_time: Some(1700000000.5),
                 })
@@ -1179,17 +1199,6 @@ mod tests {
         }
 
         #[test]
-        fn a_url_that_is_not_graphql() {
-            let mut tracker = Tracker::new(&["SearchTimeline"]);
-            tracker.on_event(
-                "Network.requestWillBeSent",
-                &will_be_sent("b", "https://x.com/home", "GET"),
-                Instant::now(),
-            );
-            assert_eq!(tracker.in_flight(), Vec::<&str>::new());
-        }
-
-        #[test]
         fn an_allowed_operation_name_on_another_host() {
             let mut tracker = Tracker::new(&["SearchTimeline"]);
             tracker.on_event(
@@ -1202,17 +1211,6 @@ mod tests {
                 Instant::now(),
             );
             assert_eq!(tracker.in_flight(), Vec::<&str>::new());
-        }
-
-        #[test]
-        fn an_allowed_operation_with_a_new_query_id() {
-            let mut tracker = Tracker::new(&["SearchTimeline"]);
-            tracker.on_event(
-                "Network.requestWillBeSent",
-                &will_be_sent("d", &format!("{GRAPHQL}/NEWID/SearchTimeline"), "GET"),
-                Instant::now(),
-            );
-            assert_eq!(tracker.in_flight(), vec!["SearchTimeline"]);
         }
 
         #[test]

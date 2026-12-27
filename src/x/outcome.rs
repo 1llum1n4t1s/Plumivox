@@ -298,6 +298,7 @@ mod tests {
             body_issue: None,
             continuation: None,
             failed,
+            overlapped: None,
             requested_at: Instant::now(),
             wall_time: None,
         }
