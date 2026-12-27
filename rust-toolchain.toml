@@ -1,5 +1,5 @@
 # ローカルの既定toolchainに依存せず、CIと同じ開発環境を選ぶ。
 [toolchain]
-channel = "1.100.1"
+channel = "1.101.0"
 profile = "minimal"
 components = ["rustfmt"]
