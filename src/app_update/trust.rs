@@ -765,16 +765,15 @@ pub(crate) mod windows {
             }
         }
 
-        /// 署名済みファイルがある環境でだけ、署名者の CN の取得と照合を確かめる。
-        /// `PLUMIVOX_TEST_SIGNED_FILE` と `PLUMIVOX_TEST_SIGNED_CN` を両方指定したときだけ走る。
+        /// 署名済みファイルがある環境で、署名者の CN の取得と照合を確かめる（`--ignored` で実行する）。
+        /// `PLUMIVOX_TEST_SIGNED_FILE` と `PLUMIVOX_TEST_SIGNED_CN` の両方が要る。
         #[test]
+        #[ignore = "needs a signed file in PLUMIVOX_TEST_SIGNED_FILE and PLUMIVOX_TEST_SIGNED_CN"]
         fn signed_file_probe() {
-            let (Some(file), Some(cn)) = (
-                std::env::var_os("PLUMIVOX_TEST_SIGNED_FILE"),
-                std::env::var("PLUMIVOX_TEST_SIGNED_CN").ok(),
-            ) else {
-                return;
-            };
+            let file = std::env::var_os("PLUMIVOX_TEST_SIGNED_FILE")
+                .expect("PLUMIVOX_TEST_SIGNED_FILE is not set");
+            let cn = std::env::var("PLUMIVOX_TEST_SIGNED_CN")
+                .expect("PLUMIVOX_TEST_SIGNED_CN is not set");
             let file = std::path::PathBuf::from(file);
             assert_eq!(signer_common_name(&file).as_deref(), Some(cn.as_str()));
             verify_file(&file, &cn).unwrap();

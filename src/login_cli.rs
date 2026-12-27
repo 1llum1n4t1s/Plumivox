@@ -22,7 +22,8 @@ use crate::{
         launcher::LoginEnd,
     },
     config::{AccountStore, XAccount},
-    locale::{tr, tr_with},
+    error::AppError,
+    locale::{current_command, tr, tr_with},
     x::{
         account_check::{self, PROFILE_LINK_TESTID, SETTLE_WAIT, SessionState},
         urls,
@@ -87,6 +88,8 @@ enum Failure {
     HandedOff,
     /// Chrome を開く前（プロファイルのロック待ち）に取り消された。
     CancelledEarly,
+    /// 窓（macOS では Chrome）が閉じた後の本人確認中に取り消された。
+    CancelledVerifying,
 }
 
 impl From<BrowserError> for Failure {
@@ -104,12 +107,16 @@ fn failure_message(failure: &Failure) -> String {
         Failure::Browser(_) => tr("cli.login.browser_error").into(),
         Failure::HandedOff => tr("cli.login.handed_off").into(),
         Failure::CancelledEarly => tr("cli.login.cancelled_early").into(),
+        Failure::CancelledVerifying => tr("cli.login.cancelled_verifying").into(),
     }
 }
 
 /// 設定の読込みエラーのコードに対応する利用者の言語の文言。`config.rs` の文言は AI 向けの英語なので端末には出さない。
-fn config_error_message(code: &str) -> String {
-    match code {
+fn config_error_message(error: &AppError) -> String {
+    match error.code.as_str() {
+        "CONFIG_UNAVAILABLE" if error.message == crate::config::SETTINGS_MISSING => {
+            tr_with("cli.config_missing", &[("executable", &current_command())])
+        }
         "ACCOUNT_REQUIRED" => tr("cli.login.account_required").into(),
         "ACCOUNT_UNKNOWN" => tr("cli.login.account_unknown").into(),
         "ACCOUNT_DEFAULT_INVALID" => tr("cli.login.account_default_invalid").into(),
@@ -188,7 +195,10 @@ fn login(
         return Err(Failure::HandedOff);
     }
     println!("{}", verifying_text());
-    Ok(verify(host, account, cancel)?)
+    verify(host, account, cancel).map_err(|error| match error {
+        BrowserError::Cancelled => Failure::CancelledVerifying,
+        other => Failure::from(other),
+    })
 }
 
 /// 結果を利用者へ伝え、終了コードを返す。
@@ -272,7 +282,7 @@ pub async fn run_account(
     {
         Ok(account) => account,
         Err(error) => {
-            eprintln!("{}", config_error_message(&error.code));
+            eprintln!("{}", config_error_message(&error));
             return LoginResult::plain(EXIT_FAILURE);
         }
     };

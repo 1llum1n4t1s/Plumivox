@@ -80,7 +80,52 @@ pub fn points_at(command: &str, executable: &Path) -> bool {
         .any(|quoted| same_executable(Path::new(quoted), executable))
 }
 
-/// 登録する。値が無ければ作り、自分を指す値なら更新し、別の場所を指す値は触らない。
+/// 指す実行ファイルが、実体の無い導入のものか。実行ファイルと導入の跡（Windows はそのフォルダーと
+/// `Update.exe`、macOS は `.app`）がどれも「無い」と確かめられ、残っている一番近い親（少なくともボリュームの
+/// ルート）がリンクでないときだけ真。権限などで確かめられなければ偽。
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn is_gone(target: &Path) -> bool {
+    use std::io::ErrorKind::NotFound;
+    let missing = |path: &Path| matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == NotFound);
+    let traces = if cfg!(windows) {
+        target.parent().and_then(|current| {
+            Some(vec![
+                current.to_path_buf(),
+                current.parent()?.join("Update.exe"),
+            ])
+        })
+    } else {
+        target.ancestors().nth(3).map(|app| vec![app.to_path_buf()])
+    };
+    let Some(traces) = traces else {
+        return false;
+    };
+    let nearest = target
+        .ancestors()
+        .map(std::fs::symlink_metadata)
+        .find(|found| !matches!(found, Err(error) if error.kind() == NotFound));
+    target.is_absolute()
+        && missing(target)
+        && traces.iter().all(|path| missing(path))
+        && matches!(nearest, Some(Ok(meta)) if !crate::storage::is_link(&meta))
+}
+
+/// Plumivox が書く形の Run 値から、`--update-apply` で起動する実行ファイルを読む。それ以外の形は None。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn update_target(command: &str) -> Option<&Path> {
+    let parts: Vec<&str> = command.split('"').collect();
+    match parts[..] {
+        ["", target, " --update-apply"] => Some(Path::new(target)),
+        ["", conhost, " --headless ", target, " --update-apply"]
+            if conhost.to_ascii_lowercase().ends_with("conhost.exe") =>
+        {
+            Some(Path::new(target))
+        }
+        _ => None,
+    }
+}
+
+/// 登録する。値が無ければ作り、自分を指す値か実体の無い導入の値なら更新し、別の場所を指す値は触らない。
 pub fn register(app_id: &str, executable: &Path) -> std::io::Result<Registration> {
     #[cfg(windows)]
     {
@@ -234,6 +279,19 @@ mod macos {
             .is_some_and(|body| points_at(&body, executable))
     }
 
+    /// Plumivox が書いたままの plist から、起動する実行ファイルを読む。
+    fn update_target(app_id: &str, body: &str) -> Option<PathBuf> {
+        let (before, _) = body.split_once("</string>\n\t\t<string>--update-apply</string>")?;
+        let (_, text) = before.rsplit_once("<string>")?;
+        let target = PathBuf::from(
+            text.replace("&quot;", "\"")
+                .replace("&gt;", ">")
+                .replace("&lt;", "<")
+                .replace("&amp;", "&"),
+        );
+        (plist_body(app_id, &target) == body).then_some(target)
+    }
+
     fn write(path: &Path, body: &str) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -250,8 +308,11 @@ mod macos {
                 Ok(Registration::Created)
             }
             Some(existing) if existing == desired => Ok(Registration::Unchanged),
-            // 自分の導入先を指す plist だけを最新の定義へ書き直す。
-            Some(existing) if points_at(&existing, executable) => {
+            // 自分の導入先を指す plist と、実体の無い導入の plist を最新の定義へ書き直す。
+            Some(existing)
+                if points_at(&existing, executable)
+                    || update_target(app_id, &existing).is_some_and(|t| is_gone(&t)) =>
+            {
                 write(&path, &desired)?;
                 Ok(Registration::Updated)
             }
@@ -291,8 +352,15 @@ mod macos {
         #[test]
         fn agent_is_created_updated_and_removed_only_for_the_own_install() {
             let dir = crate::app_update::tests::scratch("agents");
-            let mine = Path::new("/Users/a b/Apps/Plumivox.app/Contents/MacOS/plumivox");
-            let other = Path::new("/Applications/Plumivox.app/Contents/MacOS/plumivox");
+            // 実体の無いパスは消えた導入とみなされるので、実ファイルを置く。
+            let installed = |name: &str| {
+                let folder = dir.join(name).join("Plumivox.app/Contents/MacOS");
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(folder.join("plumivox"), "x").unwrap();
+                folder.join("plumivox")
+            };
+            let mine = &installed("a b");
+            let other = &installed("other");
             std::fs::write(dir.join("com.example.other.plist"), "other").unwrap();
             assert_eq!(
                 register_in(&dir, "TestApp", mine).unwrap(),
@@ -523,8 +591,11 @@ pub(crate) mod windows {
                 Ok(Registration::Created)
             }
             Some(existing) if existing == desired => Ok(Registration::Unchanged),
-            // 自分の導入先を指す値だけを最新の定義へ張り直す。
-            Some(existing) if points_at(&existing, executable) => {
+            // 自分の導入先を指す値と、実体の無い導入の値を最新の定義へ張り直す。
+            Some(existing)
+                if points_at(&existing, executable)
+                    || update_target(&existing).is_some_and(is_gone) =>
+            {
                 key.set_string(&name, &desired)?;
                 Ok(Registration::Updated)
             }
@@ -559,11 +630,60 @@ pub(crate) mod windows {
             (RegKey::load_app_hive(&dir.join("hive.dat")).unwrap(), dir)
         }
 
+        /// `<dir>/<name>/current/plumivox.exe` を実際に置く（実体の無いパスは消えた導入とみなされるため）。
+        fn installed(dir: &Path, name: &str) -> std::path::PathBuf {
+            let current = dir.join(name).join("current");
+            std::fs::create_dir_all(&current).unwrap();
+            std::fs::write(current.join("plumivox.exe"), b"x").unwrap();
+            current.join("plumivox.exe")
+        }
+
+        #[test]
+        fn only_a_value_for_a_vanished_install_is_replaced() {
+            let (hive, dir) = scratch_hive();
+            let key = hive.create_subkey(RUN_SUBKEY).unwrap();
+            let mine = installed(&dir, "new");
+            let gone = dir.join("old").join("current").join("plumivox.exe");
+            let updating = dir.join("updating").join("current").join("plumivox.exe");
+            std::fs::create_dir_all(dir.join("updating")).unwrap();
+            std::fs::write(dir.join("updating").join("Update.exe"), b"x").unwrap();
+            let gone_text = gone.display().to_string();
+            for kept in [
+                run_command(&updating),
+                run_command(&installed(&dir, "alive")),
+                run_command(Path::new(r"\\plumivox.invalid\share\current\plumivox.exe")),
+                format!("\"{gone_text}\" --other"),
+                format!("\"C:\\tool.exe\" \"{gone_text}\" --update-apply"),
+            ] {
+                key.set_string("TestApp Update", &kept).unwrap();
+                assert_eq!(
+                    register_in(&hive, RUN_SUBKEY, "TestApp", &mine).unwrap(),
+                    Registration::ForeignKept,
+                    "{kept}"
+                );
+            }
+            for stale in [
+                run_command(&gone),
+                format!("\"{gone_text}\" --update-apply"),
+            ] {
+                key.set_string("TestApp Update", &stale).unwrap();
+                // 解除は、消えた導入の値でも別の導入のものとして残す。
+                assert!(!unregister_in(&hive, RUN_SUBKEY, "TestApp", &mine).unwrap());
+                assert_eq!(
+                    register_in(&hive, RUN_SUBKEY, "TestApp", &mine).unwrap(),
+                    Registration::Updated,
+                    "{stale}"
+                );
+            }
+            drop(key);
+            drop(hive);
+        }
+
         #[test]
         fn run_value_is_created_updated_and_removed_only_for_the_own_install() {
-            let (hive, _dir) = scratch_hive();
-            let mine = Path::new(r"C:\Apps\PlumivoxApp\current\plumivox.exe");
-            let other = Path::new(r"D:\Elsewhere\current\plumivox.exe");
+            let (hive, dir) = scratch_hive();
+            let mine = &installed(&dir, "mine");
+            let other = &installed(&dir, "elsewhere");
             // 他の製品の値は、登録・解除のどちらでも変わらない。
             let key = hive.create_subkey(RUN_SUBKEY).unwrap();
             key.set_string("Other", "other.exe").unwrap();

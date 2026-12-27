@@ -29,7 +29,7 @@
 //! # フィード
 //! 更新元の生成は [`update_source`] の1か所に閉じる。
 use crate::connect;
-use crate::locale::{tr, tr_with};
+use crate::locale::{shell_path, tr, tr_with};
 use crate::storage::now_unix;
 use serde_json::{Value, json};
 use std::{
@@ -136,7 +136,7 @@ impl McpRegistration {
 }
 
 /// 先頭の UTF-8 BOM を外す（手編集するエディターが付けることがあり、付いたままだと JSON として読めない）。
-fn without_bom(bytes: &[u8]) -> &[u8] {
+pub(crate) fn without_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
 }
 
@@ -198,14 +198,22 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 /// 書き込み側は排他ロックの保持者だけなので、読み取り→変更→原子的置換で足りる。
 fn record_time(state_dir: &Path, key: &str, now: u64) -> Result<()> {
     let path = state_dir.join(SETTINGS_FILE);
+    let unreadable = || "The update settings could not be read.".to_string();
     let mut value = match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() => fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(without_bom(&bytes)).ok())
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({})),
+        // 読めないだけのファイルは上書きしない（利用者の設定を失わないため）。
+        Ok(meta) if meta.is_file() => {
+            let bytes = fs::read(&path).map_err(|_| unreadable())?;
+            serde_json::from_slice::<Value>(without_bom(&bytes))
+                .ok()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| {
+                    log_line("auto-update: app-update.json was not valid JSON; recreated");
+                    json!({})
+                })
+        }
         Ok(_) => return Err("The update settings path is not a regular file.".into()),
-        Err(_) => json!({}),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(_) => return Err(unreadable()),
     };
     value[key] = json!(now);
     let mut bytes = serde_json::to_vec_pretty(&value).map_err(|_| "JSON".to_string())?;
@@ -412,7 +420,18 @@ fn register_everything(label: &str, fresh: bool) {
         ));
     }
     ensure_browser_root(label);
+    // 更新フックは「解除中」の印を消して登録し直す（導入では上の forget で消える）。
+    resume_registration(&dir, label);
     registration::ensure(&dir, &context, label);
+}
+
+/// 解除に失敗して残った「解除中」の印を消す。
+fn resume_registration(dir: &Path, label: &str) {
+    if let Err(error) = registration::resume(dir) {
+        log_line(&format!(
+            "{label}: unregistration mark not cleared: {error}"
+        ));
+    }
 }
 
 /// 状態ルートの下の `browser` フォルダー（ブラウザのプロファイルの親）を、Setup の導入フックで先に作る。
@@ -451,16 +470,37 @@ fn unregister_everything() {
     let Some(context) = SetupContext::detect() else {
         return;
     };
-    for line in unregister_context(&context).0 {
+    // フックは全体で30秒で打ち切られる。後ろの CLI の解除の時間を残すため、登録の終了待ちは CLI 1回分まで。
+    for line in unregister_context(&context, connect::HOOK_CLI_TIMEOUT).0 {
         log_line(&format!("uninstall: {line}"));
     }
 }
 
 /// 解除の本体。結果を人が読める行で返す（フックは診断ログへ、`--uninstall-setup` は標準出力へ出す）。
 /// データフォルダー（設定・セッション・この機能の設定）は消さない。2つ目の値は、失敗があったか。
-fn unregister_context(context: &SetupContext) -> (Vec<String>, bool) {
+fn unregister_context(context: &SetupContext, lock_wait: Duration) -> (Vec<String>, bool) {
     let mut lines = Vec::new();
     let mut failed = false;
+    let dir = state_dir();
+    // 進行中の登録（[`registration::ensure`]）が終わるのを待ち、解除が終わるまでロックを持つ。取れなくても
+    // 解除は試み、上書きされ得るので失敗に数える。
+    let lock = dir
+        .as_deref()
+        .and_then(|dir| wait_lock_named(dir, registration::LOCK_FILE, lock_wait));
+    if dir.is_some() && lock.is_none() {
+        failed = true;
+        lines.push("registration lock not acquired; a registration may still be running".into());
+    }
+    // 登録時の綴りは、状態を忘れる前に読む。
+    let saved = dir.as_deref().and_then(|dir| {
+        registration::saved_spelling(&registration::load(dir), &context.executable)
+    });
+    // 解除が終わるまで、MCP の起動や `--update-apply` が登録し直さないようにする。
+    if let Some(dir) = &dir
+        && let Err(error) = registration::suspend(dir, &context.executable)
+    {
+        log_line(&format!("uninstall: unregistration not marked: {error}"));
+    }
     // ログオン時の適用の解除（一瞬で終わる）を先に行い、時間がかかりうる CLI の解除を後ろに置く。
     lines.push(
         match logon::unregister(&context.app_id, &context.executable) {
@@ -471,17 +511,15 @@ fn unregister_context(context: &SetupContext) -> (Vec<String>, bool) {
             }
         },
     );
-    // 登録時の綴りは、状態を忘れる前に読む。
-    let saved = state_dir().and_then(|dir| {
-        registration::saved_spelling(&registration::load(&dir), &context.executable)
-    });
     let (tool_lines, tool_failed) =
         connect::unregister_for_setup(&context.executable, saved.as_deref());
     lines.extend(tool_lines);
     failed |= tool_failed;
-    // 次に導入したときに登録し直すよう、登録の状態を忘れる。
-    if let Some(dir) = state_dir()
-        && let Err(error) = registration::forget(&dir)
+    // 次に導入したときに登録し直すよう、登録の状態を忘れる。失敗が残れば、再実行で別の綴りも
+    // 見つけられるように状態と「解除中」の印を残す。
+    if !failed
+        && let Some(dir) = &dir
+        && let Err(error) = registration::forget(dir)
     {
         failed = true;
         lines.push(format!("registration state not removed: {error}"));
@@ -504,6 +542,10 @@ pub fn ensure_registered() {
         {
             connect::set_cli_timeout(connect::RETRY_CLI_TIMEOUT);
             guarded("register", || {
+                // 引数なしの明示の起動は、解除をやめて使い続ける意思とみなす。
+                if std::env::args_os().len() <= 1 {
+                    resume_registration(&dir, "register");
+                }
                 registration::ensure(&dir, &context, "register")
             });
         }
@@ -549,7 +591,7 @@ pub fn uninstall_setup(args: &[String]) -> Result<Value> {
     }
     // Velopack の打ち切りが無いので、フックより長い上限で CLI を呼ぶ。
     connect::set_cli_timeout(connect::RETRY_CLI_TIMEOUT);
-    let (lines, failed) = unregister_context(&context);
+    let (lines, failed) = unregister_context(&context, connect::RETRY_CLI_TIMEOUT);
     log_line(&format!("uninstall-setup: {}", lines.join("; ")));
     let (status, next) = if failed {
         ("incomplete", tr("uninstall.next_incomplete"))
@@ -606,6 +648,48 @@ pub(crate) fn try_lock_named(state_dir: &Path, name: &str) -> Option<fs::File> {
     Some(file)
 }
 
+/// [`try_lock_named`] を、取れるまで `limit` を上限に繰り返す。
+fn wait_lock_named(state_dir: &Path, name: &str, limit: Duration) -> Option<fs::File> {
+    let started = std::time::Instant::now();
+    loop {
+        let lock = try_lock_named(state_dir, name);
+        if lock.is_some() || started.elapsed() >= limit {
+            return lock;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// 同じ名前の取得済みファイルが検証に通らなければ消す。Velopack は同名のファイルがあると中身を見ずに
+/// 取得済みとするため、壊れたファイルは次の版まで残ってしまう。消せなければ失敗にする。
+fn discard_broken_package(
+    packages: &Path,
+    file_name: &str,
+    verify: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let failed = || "The broken update package could not be removed.".to_string();
+    // packages 直下の単一のファイル名だけを扱う。
+    if file_name.contains(['/', '\\', ':'])
+        || Path::new(file_name).file_name() != Some(std::ffi::OsStr::new(file_name))
+    {
+        return Err("The update package name is not a plain file name.".into());
+    }
+    let package = packages.join(file_name);
+    match fs::symlink_metadata(&package) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(meta) if meta.is_file() && !crate::storage::is_link(&meta) => match verify(&package) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                log_line(&format!(
+                    "download: discarding the previous package: {error}"
+                ));
+                fs::remove_file(&package).map_err(|_| failed())
+            }
+        },
+        _ => Err(failed()),
+    }
+}
+
 /// 確認・取得を1回行う。新版があれば取得だけして、適用はしない。
 fn check_and_download() -> Result<String> {
     let manager = manager()?;
@@ -614,6 +698,14 @@ fn check_and_download() -> Result<String> {
         .map_err(|_| "The update feed could not be checked.".to_string())?;
     Ok(match check {
         UpdateCheck::UpdateAvailable(info) => {
+            let packages = locate()
+                .ok_or_else(|| "The Velopack install folder is unavailable.".to_string())?
+                .get_packages_dir();
+            discard_broken_package(
+                &packages,
+                &info.TargetFullRelease.FileName,
+                trust::verify_package,
+            )?;
             // 取得済みなら即座に戻る。Velopack が .partial から原子的に確定し、フィードのハッシュを照合する。
             manager
                 .download_updates(&info, None)
@@ -695,7 +787,8 @@ pub enum ApplyOutcome {
     Disabled,
     /// 保留中の更新が無い。
     NothingPending,
-    /// 導入先から他のプロセス（別セッションの MCP など）が動いているため、適用しなかった（次のログオンに回す）。
+    /// 導入先から他のプロセス（別セッションの MCP など）が動いているか、確認・取得の最中のため、適用しなかった
+    /// （次のログオンに回す）。
     Busy(Vec<u32>),
     /// 署名者などの検証に通らず、適用しなかった。
     Untrusted(String),
@@ -757,6 +850,12 @@ pub fn update_apply() -> Result<ApplyOutcome> {
     if !load_settings(&state_dir).auto_update {
         return Ok(ApplyOutcome::Disabled);
     }
+    // 確認・取得は同じロックの中で取得物を消すことがあるので、適用と重ねない。持たれていれば次の機会に回す。
+    // ロックはこの関数から戻るまで持つ。
+    let Some(_lock) = try_lock_named(&state_dir, LOCK_FILE) else {
+        log_line("update-apply: skipped, an update check or download is in progress");
+        return Ok(ApplyOutcome::Busy(Vec::new()));
+    };
     let manager = manager()?;
     let Some(pending) = manager.get_update_pending_restart() else {
         return Ok(ApplyOutcome::NothingPending);
@@ -810,6 +909,23 @@ pub fn welcome(first_run: bool) {
         .unwrap_or_else(|| PathBuf::from("plumivox"));
     // 案内は人が読むので、利用者の言語の辞書から引く（MCP の経路ではないので言語判定を走らせてよい）。
     println!("{}", tr("welcome.installed"));
+    // 直前の ensure_registered が残した状態を読み、登録できたものだけを「済み」と伝える。
+    let state_directory = state_dir();
+    let (state, mode, log) = match &state_directory {
+        Some(dir) => (
+            registration::load(dir),
+            load_settings(dir).mcp_registration,
+            dir.join(LOG_FILE).display().to_string(),
+        ),
+        None => (
+            Default::default(),
+            McpRegistration::Auto,
+            LOG_FILE.to_string(),
+        ),
+    };
+    for line in registration_lines(&state, mode, &executable, &log, connect::cli_available) {
+        println!("{line}");
+    }
     // 旧プラグイン（Codex・Claude Code）が有効なままなら、二重起動を避ける案内を出す（設定は書き換えない）。
     let legacy_tools = legacy::tool_labels(&legacy::detect());
     if !legacy_tools.is_empty() {
@@ -856,7 +972,7 @@ pub fn welcome(first_run: bool) {
             "{}",
             tr_with(
                 "welcome.setup_next",
-                &[("executable", &executable.display().to_string())]
+                &[("executable", &shell_path(&executable))]
             )
         );
     }
@@ -867,6 +983,78 @@ pub fn welcome(first_run: bool) {
         let mut ignored = String::new();
         let _ = std::io::stdin().lock().read_line(&mut ignored);
     }
+}
+
+/// 案内に出す MCP 登録の状態の行。CLI を、登録済み・省略（設定か Toolport）・未完了・CLI なしに分ける。
+fn registration_lines(
+    state: &registration::State,
+    mode: McpRegistration,
+    executable: &Path,
+    log: &str,
+    available: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    // 別の導入先の記録は、今の登録状態ではない。
+    let current = registration::saved_spelling(state, executable).is_some();
+    let mut groups: [Vec<&str>; 6] = Default::default();
+    for tool in connect::SETUP_TOOLS {
+        let label = if tool == "claude" {
+            "Claude Code"
+        } else {
+            "Codex"
+        };
+        let toolport = state
+            .skipped
+            .get(tool)
+            .is_some_and(|reason| reason.starts_with("toolport"));
+        let group = if current && state.disabled.contains(tool) {
+            5
+        } else if current && state.done.contains(tool) {
+            0
+        } else if mode == McpRegistration::Off {
+            1
+        } else if current && toolport && mode == McpRegistration::Auto {
+            2
+        } else if available(tool) {
+            3
+        } else {
+            4
+        };
+        groups[group].push(label);
+    }
+    let [registered, off, toolport, incomplete, no_cli, disabled] =
+        groups.map(|names| names.join(", "));
+    [
+        (
+            !registered.is_empty(),
+            tr_with("welcome.registered", &[("clients", &registered)]),
+        ),
+        (
+            !disabled.is_empty(),
+            tr_with("welcome.registration_disabled", &[("clients", &disabled)]),
+        ),
+        (
+            !off.is_empty(),
+            tr_with("welcome.registration_off", &[("clients", &off)]),
+        ),
+        (
+            !toolport.is_empty(),
+            tr_with("welcome.registration_toolport", &[("clients", &toolport)]),
+        ),
+        (
+            !incomplete.is_empty(),
+            tr_with(
+                "welcome.registration_incomplete",
+                &[("clients", &incomplete), ("log", log)],
+            ),
+        ),
+        (
+            !no_cli.is_empty(),
+            tr_with("welcome.registration_no_cli", &[("clients", &no_cli)]),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(shown, line)| shown.then_some(line))
+    .collect()
 }
 
 /// このプロセスの終了とともにコンソールが閉じるか（コンソールに付いているのが自分だけか）。
@@ -897,6 +1085,70 @@ mod tests {
 
     pub(crate) fn scratch(label: &str) -> TestDir {
         TestDir::new(label)
+    }
+
+    #[test]
+    fn welcome_reports_only_what_was_actually_registered() {
+        let executable = Path::new("plumivox-fixture");
+        let state = registration::State {
+            executable: Some(executable.display().to_string()),
+            done: ["claude".to_string()].into(),
+            skipped: [("codex".to_string(), "toolport".to_string())].into(),
+            ..Default::default()
+        };
+        let lines = |state: &registration::State, mode, cli: bool| {
+            registration_lines(state, mode, executable, "fixture.log", |_| cli)
+        };
+        let both = |key: &'static str| tr_with(key, &[("clients", "Claude Code, Codex")]);
+        let one = |key: &'static str, client: &str| tr_with(key, &[("clients", client)]);
+        assert_eq!(
+            lines(&state, McpRegistration::Auto, true),
+            [
+                one("welcome.registered", "Claude Code"),
+                one("welcome.registration_toolport", "Codex")
+            ]
+        );
+        let none = registration::State::default();
+        assert_eq!(
+            lines(&none, McpRegistration::Off, true),
+            [both("welcome.registration_off")]
+        );
+        assert_eq!(
+            lines(&none, McpRegistration::Auto, false),
+            [both("welcome.registration_no_cli")]
+        );
+        // 登録に失敗した（記録が残らない）ものと、direct で残った古い省略理由は未完了。
+        let incomplete = |clients: &str| {
+            tr_with(
+                "welcome.registration_incomplete",
+                &[("clients", clients), ("log", "fixture.log")],
+            )
+        };
+        assert_eq!(
+            lines(&none, McpRegistration::Auto, true),
+            [incomplete("Claude Code, Codex")]
+        );
+        assert_eq!(
+            lines(&state, McpRegistration::Direct, true),
+            [
+                one("welcome.registered", "Claude Code"),
+                incomplete("Codex")
+            ]
+        );
+        // 無効な登録を変えなかった CLI は `done` でも「済み」に含めない。
+        let disabled = registration::State {
+            done: ["claude".to_string(), "codex".to_string()].into(),
+            disabled: ["codex".to_string()].into(),
+            skipped: Default::default(),
+            ..state.clone()
+        };
+        assert_eq!(
+            lines(&disabled, McpRegistration::Auto, true),
+            [
+                one("welcome.registered", "Claude Code"),
+                one("welcome.registration_disabled", "Codex")
+            ]
+        );
     }
 
     #[test]
@@ -977,6 +1229,25 @@ mod tests {
         assert_eq!(load_settings(&dir).last_checked_at, Some(5));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn settings_that_cannot_be_read_are_not_overwritten() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch("settings-unreadable");
+        let path = dir.join(SETTINGS_FILE);
+        fs::write(&path, br#"{"auto_update":false}"#).unwrap();
+        // 読み取りは拒み、置き換えは許して開く（FILE_SHARE_DELETE）。
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(4)
+            .open(&path)
+            .unwrap();
+        let recorded = record_time(&dir, "last_checked_at", 7);
+        drop(held);
+        assert!(recorded.is_err());
+        assert_eq!(fs::read(&path).unwrap(), br#"{"auto_update":false}"#);
+    }
+
     #[test]
     fn a_future_time_is_due_so_a_rewound_clock_never_stops_checks() {
         // 時計の巻き戻しや手編集で時刻が未来になっても、永久に確認しない状態にならない（固有の契約）。
@@ -1052,6 +1323,33 @@ mod tests {
     }
 
     #[test]
+    fn only_a_package_that_fails_verification_is_discarded() {
+        let dir = scratch("discard-package");
+        let package = dir.join("a.nupkg");
+        fs::write(&package, b"x").unwrap();
+        discard_broken_package(&dir, "a.nupkg", |_| Ok(())).unwrap();
+        assert!(package.is_file());
+        discard_broken_package(&dir, "a.nupkg", |_| Err("broken".into())).unwrap();
+        assert!(!package.exists());
+        // 無ければ何もしない。単一のファイル名と通常のファイル以外は失敗にする。
+        discard_broken_package(&dir, "a.nupkg", |_| panic!("verified nothing")).unwrap();
+        fs::create_dir(dir.join("folder.nupkg")).unwrap();
+        for name in [
+            "folder.nupkg",
+            "..",
+            "",
+            "sub/a.nupkg",
+            r"sub\a.nupkg",
+            "C:a",
+        ] {
+            assert!(
+                discard_broken_package(&dir, name, |_| Err("broken".into())).is_err(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn lock_is_exclusive_between_holders() {
         let dir = scratch("lock");
         let first = try_lock_named(&dir, LOCK_FILE).expect("first holder");
@@ -1061,6 +1359,19 @@ mod tests {
         );
         drop(first);
         assert!(try_lock_named(&dir, LOCK_FILE).is_some());
+    }
+
+    #[test]
+    fn waiting_for_a_lock_gives_up_at_the_limit_and_gets_a_released_one() {
+        let dir = scratch("lock-wait");
+        let first = try_lock_named(&dir, LOCK_FILE).expect("first holder");
+        assert!(wait_lock_named(&dir, LOCK_FILE, Duration::from_millis(120)).is_none());
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(first);
+        });
+        assert!(wait_lock_named(&dir, LOCK_FILE, Duration::from_secs(30)).is_some());
+        releaser.join().unwrap();
     }
 
     #[test]

@@ -414,6 +414,18 @@ mod windows_e2e {
             Ok(())
         }
 
+        /// 無効にした登録（codex の `enabled = false`）を置き、その内容を返す。
+        fn set_disabled(&self, tool: &str, command: &Path) -> Result<Value> {
+            let value = json!({"plumivox": {
+                "command": command.to_string_lossy(), "args": ["--stdio"], "enabled": false
+            }});
+            fs::write(
+                self.stub.join(format!("{tool}-mcp.json")),
+                serde_json::to_vec(&value)?,
+            )?;
+            Ok(value)
+        }
+
         fn set_faults(&self, faults: Value) -> Result<()> {
             fs::write(self.stub.join("faults.json"), serde_json::to_vec(&faults)?)?;
             Ok(())
@@ -635,7 +647,7 @@ mod windows_e2e {
                 let expected = [
                     "claude mcp get plumivox".to_string(),
                     format!("claude mcp add --scope user plumivox -- {exe_text} --stdio"),
-                    "codex mcp get plumivox".to_string(),
+                    "codex mcp get plumivox --json".to_string(),
                     format!("codex mcp add plumivox -- {exe_text} --stdio"),
                 ];
                 ensure!(
@@ -750,6 +762,16 @@ mod windows_e2e {
                 );
                 // Claude Code のゲートウェイが消えたら、更新の適用（ensure）で直接登録に戻す。Codex は提供中のまま。
                 fs::remove_file(&claude_json)?;
+                // 直接登録に戻すのに失敗したら、Toolport を理由とする省略を残さず未完了にする。
+                world.set_faults(json!({"claude": {"fail": ["add"]}}))?;
+                let (code, _) = world.update_apply(&toolport_install, false)?;
+                ensure!(code == 0, "--update-apply exited with {code}");
+                let state = world.registration();
+                ensure!(
+                    state["done"] == json!([]) && state["skipped"] == json!({"codex": "toolport"}),
+                    "a failed fallback must stay unfinished, not skipped: {state}"
+                );
+                world.set_faults(json!({}))?;
                 let (code, _) = world.update_apply(&toolport_install, false)?;
                 ensure!(code == 0, "--update-apply exited with {code}");
                 let exe = World::exe(&toolport_install);
@@ -793,7 +815,7 @@ mod windows_e2e {
                     "claude mcp get plumivox".to_string(),
                     "claude mcp remove plumivox --scope user".to_string(),
                     format!("claude mcp add --scope user plumivox -- {exe_text} --stdio"),
-                    "codex mcp get plumivox".to_string(),
+                    "codex mcp get plumivox --json".to_string(),
                 ];
                 ensure!(
                     lines.iter().map(|l| normal(l)).collect::<Vec<_>>()
@@ -851,6 +873,41 @@ mod windows_e2e {
             });
 
             case!(
+                "(17) a disabled codex entry is left alone by registration",
+                {
+                    let registration = world.state_dir().join("setup-registration.json");
+                    let own = World::exe(&second);
+                    for target in [&own, &world.legacy] {
+                        let entry = world.set_disabled("codex", target)?;
+                        fs::remove_file(&registration)?;
+                        let from = world.calls()?.len();
+                        let (code, value) = world.update_apply(&second, true)?;
+                        ensure!(code == 0, "{value}");
+                        let lines = world.call_lines(from)?;
+                        ensure!(
+                            !lines.iter().any(|line| line.starts_with("codex mcp add")
+                                || line.starts_with("codex mcp remove")),
+                            "a disabled entry was changed: {lines:?}"
+                        );
+                        ensure!(world.registry("codex") == entry, "{lines:?}");
+                        ensure!(
+                            world.registration()["done"] == json!(["claude", "codex"]),
+                            "{}",
+                            world.registration()
+                        );
+                        // 案内で「済み」と分けるため、無効で変えなかったことを残す。
+                        ensure!(
+                            world.registration()["disabled"] == json!(["codex"]),
+                            "{}",
+                            world.registration()
+                        );
+                    }
+                    world.set_registry("codex", Some(&own))?;
+                    Ok(())
+                }
+            );
+
+            case!(
                 "(15) a launch without arguments answers before registration ends and keeps it on EOF",
                 {
                     let registration = world.state_dir().join("setup-registration.json");
@@ -898,6 +955,8 @@ mod windows_e2e {
                     let from = world.calls()?.len();
                     let (code, value) = world.update_apply(&second, true)?;
                     ensure!(code == 0 && value["status"] == "nothingPending", "{value}");
+                    // 壊れた設定は作り直し、そのことを診断ログに1行だけ残す。
+                    fs::write(world.state_dir().join("app-update.json"), b"{ broken")?;
                     let log_before = world.log().len();
                     // McpClient は標準出力の非 JSON-RPC の行を失敗として扱う（initialize の成功も確かめる）。
                     let mut client = world.mcp(&second).await?;
@@ -914,6 +973,11 @@ mod windows_e2e {
                     })
                     .await?;
                     client.close().await?;
+                    let log = world.log()[log_before..].to_string();
+                    ensure!(
+                        log.matches("app-update.json was not valid JSON").count() == 1,
+                        "the broken settings were not reported once: {log}"
+                    );
                     let lines = world.call_lines(from)?;
                     ensure!(
                         lines.is_empty(),
@@ -970,6 +1034,11 @@ mod windows_e2e {
                         world.state_dir().join("app-update.json"),
                         b"{\"auto_update\":true}\n",
                     )?;
+                    // 同じ名前の壊れたファイルは、取得済みとみなさず取り直す。
+                    let package = second
+                        .join("packages")
+                        .join(format!("{PACK_ID}-9.0.1-full.nupkg"));
+                    fs::write(&package, b"broken")?;
                     let log_before = world.log().len();
                     // 以降の (5)(7) は取得済みの未署名パッケージに対する適用を見るので、取得の間だけ許可する。
                     let mut vars = world.vars.clone();
@@ -992,11 +1061,8 @@ mod windows_e2e {
                         "the update was checked more than once: {log}"
                     );
                     ensure!(
-                        second
-                            .join("packages")
-                            .join(format!("{PACK_ID}-9.0.1-full.nupkg"))
-                            .is_file(),
-                        "the downloaded package is missing"
+                        fs::metadata(&package).is_ok_and(|meta| meta.is_file() && meta.len() > 6),
+                        "the downloaded package is missing or still broken"
                     );
                     Ok(())
                 }
@@ -1096,6 +1162,19 @@ mod windows_e2e {
             case!(
                 "(7) an unsigned package is refused without the test override",
                 {
+                    // 確認・取得が排他ロックを持っている間は、次の機会に回す。
+                    let lock = fs::OpenOptions::new()
+                        .create(true)
+                        .truncate(false)
+                        .write(true)
+                        .open(world.state_dir().join("app-update.lock"))?;
+                    lock.try_lock()?;
+                    let (code, value) = world.update_apply(&second, false)?;
+                    drop(lock);
+                    ensure!(
+                        code == 0 && value["status"] == "busy",
+                        "expected busy while locked: {code} {value}"
+                    );
                     let (code, value) = world.update_apply(&second, false)?;
                     ensure!(
                         code == 2 && value["status"] == "untrusted",
@@ -1181,6 +1260,20 @@ mod windows_e2e {
                             && world.registry("codex").get("plumivox").is_some(),
                         "unexpected registrations: {value}"
                     );
+                    // 解除が終わるまで、MCP の起動は登録も Run 値も作り直さない。
+                    let log_before = world.log().len();
+                    let mut client = world.mcp(&second).await?;
+                    wait_for(Duration::from_secs(60), "the registration check", || {
+                        Ok(world.registry("claude").get("plumivox").is_some()
+                            || world.log()[log_before..].contains("registration is suspended"))
+                    })
+                    .await?;
+                    client.close().await?;
+                    ensure!(
+                        world.registry("claude").get("plumivox").is_none()
+                            && run_value(&format!("{PACK_ID} Update"))?.is_none(),
+                        "a stdio launch restored the removed registration"
+                    );
                     // get の失敗は「登録なし」とみなさない（登録が残ったまま removed にしない）。
                     world.set_faults(json!({"codex": {"fail": ["get"]}}))?;
                     let (code, value) = apply()?;
@@ -1193,6 +1286,16 @@ mod windows_e2e {
                         "codex registration was removed: {value}"
                     );
                     world.set_faults(json!({}))?;
+                    // 引数なしの明示の起動は、解除をやめて登録し直す。
+                    let (code, stdout, stderr) =
+                        run(world.command(&World::exe(&second)), Duration::from_secs(60))?;
+                    ensure!(
+                        world.registry("claude").get("plumivox").is_some()
+                            && run_value(&format!("{PACK_ID} Update"))?.is_some(),
+                        "a launch without arguments did not register again ({code}): {stdout} {stderr}"
+                    );
+                    // 自分を指す無効な登録も外す。
+                    world.set_disabled("codex", &World::exe(&second))?;
                     let (code, value) = apply()?;
                     ensure!(
                         code == 0 && value["status"] == "removed",
@@ -1286,6 +1389,13 @@ mod windows_e2e {
                     evidence.insert(
                         format!("install-left:{}", install.display()),
                         json!(remaining),
+                    );
+                }
+                let state_dir = normal(&world.state_dir().to_string_lossy());
+                for call in world.calls()? {
+                    ensure!(
+                        normal(call["cwd"].as_str().unwrap_or("")) == state_dir,
+                        "a CLI ran outside the state folder: {call}"
                     );
                 }
                 let after = production_snapshot()?;

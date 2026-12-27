@@ -13,12 +13,15 @@ Windows x64 or an Apple Silicon Mac, Google Chrome, and Claude Code or Codex. No
 - **Windows:** run [PlumivoxApp-win-Setup.exe](https://plumivox-updates.kagayoi.com/velopack/PlumivoxApp-win-Setup.exe) (signed, per-user). It installs to `%LOCALAPPDATA%\PlumivoxApp\current\plumivox.exe` and registers the MCP server `plumivox` (`--stdio`) with the `claude` and `codex` CLIs on PATH. Updates apply at logon, never while Plumivox runs (`{"auto_update": false}` in `app-update\app-update.json` disables them). Uninstall under Settings > Apps; settings and profiles are kept.
 - **macOS:** `codex plugin marketplace add https://github.com/1llum1n4t1s/Plumivox.git --ref main`, then `codex plugin add plumivox@plumivox-local`. Update with `codex plugin marketplace upgrade plumivox-local`.
 - **Toolport:** Setup skips direct registration when Toolport already serves Plumivox (`mcp_registration`: `auto`, `direct`, `off`). Otherwise add a stdio server yourself (`--stdio`, timeout 300000 ms).
+- **Removing the old plugin (Windows Setup):** if Setup warns that the old plugin is still enabled, remove it with `codex plugin remove plumivox@plumivox-local` (Codex) or `claude plugin uninstall plumivox@plumivox-local` (Claude Code). To turn off only its MCP server in Codex, add `[plugins."plumivox@plumivox-local".mcp_servers.plumivox]` with `enabled = false` to `~/.codex/config.toml`; in Claude Code, disable the plugin with `claude plugin disable plumivox@plumivox-local`.
 
 ## Initial setup
 
-1. `plumivox.exe --setup` registers the account (setting name, X user name without `@`). `--set-default-account <name>` changes only the default.
-2. `plumivox --login [--account NAME]` opens the account's dedicated Chrome. Sign in by hand, then close it. Without a command: the AI calls `login_account`, which opens the same window; tell the AI when you have signed in and closed it.
-3. `plumivox --setup --check` verifies local settings without Chrome or network. Then have the AI call `list_accounts` and `check_session`.
+The commands below are for the Windows Setup version, run in PowerShell. It is not on PATH, so use the same full path wherever this README writes `plumivox --…`. On macOS, use `"$pluginRoot/dist/plumivox"` (see the setup guide).
+
+1. `& "$env:LOCALAPPDATA\PlumivoxApp\current\plumivox.exe" --setup` registers the account (setting name, X user name without `@`). `--set-default-account <name>` changes only the default.
+2. `& "$env:LOCALAPPDATA\PlumivoxApp\current\plumivox.exe" --login [--account NAME]` opens the account's dedicated Chrome. Sign in by hand, then close it (on macOS, quit it with Cmd+Q). Without a command: the AI calls `login_account`, which opens the same window; tell the AI when you have signed in and closed it.
+3. `& "$env:LOCALAPPDATA\PlumivoxApp\current\plumivox.exe" --setup --check` verifies local settings without Chrome or network. Then have the AI call `list_accounts` and `check_session`.
 
 See the [setup guide](docs/setup.md) and [account configuration](docs/configuration.md).
 

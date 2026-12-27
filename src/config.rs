@@ -242,6 +242,11 @@ fn config_unavailable() -> AppError {
     )
 }
 
+/// 設定ファイル自体が無いときの文言（コードは同じ `CONFIG_UNAVAILABLE`）。CLI はこの文言で見分けて訳す。
+/// MCP の応答に出るので、パスもコマンド名も書かない。
+pub(crate) const SETTINGS_MISSING: &str =
+    "The account settings do not exist yet. Set up an account first.";
+
 /// ブラウザ方式のアカウント（選択済み）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XAccount {
@@ -429,7 +434,10 @@ impl AccountStore {
         // 読込み前にもサイズを確認し、異常な設定で巨大な領域を確保しない。
         let file = tokio::fs::File::open(&self.source)
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|failure| match failure.kind() {
+                std::io::ErrorKind::NotFound => error("CONFIG_UNAVAILABLE", SETTINGS_MISSING),
+                _ => unavailable(),
+            })?;
         let metadata = file.metadata().await.map_err(|_| unavailable())?;
         if metadata.len() > MAX_BYTES as u64 {
             return Err(unavailable());
@@ -442,7 +450,7 @@ impl AccountStore {
         if bytes.len() > MAX_BYTES {
             return Err(unavailable());
         }
-        parse_document(&bytes, fields).map_err(|_| unavailable())
+        parse_document(crate::app_update::without_bom(&bytes), fields).map_err(|_| unavailable())
     }
 
     /// ブラウザ方式用の読み込み。`x_accounts` か旧 `twitterapi_io` のどちらかの節が要る。
@@ -464,14 +472,18 @@ impl AccountStore {
     /// 明示の名前 → 環境変数 → 起動時の既定、の順の指定（無ければ設定ファイル側の既定へ進む）。
     /// 環境変数と起動時の既定は、空（空白だけを含む）なら未設定と同じに扱う。
     fn requested_name(&self, account: Option<&str>) -> Option<String> {
+        self.requested_name_with(account, std::env::var("PLUMIVOX_DEFAULT_ACCOUNT").ok())
+    }
+
+    fn requested_name_with(
+        &self,
+        account: Option<&str>,
+        environment: Option<String>,
+    ) -> Option<String> {
         let given = |value: String| (!value.trim().is_empty()).then_some(value);
         account
             .map(str::to_owned)
-            .or_else(|| {
-                std::env::var("PLUMIVOX_DEFAULT_ACCOUNT")
-                    .ok()
-                    .and_then(given)
-            })
+            .or_else(|| environment.and_then(given))
             .or_else(|| self.profile.clone().and_then(given))
     }
 
@@ -598,48 +610,14 @@ mod tests {
             "plumivox":{"managed_proxy":{"ssh_host":"h"}}
         }"#;
 
-        macro_rules! never_loaded {
-            ($($name:ident: $secret:expr,)*) => {$(
-                #[test]
-                fn $name() {
-                    let text = parse(SECRET_DOCUMENT).unwrap().to_string();
-                    assert!(!text.contains($secret), "{text}");
-                }
-            )*};
-        }
-
-        never_loaded! {
-            a_secret_value_is_not_loaded: "secret",
-            an_api_key_field_is_not_loaded: "api_key",
-            a_password_field_is_not_loaded: "password",
-            a_totp_field_is_not_loaded: "totp",
-            a_cookie_field_is_not_loaded: "cookie",
-            a_proxy_field_is_not_loaded: "proxy",
-            an_email_field_is_not_loaded: "email",
-            the_old_plumivox_section_is_not_loaded: "plumivox",
-        }
-
         #[test]
-        fn the_default_account_of_the_legacy_section_is_kept() {
-            let document = parse(SECRET_DOCUMENT).unwrap();
-            assert_eq!(document["twitterapi_io"]["default_account"], "main");
-        }
-
-        #[test]
-        fn a_legacy_account_keeps_only_the_user_name() {
-            let document = parse(SECRET_DOCUMENT).unwrap();
+        fn only_the_allowed_fields_of_the_account_sections_are_loaded() {
             assert_eq!(
-                document["twitterapi_io"]["main"],
-                json!({"user_name":"legacy_user"})
-            );
-        }
-
-        #[test]
-        fn a_new_account_keeps_only_the_user_name() {
-            let document = parse(SECRET_DOCUMENT).unwrap();
-            assert_eq!(
-                document["x_accounts"]["main"],
-                json!({"user_name":"new_user"})
+                parse(SECRET_DOCUMENT).unwrap(),
+                json!({
+                    "twitterapi_io":{"default_account":"main","main":{"user_name":"legacy_user"}},
+                    "x_accounts":{"default_account":"main","main":{"user_name":"new_user"}}
+                })
             );
         }
 
@@ -650,14 +628,6 @@ mod tests {
             )
             .unwrap();
             assert_eq!(picked(&legacy_only, None).unwrap().user_name, "legacy_user");
-        }
-
-        #[test]
-        fn the_top_level_keeps_only_the_two_sections() {
-            let document = parse(SECRET_DOCUMENT).unwrap();
-            let mut keys: Vec<_> = document.as_object().unwrap().keys().cloned().collect();
-            keys.sort();
-            assert_eq!(keys, ["twitterapi_io", "x_accounts"]);
         }
 
         #[test]
@@ -1125,35 +1095,41 @@ mod tests {
     mod requested_name {
         use super::*;
 
-        fn env_is_unset() -> bool {
-            std::env::var_os("PLUMIVOX_DEFAULT_ACCOUNT").is_none()
-        }
-
         #[test]
         fn an_explicit_name_wins() {
             let store = AccountStore::new(None, Some("main".into()), None);
             assert_eq!(
-                store.requested_name(Some("given")).as_deref(),
+                store
+                    .requested_name_with(Some("given"), Some("from-env".into()))
+                    .as_deref(),
                 Some("given")
             );
         }
 
         #[test]
+        fn the_environment_beats_the_startup_default() {
+            let store = AccountStore::new(None, Some("main".into()), None);
+            assert_eq!(
+                store
+                    .requested_name_with(None, Some("from-env".into()))
+                    .as_deref(),
+                Some("from-env")
+            );
+        }
+
+        #[test]
         fn a_blank_startup_default_counts_as_unset() {
-            if !env_is_unset() {
-                return;
-            }
             let store = AccountStore::new(None, Some("  ".into()), None);
-            assert_eq!(store.requested_name(None), None);
+            assert_eq!(store.requested_name_with(None, Some(" ".into())), None);
         }
 
         #[test]
         fn the_startup_default_is_used_when_nothing_else_is_given() {
-            if !env_is_unset() {
-                return;
-            }
             let store = AccountStore::new(None, Some("main".into()), None);
-            assert_eq!(store.requested_name(None).as_deref(), Some("main"));
+            assert_eq!(
+                store.requested_name_with(None, None).as_deref(),
+                Some("main")
+            );
         }
     }
 }

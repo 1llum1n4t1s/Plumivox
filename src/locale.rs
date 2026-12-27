@@ -16,6 +16,7 @@
 // MCP の処理から `tr` を呼ばないこと（判定は初回の `tr` 呼び出しまで遅らせてある）。
 // 1プロセスで判定は1回だけ行い、結果を使い回す。手本は Remnifold の native/src/locale.rs。
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,6 +241,38 @@ pub fn fill(template: &str, values: &[(&str, &str)]) -> String {
     result
 }
 
+/// 端末へ貼り付けて実行できる形のパス。導入先は PATH に無いので、コマンドの案内にはこの形を使う。
+/// 安全な文字だけなら裸で、それ以外は Windows では PowerShell の `& '…'`、Unix では単一引用符で囲む。
+/// 画面の案内専用（MCP の応答・ログには出さない）。
+pub fn shell_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    let separators = if cfg!(windows) { "\\/:._-" } else { "/:._-" };
+    if text
+        .chars()
+        .all(|c| c.is_alphanumeric() || separators.contains(c))
+    {
+        return text;
+    }
+    if cfg!(windows) {
+        // PowerShell は曲がった引用符（U+2018〜U+201B）も単一引用符として扱うので、同じく二重にする。
+        let mut quoted = String::new();
+        for c in text.chars() {
+            quoted.push(c);
+            if matches!(c, '\'' | '\u{2018}'..='\u{201B}') {
+                quoted.push(c);
+            }
+        }
+        format!("& '{quoted}'")
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
+}
+
+/// 実行中の実行ファイルを呼ぶ、案内用の書き方（[`shell_path`]）。
+pub fn current_command() -> String {
+    std::env::current_exe().map_or_else(|_| "plumivox".to_owned(), |path| shell_path(&path))
+}
+
 /// 現在の言語でキーの文言を返し、プレースホルダーを置き換える。
 pub fn tr_with(key: &'static str, values: &[(&str, &str)]) -> String {
     fill(tr(key), values)
@@ -250,6 +283,30 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_path_is_quoted_only_when_the_shell_needs_it() {
+        #[cfg(windows)]
+        let cases = [
+            (
+                r"C:\tools\plumivox-1.2\plumivox.exe",
+                r"C:\tools\plumivox-1.2\plumivox.exe",
+            ),
+            (r"C:\my tools\p.exe", r"& 'C:\my tools\p.exe'"),
+            (r"C:\it's\p.exe", r"& 'C:\it''s\p.exe'"),
+            (r"C:\$x\p.exe", r"& 'C:\$x\p.exe'"),
+        ];
+        #[cfg(not(windows))]
+        let cases = [
+            ("/opt/plumivox-1.2/plumivox", "/opt/plumivox-1.2/plumivox"),
+            ("/opt/my tools/p", "'/opt/my tools/p'"),
+            ("/opt/it's/p", r"'/opt/it'\''s/p'"),
+            ("/opt/$x/p", "'/opt/$x/p'"),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(shell_path(Path::new(path)), expected, "{path}");
+        }
+    }
 
     mod parse {
         use super::*;

@@ -13,12 +13,15 @@ Windows x64またはApple Silicon Mac、Google Chrome、そしてClaude Codeま�
 - **Windows：** [PlumivoxApp-win-Setup.exe](https://plumivox-updates.kagayoi.com/velopack/PlumivoxApp-win-Setup.exe)を実行します（署名付き・ユーザー単位）。`%LOCALAPPDATA%\PlumivoxApp\current\plumivox.exe`に導入し、PATH上の`claude`と`codex`のCLIにMCPサーバー`plumivox`（`--stdio`）を登録します。更新はログオン時に適用され、Plumivoxの実行中には適用されません（`app-update\app-update.json`の`{"auto_update": false}`で無効にできます）。アンインストールは［設定］>［アプリ］から行います。設定とプロファイルは残ります。
 - **macOS：** `codex plugin marketplace add https://github.com/1llum1n4t1s/Plumivox.git --ref main`を実行し、続けて`codex plugin add plumivox@plumivox-local`を実行します。更新は`codex plugin marketplace upgrade plumivox-local`です。
 - **Toolport：** ToolportがすでにPlumivoxを提供している場合、Setupは直接の登録を行いません（`mcp_registration`：`auto`・`direct`・`off`）。そうでない場合は、stdioサーバー（`--stdio`、タイムアウト300000ミリ秒）を自分で追加してください。
+- **旧プラグイン版を外す（Windows の Setup 版）：** 旧プラグインが有効なままという警告が出たら、`codex plugin remove plumivox@plumivox-local`（Codex）または `claude plugin uninstall plumivox@plumivox-local`（Claude Code）で外します。Codex で MCP だけを無効にするには、`~/.codex/config.toml` に `[plugins."plumivox@plumivox-local".mcp_servers.plumivox]` と `enabled = false` を追加します。Claude Code では `claude plugin disable plumivox@plumivox-local` でプラグインを無効にします。
 
 ## 初期設定
 
-1. `plumivox.exe --setup`でアカウントを登録します（設定名と、`@`を除いたXのユーザー名）。`--set-default-account <name>`は既定のアカウントだけを変更します。
-2. `plumivox --login [--account NAME]`で、そのアカウント専用のChromeを開きます。手でログインしてから閉じます。コマンドを使わない場合は、AIが`login_account`で同じ窓を開きます。ログインして窓を閉じたら、AIに伝えてください。
-3. `plumivox --setup --check`は、Chromeもネットワークもなしにローカルの設定を確認します。その後、AIに`list_accounts`と`check_session`を呼ばせます。
+以下のコマンドは、Windows の Setup 版を PowerShell で実行する場合の書き方です。PATH には無いので、この README で `plumivox --…` と書いた箇所も同じフルパスで実行してください。macOS では `"$pluginRoot/dist/plumivox"` を使います（セットアップ手順を参照）。
+
+1. `& "$env:LOCALAPPDATA\PlumivoxApp\current\plumivox.exe" --setup`でアカウントを登録します（設定名と、`@`を除いたXのユーザー名）。`--set-default-account <name>`は既定のアカウントだけを変更します。
+2. `& "$env:LOCALAPPDATA\PlumivoxApp\current\plumivox.exe" --login [--account NAME]`で、そのアカウント専用のChromeを開きます。手でログインしてから閉じます（macOS では Cmd+Q で終了します）。コマンドを使わない場合は、AIが`login_account`で同じ窓を開きます。ログインして窓を閉じたら、AIに伝えてください。
+3. `& "$env:LOCALAPPDATA\PlumivoxApp\current\plumivox.exe" --setup --check`は、Chromeもネットワークもなしにローカルの設定を確認します。その後、AIに`list_accounts`と`check_session`を呼ばせます。
 
 [セットアップガイド](docs/setup.md)と[アカウント設定](docs/configuration.md)を参照してください。
 

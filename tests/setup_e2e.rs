@@ -269,6 +269,14 @@ async fn rejection_log_roundtrip(suite: &Suite) -> Result<()> {
         code == Some(0) && shown.contains("provider-rejections.jsonl"),
         "{all}"
     );
+    // 導入先は PATH に無いので、案内のコマンドは実行中の実行ファイルのパスで書く。
+    let command = |args: &str| format!("{} {args}", binary().display());
+    for args in ["show", "off", "clear"] {
+        ensure!(
+            shown.contains(&command(&format!("--rejection-log {args}"))),
+            "{shown}"
+        );
+    }
     let value: Value = serde_json::from_slice(&fs::read(&setting)?)?;
     let (until, at) = (
         value["enabled_until"].as_u64(),
@@ -297,8 +305,9 @@ async fn rejection_log_roundtrip(suite: &Suite) -> Result<()> {
         "old line not pruned"
     );
     // off: 記録は残し、有効化だけ止める。
-    let (code, _, _) = run(&["--rejection-log", "off"]).await?;
+    let (code, shown, _) = run(&["--rejection-log", "off"]).await?;
     ensure!(code == Some(0) && log.exists(), "off removed the log");
+    ensure!(shown.contains(&command("--rejection-log clear")), "{shown}");
     let value: Value = serde_json::from_slice(&fs::read(&setting)?)?;
     ensure!(
         value["enabled_until"]
@@ -326,6 +335,123 @@ async fn rejection_log_roundtrip(suite: &Suite) -> Result<()> {
     Ok(())
 }
 
+/// 標準入力へ答えを渡して実行する。
+async fn answered(args: &[&str], env: &[(String, String)], input: &str) -> Result<(i32, String)> {
+    use tokio::io::AsyncWriteExt;
+    let mut command = tokio::process::Command::new(binary());
+    clean(&mut command);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    command
+        .args(args)
+        .envs(env.iter().cloned())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let mut stdin = child.stdin.take().context("Missing stdin")?;
+    // 質問の前に終わる実行では書き込みが失敗してよい。
+    let _ = stdin.write_all(input.as_bytes()).await;
+    drop(stdin);
+    let out = tokio::time::timeout(Duration::from_secs(35), child.wait_with_output()).await??;
+    Ok((out.status.code().context("Killed")?, text(&out)))
+}
+
+/// 既定の場所ではない設定ファイルでの案内（実行できるコマンド・環境変数・登録済みの設定名）と、
+/// BOM 付き・存在しない・壊れた設定ファイルの扱い。Chrome は起動しない。
+async fn guidance_and_bom(suite: &Suite) -> Result<()> {
+    let base = suite.output().join("guidance");
+    fs::create_dir_all(base.join("home"))?;
+    let settings = base.join("settings.json");
+    let target = settings.display().to_string();
+    let state = base.join("state");
+    let env: Vec<(String, String)> = [
+        ("PLUMIVOX_STATE_DIR", state.clone()),
+        ("HOME", base.join("home")),
+        ("USERPROFILE", base.join("home")),
+        ("LOCALAPPDATA", base.join("local")),
+    ]
+    .map(|(k, v)| (k.to_string(), v.display().to_string()))
+    .into();
+    let with_settings = |path: &Path| {
+        let mut env = env.clone();
+        env.push(("PLUMIVOX_SECRETS_FILE".into(), path.display().to_string()));
+        env
+    };
+    let add = |account: &'static str| {
+        [
+            "--setup",
+            "--settings-path",
+            target.as_str(),
+            "--account",
+            account,
+            "--no-login",
+        ]
+    };
+    let command = |args: &str| format!("{} {args}", binary().display());
+
+    // 設定ファイルが無いときと壊れているときは、文言を分ける。
+    for args in [&["--login"][..], &["--setup", "--check"][..]] {
+        let (code, out) = answered(args, &with_settings(&base.join("absent.json")), "").await?;
+        ensure!(
+            code == 1 && out.contains("まだありません") && out.contains(&command("--setup")),
+            "missing settings: {out}"
+        );
+        let broken = base.join("broken.json");
+        fs::write(&broken, "invalid JSON")?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&broken, fs::Permissions::from_mode(0o600))?;
+        }
+        let (code, out) = answered(args, &with_settings(&broken), "").await?;
+        ensure!(
+            code == 1 && !out.contains("まだありません"),
+            "broken settings: {out}"
+        );
+    }
+
+    let (code, out) = answered(&add("Main"), &env, "first_user\n").await?;
+    ensure!(
+        code == 0
+            && out.contains(&command("--login --account Main"))
+            && out.contains(&command("--setup --check"))
+            && out.contains("PLUMIVOX_SECRETS_FILE")
+            && out.contains(&target),
+        "guidance: {out}"
+    );
+    // 大小違いの設定名は、登録済みの名前で案内する。
+    let (code, out) = answered(&add("main"), &env, "").await?;
+    ensure!(
+        code == 1
+            && out.contains("SETTINGS_EXISTS")
+            && out.contains(&command("--login --account Main")),
+        "existing account: {out}"
+    );
+    // BOM 付きの設定ファイルを読み、既存の内容を失わずに追加する。
+    let mut bytes = b"\xef\xbb\xbf".to_vec();
+    bytes.extend(fs::read(&settings)?);
+    fs::write(&settings, &bytes)?;
+    ensure!(names(None, Some(&settings), &env, &state).await? == ["Main"]);
+    let mut second = add("second").to_vec();
+    second.extend(["--default-account", "Main"]);
+    // 環境変数で同じ場所を指しているときは、環境変数の案内を足さない。
+    let (code, out) = answered(&second, &with_settings(&settings), "second_user\n").await?;
+    ensure!(
+        code == 0 && !out.contains("PLUMIVOX_SECRETS_FILE"),
+        "append to a BOM file: {out}"
+    );
+    ensure!(
+        document(&settings)?
+            == json!({"x_accounts":{
+                "Main":{"user_name":"first_user"},
+                "second":{"user_name":"second_user"},
+                "default_account":"Main"
+            }})
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn rejection_log_cli_roundtrip() -> Result<()> {
     let mut suite = Suite::new("PLUMIVOX_SETUP_E2E_OUTPUT_DIR", "rejection-log-cli")?;
@@ -341,6 +467,11 @@ async fn platform_setup_contract() -> Result<()> {
     suite.record("cli-text-follows-language-settings", result);
     let result = frozen_selection(&suite).await;
     suite.record("portable-source-priority-and-frozen-selection", result);
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let result = guidance_and_bom(&suite).await;
+        suite.record("guidance-commands-and-bom-settings", result);
+    }
     #[cfg(windows)]
     windows::run(&mut suite).await?;
     #[cfg(target_os = "macos")]

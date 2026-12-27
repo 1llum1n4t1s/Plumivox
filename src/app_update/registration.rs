@@ -135,6 +135,10 @@ pub struct State {
     pub legacy: BTreeSet<String>,
     /// 直接登録を省いた CLI と理由（`toolport` / `off`）。`done`（直接登録済み）とは別で、古い状態ファイルでは空。
     pub skipped: BTreeMap<String, String>,
+    /// 解除に失敗が残っている（状態の `unregistering`）。印の実行ファイルが自分の間は何も登録しない（[`suspended`]）。
+    pub unregistering: bool,
+    /// 無効な登録があったため変えずに完了扱いにした CLI（`done` にも入る）。案内で「済み」と分けるための記録。
+    pub disabled: BTreeSet<String>,
 }
 
 /// 何をするか。
@@ -191,6 +195,17 @@ pub fn parse(bytes: &[u8]) -> State {
                     .collect()
             })
             .unwrap_or_default(),
+        unregistering: value["unregistering"].as_bool().unwrap_or(false),
+        disabled: value["disabled"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -210,6 +225,8 @@ fn save(state_dir: &Path, state: &State) -> super::Result<()> {
         "logon": state.logon,
         "legacyPlugins": state.legacy.iter().collect::<Vec<_>>(),
         "skipped": state.skipped,
+        "unregistering": state.unregistering,
+        "disabled": state.disabled.iter().collect::<Vec<_>>(),
     });
     let mut bytes = serde_json::to_vec_pretty(&value).map_err(|_| "JSON".to_string())?;
     bytes.push(b'\n');
@@ -224,6 +241,32 @@ pub fn forget(state_dir: &Path) -> std::io::Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+/// 解除を始める前に「解除中」の印を付ける。登録時の綴りが今と同じ実体なら、その綴りを残す。
+pub fn suspend(state_dir: &Path, executable: &Path) -> super::Result<()> {
+    let mut state = load(state_dir);
+    if saved_spelling(&state, executable).is_none() {
+        state.executable = Some(executable.to_string_lossy().into_owned());
+    }
+    state.unregistering = true;
+    save(state_dir, &state)
+}
+
+/// 「解除中」の印があれば消す。外したかもしれない登録と Run 値を作り直すよう、登録済みの記録は捨てる。
+pub fn resume(state_dir: &Path) -> super::Result<()> {
+    let state = load(state_dir);
+    if !state.unregistering {
+        return Ok(());
+    }
+    let executable = state.executable;
+    save(
+        state_dir,
+        &State {
+            executable,
+            ..State::default()
+        },
+    )
 }
 
 /// 1つの CLI についての判断。
@@ -387,12 +430,24 @@ pub(super) fn saved_spelling(state: &State, executable: &Path) -> Option<PathBuf
         .filter(|saved| logon::same_executable(saved, executable))
 }
 
+/// 「解除中」の印が今の導入を止めるか。印は、付けた実行ファイルと同じ実体にだけ効く。同じ packId の別の導入は
+/// 印を無視し、新しい導入（`fresh`）として状態を作り直す。
+fn suspended(state: &State, executable: &Path) -> bool {
+    state.unregistering && saved_spelling(state, executable).is_some()
+}
+
 /// 必要なら登録する。`label` は診断ログの見出し。失敗は例外にせず、診断ログにだけ残す。
 ///
 /// 登録の要否とは別に、旧プラグイン（[`legacy`]）が有効なままかも毎回確かめる（設定ファイルを2つ読むだけ）。
 /// 前回の記録と違うときだけ状態ファイルへ書き、警告を診断ログへ出す。Codex・Claude Code の設定は読むだけで、
 /// 書き換えない。
 pub fn ensure(state_dir: &Path, context: &SetupContext, label: &str) {
+    if suspended(&load(state_dir), &context.executable) {
+        log_line(&format!(
+            "{label}: unregistration is incomplete; registration is suspended"
+        ));
+        return;
+    }
     let executable = context.executable.to_string_lossy().into_owned();
     let detected = legacy::detect();
     let settings = super::load_settings(state_dir);
@@ -424,6 +479,9 @@ pub fn ensure(state_dir: &Path, context: &SetupContext, label: &str) {
     };
     // ロックを取る間に他のプロセスが終えていることがある。読み直して決め直す。
     let previous = load(state_dir);
+    if suspended(&previous, &context.executable) {
+        return;
+    }
     // 判定したクライアントの結果を覚え、登録処理が動いた回に記録する。
     let detections = RefCell::new(BTreeMap::new());
     let plan = plan(
@@ -491,13 +549,23 @@ pub fn ensure(state_dir: &Path, context: &SetupContext, label: &str) {
     for outcome in
         connect::register_tools_for_setup(&context.executable, saved.as_deref(), &plan.tools)
     {
+        // 直接登録を試みたら、省いた理由は残さない（失敗は未完了として扱う）。
+        state.skipped.remove(outcome.tool);
         if outcome.done {
             state.done.insert(outcome.tool.to_string());
-            state.skipped.remove(outcome.tool);
         } else {
             state.done.remove(outcome.tool);
         }
+        if outcome.disabled {
+            state.disabled.insert(outcome.tool.to_string());
+        } else {
+            state.disabled.remove(outcome.tool);
+        }
         log_line(&format!("{label}: {}", outcome.line));
+    }
+    // 解除がロックを待ち切れずに印を付けていたら、古い状態の複製で上書きしない。
+    if suspended(&load(state_dir), &context.executable) {
+        return;
     }
     if let Err(error) = save(state_dir, &state) {
         log_line(&format!("{label}: registration state not saved: {error}"));
@@ -526,6 +594,8 @@ mod tests {
             logon: true,
             legacy: BTreeSet::new(),
             skipped: BTreeMap::new(),
+            unregistering: false,
+            disabled: BTreeSet::new(),
         }
     }
 
@@ -1028,6 +1098,17 @@ mod tests {
     }
 
     #[test]
+    fn the_unregistration_mark_stops_only_the_executable_that_set_it() {
+        let marked = State {
+            unregistering: true,
+            ..registered()
+        };
+        assert!(suspended(&marked, Path::new(EXE)));
+        assert!(!suspended(&marked, Path::new("/elsewhere/plumivox")));
+        assert!(!suspended(&registered(), Path::new(EXE)));
+    }
+
+    #[test]
     fn state_round_trips_and_broken_files_mean_unregistered() {
         let dir = super::super::tests::scratch("registration");
         assert_eq!(load(&dir), State::default());
@@ -1038,9 +1119,31 @@ mod tests {
             logon: true,
             legacy: BTreeSet::from([legacy::entry("codex", "plumivox@plumivox-local")]),
             skipped: skipped(&[("claude", "toolport")]),
+            unregistering: false,
+            disabled: BTreeSet::from(["codex".to_string()]),
         };
         save(&dir, &state).unwrap();
         assert_eq!(load(&dir), state);
+        // 「解除中」の印は綴りを残し、消すときに登録済みの記録を捨てる（印が無ければ何も変えない）。
+        resume(&dir).unwrap();
+        assert_eq!(load(&dir), state);
+        suspend(&dir, Path::new(r"C:\A\current\plumivox.exe")).unwrap();
+        assert_eq!(
+            load(&dir),
+            State {
+                unregistering: true,
+                ..state.clone()
+            }
+        );
+        resume(&dir).unwrap();
+        assert_eq!(
+            load(&dir),
+            State {
+                executable: state.executable.clone(),
+                ..State::default()
+            }
+        );
+        save(&dir, &state).unwrap();
         let written: Value =
             serde_json::from_slice(&fs::read(dir.join(STATE_FILE)).unwrap()).unwrap();
         assert_eq!(written["skipped"], json!({"claude": "toolport"}));
@@ -1051,6 +1154,7 @@ mod tests {
         )
         .unwrap();
         assert!(load(&dir).skipped.is_empty());
+        assert!(load(&dir).disabled.is_empty());
         fs::write(
             dir.join(STATE_FILE),
             br#"{"executable":"x","skipped":{"claude":"toolport","codex":"weird","x":"toolport-foreign"}}"#,

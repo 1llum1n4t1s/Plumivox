@@ -13,12 +13,15 @@ Windows x64 或 Apple Silicon Mac、Google Chrome，以及 Claude Code 或 Codex
 - **Windows：** 執行 [PlumivoxApp-win-Setup.exe](https://plumivox-updates.kagayoi.com/velopack/PlumivoxApp-win-Setup.exe)（已簽署，依使用者安裝）。它會安裝到 `%LOCALAPPDATA%\PlumivoxApp\current\plumivox.exe`，並向 PATH 上的 `claude` 和 `codex` CLI 註冊 MCP 伺服器 `plumivox`（`--stdio`）。更新在登入時套用，絕不會在 Plumivox 執行時套用（在 `app-update\app-update.json` 中設定 `{"auto_update": false}` 可停用）。可在「設定」>「應用程式」中解除安裝；設定與設定檔會保留。
 - **macOS：** 執行 `codex plugin marketplace add https://github.com/1llum1n4t1s/Plumivox.git --ref main`，然後執行 `codex plugin add plumivox@plumivox-local`。使用 `codex plugin marketplace upgrade plumivox-local` 更新。
 - **Toolport：** 當 Toolport 已經提供 Plumivox 時，Setup 會略過直接註冊（`mcp_registration`：`auto`、`direct`、`off`）。否則請自行新增一個 stdio 伺服器（`--stdio`，逾時 300000 毫秒）。
+- **移除舊外掛版（Windows Setup 版）：** 若提示舊外掛仍為啟用狀態，請用 `codex plugin remove plumivox@plumivox-local`（Codex）或 `claude plugin uninstall plumivox@plumivox-local`（Claude Code）移除。在 Codex 中若只想停用其 MCP，請在 `~/.codex/config.toml` 加入 `[plugins."plumivox@plumivox-local".mcp_servers.plumivox]` 與 `enabled = false`；在 Claude Code 中用 `claude plugin disable plumivox@plumivox-local` 停用外掛。
 
 ## 初始設定
 
-1. `plumivox.exe --setup` 註冊帳號（設定名稱，以及不含 `@` 的 X 使用者名稱）。`--set-default-account <name>` 只變更預設帳號。
-2. `plumivox --login [--account NAME]` 開啟該帳號專用的 Chrome。手動登入，然後關閉它。不想使用指令時，AI 會呼叫 `login_account` 開啟同一個視窗；登入並關閉視窗後，請告訴 AI。
-3. `plumivox --setup --check` 在不使用 Chrome 和網路的情況下檢查本機設定。接著讓 AI 呼叫 `list_accounts` 和 `check_session`。
+以下指令適用於 Windows 的 Setup 版本，請在 PowerShell 中執行。它不在 PATH 中，因此本 README 中寫作 `plumivox --…` 的地方也請使用同一完整路徑。macOS 上請使用 `"$pluginRoot/dist/plumivox"`（見設定指南）。
+
+1. `& "$env:LOCALAPPDATA\PlumivoxApp\current\plumivox.exe" --setup` 註冊帳號（設定名稱，以及不含 `@` 的 X 使用者名稱）。`--set-default-account <name>` 只變更預設帳號。
+2. `& "$env:LOCALAPPDATA\PlumivoxApp\current\plumivox.exe" --login [--account NAME]` 開啟該帳號專用的 Chrome。手動登入，然後關閉它（macOS 上請用 Cmd+Q 結束）。不想使用指令時，AI 會呼叫 `login_account` 開啟同一個視窗；登入並關閉視窗後，請告訴 AI。
+3. `& "$env:LOCALAPPDATA\PlumivoxApp\current\plumivox.exe" --setup --check` 在不使用 Chrome 和網路的情況下檢查本機設定。接著讓 AI 呼叫 `list_accounts` 和 `check_session`。
 
 請參閱[設定指南](docs/setup.md)和[帳號設定](docs/configuration.md)。
 

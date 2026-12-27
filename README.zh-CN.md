@@ -13,12 +13,15 @@ Windows x64 或 Apple Silicon Mac、Google Chrome，以及 Claude Code 或 Codex
 - **Windows：** 运行 [PlumivoxApp-win-Setup.exe](https://plumivox-updates.kagayoi.com/velopack/PlumivoxApp-win-Setup.exe)（已签名，按用户安装）。它会安装到 `%LOCALAPPDATA%\PlumivoxApp\current\plumivox.exe`，并向 PATH 上的 `claude` 和 `codex` CLI 注册 MCP 服务器 `plumivox`（`--stdio`）。更新在登录时应用，绝不会在 Plumivox 运行时应用（在 `app-update\app-update.json` 中设置 `{"auto_update": false}` 可禁用）。可在“设置”>“应用”中卸载；设置和配置文件会保留。
 - **macOS：** 运行 `codex plugin marketplace add https://github.com/1llum1n4t1s/Plumivox.git --ref main`，然后运行 `codex plugin add plumivox@plumivox-local`。使用 `codex plugin marketplace upgrade plumivox-local` 更新。
 - **Toolport：** 当 Toolport 已经提供 Plumivox 时，Setup 会跳过直接注册（`mcp_registration`：`auto`、`direct`、`off`）。否则请自行添加一个 stdio 服务器（`--stdio`，超时 300000 毫秒）。
+- **移除旧插件版（Windows Setup 版）：** 如果提示旧插件仍处于启用状态，请用 `codex plugin remove plumivox@plumivox-local`（Codex）或 `claude plugin uninstall plumivox@plumivox-local`（Claude Code）移除。在 Codex 中若只想停用其 MCP，请在 `~/.codex/config.toml` 中添加 `[plugins."plumivox@plumivox-local".mcp_servers.plumivox]` 和 `enabled = false`；在 Claude Code 中用 `claude plugin disable plumivox@plumivox-local` 停用插件。
 
 ## 初始设置
 
-1. `plumivox.exe --setup` 注册账号（设置名称，以及不带 `@` 的 X 用户名）。`--set-default-account <name>` 只更改默认账号。
-2. `plumivox --login [--account NAME]` 打开该账号专用的 Chrome。手动登录，然后关闭它。不想用命令时，AI 会调用 `login_account` 打开同一个窗口；登录并关闭窗口后，请告诉 AI。
-3. `plumivox --setup --check` 在不使用 Chrome 和网络的情况下检查本地设置。然后让 AI 调用 `list_accounts` 和 `check_session`。
+以下命令适用于 Windows 的 Setup 版本，请在 PowerShell 中运行。它不在 PATH 中，因此本 README 中写作 `plumivox --…` 的地方也请使用同一完整路径。macOS 上请使用 `"$pluginRoot/dist/plumivox"`（见设置指南）。
+
+1. `& "$env:LOCALAPPDATA\PlumivoxApp\current\plumivox.exe" --setup` 注册账号（设置名称，以及不带 `@` 的 X 用户名）。`--set-default-account <name>` 只更改默认账号。
+2. `& "$env:LOCALAPPDATA\PlumivoxApp\current\plumivox.exe" --login [--account NAME]` 打开该账号专用的 Chrome。手动登录，然后关闭它（macOS 上请用 Cmd+Q 退出）。不想用命令时，AI 会调用 `login_account` 打开同一个窗口；登录并关闭窗口后，请告诉 AI。
+3. `& "$env:LOCALAPPDATA\PlumivoxApp\current\plumivox.exe" --setup --check` 在不使用 Chrome 和网络的情况下检查本地设置。然后让 AI 调用 `list_accounts` 和 `check_session`。
 
 请参阅[设置指南](docs/setup.md)和[账号配置](docs/configuration.md)。
 

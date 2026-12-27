@@ -575,9 +575,10 @@ fn verify_private_console() -> Result<()> {
 #[test]
 #[ignore = "Dedicated subprocess fixture, invoked explicitly by the setup suite"]
 fn terminal_fixture() -> Result<()> {
-    if std::env::var_os("PLUMIVOX_WINDOWS_TERMINAL_FIXTURE").is_none() {
-        return Ok(());
-    }
+    assert!(
+        std::env::var_os("PLUMIVOX_WINDOWS_TERMINAL_FIXTURE").is_some(),
+        "PLUMIVOX_WINDOWS_TERMINAL_FIXTURE is not set; this fixture is started by the setup suite"
+    );
     let request: Value = serde_json::from_reader(std::io::stdin())?;
     // 結果は親が受ける元のpipe（標準出力）へ返す。
     let output_handle = unsafe { GetStdHandle((-11i32) as u32) };
@@ -1012,7 +1013,7 @@ pub async fn run(suite: &mut Suite) -> Result<()> {
             let output = out["output"].as_str().context("Missing wizard output")?;
             assert_no_removed_prompts(output)?;
             ensure!(
-                output.contains("plumivox --login --account main"),
+                output.contains("--login --account main"),
                 "Login guidance was not shown: {output}"
             );
             let doc = document(&settings)?;
@@ -1049,7 +1050,7 @@ pub async fn run(suite: &mut Suite) -> Result<()> {
             ensure!(
                 again["code"] == 1
                     && output.contains("SETTINGS_EXISTS")
-                    && output.contains("plumivox --login --account main"),
+                    && output.contains("--login --account main"),
                 "The existing account was not refused with a re-login hint: {output}"
             );
             ensure!(fs::read(&settings)? == before);
@@ -1152,7 +1153,7 @@ pub async fn run(suite: &mut Suite) -> Result<()> {
         let output = out["output"].as_str().context("Missing output")?;
         ensure!(
             out["code"] == 0
-                && output.contains("plumivox --login --account main")
+                && output.contains("--login --account main")
                 && !output.contains("としてログインしました"),
             "--no-login did not skip the login: {output}"
         );

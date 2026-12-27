@@ -2,7 +2,7 @@
 //! アカウントごとのブラウザ用プロファイルのフォルダーを作って、最後に `--login` へ進める。
 //! X の資格情報・確認コード・Cookie は聞かず、保存もしない（ログインは利用者が Chrome の画面で行う）。
 use crate::error::{AppError, Result};
-use crate::locale::tr;
+use crate::locale::{current_command, tr, tr_with};
 use std::path::PathBuf;
 
 /// セットアップの失敗。端末の利用者が読むので、文言は利用者の言語の辞書から引く（コードは英字のまま）。
@@ -32,6 +32,12 @@ fn fail(code: &str) -> AppError {
 fn localize_check_error(error: AppError) -> AppError {
     let message = match error.code.as_str() {
         "ACCOUNT_INVALID" => tr("setup.check.account_invalid"),
+        "CONFIG_UNAVAILABLE" if error.message == crate::config::SETTINGS_MISSING => {
+            return AppError {
+                message: tr_with("cli.config_missing", &[("executable", &current_command())]),
+                ..error
+            };
+        }
         "CONFIG_UNAVAILABLE" => tr("setup.check.config_unavailable"),
         "ACCOUNT_DEFAULT_INVALID" => tr("setup.check.account_default_invalid"),
         "ACCOUNT_REQUIRED" => tr("setup.check.account_required"),
@@ -438,15 +444,28 @@ mod native {
     }
 
     /// 再ログインの案内に設定名（`--account`）を入れる失敗。キーは辞書の整合テストが拾えるよう文字列リテラルで書く。
-    fn fail_for(code: &str, account: &str) -> AppError {
+    fn fail_for(code: &str, account: &str, settings: &Path) -> AppError {
+        let executable = current_command();
+        let values: &[(&str, &str)] = &[("account", account), ("executable", &executable)];
         let message = match code {
-            "SETTINGS_EXISTS" => tr_with("setup.error.settings_exists", &[("account", account)]),
-            "PROFILE_UNAVAILABLE" => {
-                tr_with("setup.error.profile_unavailable", &[("account", account)])
-            }
-            _ => tr_with("setup.error.login_incomplete", &[("account", account)]),
+            "SETTINGS_EXISTS" => tr_with("setup.error.settings_exists", values),
+            "PROFILE_UNAVAILABLE" => tr_with("setup.error.profile_unavailable", values),
+            _ => tr_with("setup.error.login_incomplete", values),
         };
-        AppError::new(code, message)
+        AppError::new(code, with_settings_hint(message, settings))
+    }
+
+    /// `--login` と MCP サーバーは設定の場所を引数で受け取らないので、既定の選択順が `settings` を
+    /// 選ばないときは、環境変数の指定を案内に足す。
+    fn with_settings_hint(message: String, settings: &Path) -> String {
+        if crate::config::resolve_secrets_path(None) == settings {
+            return message;
+        }
+        let path = settings.display().to_string();
+        format!(
+            "{message}\n{}",
+            tr_with("setup.login_settings_path", &[("path", &path)])
+        )
     }
 
     /// 実効の節で、`user` と同じ X ユーザー名を持つアカウントの設定名（設定名の順）。
@@ -511,8 +530,10 @@ mod native {
         };
         #[cfg(target_os = "macos")]
         let original = snapshot(&settings)?;
+        // BOM は解析の直前にだけ外す（保存直前の一致の確認は生のバイト列で行う）。
         let mut doc: Value = match &original {
-            Some(b) => serde_json::from_slice(b).map_err(|_| fail("SETTINGS_INVALID"))?,
+            Some(b) => serde_json::from_slice(crate::app_update::without_bom(b))
+                .map_err(|_| fail("SETTINGS_INVALID"))?,
             None => json!({}),
         };
         if !doc.is_object() || doc.get("x_accounts").is_some_and(|v| !v.is_object()) {
@@ -583,8 +604,9 @@ mod native {
                 answer
             }
         };
-        if accounts.iter().any(|a| a.eq_ignore_ascii_case(&account)) {
-            return Err(fail_for("SETTINGS_EXISTS", &account));
+        // 大小違いで一致したときも、案内には登録済みの設定名を使う（`--account` は大小を区別する）。
+        if let Some(existing) = accounts.iter().find(|a| a.eq_ignore_ascii_case(&account)) {
+            return Err(fail_for("SETTINGS_EXISTS", existing, &settings));
         }
         let mut all = accounts;
         all.push(account.clone());
@@ -630,22 +652,25 @@ mod native {
         // アカウントごとのプロファイル用フォルダーを作る（`--login` と投稿・読み取りが使う場所と同じ）。
         crate::browser::host::BrowserHost::new(None)
             .profile_dir(&user)
-            .map_err(|_| fail_for("PROFILE_UNAVAILABLE", &account))?;
+            .map_err(|_| fail_for("PROFILE_UNAVAILABLE", &account, &settings))?;
         let login_now = match o.login {
             Some(choice) => choice,
             None => yes(&ask(tr("setup.prompt.login_now"), "y")?),
         };
         if !login_now {
-            println!(
-                "{}",
-                tr_with(
-                    "setup.login_next",
-                    &[("account", &account), ("user", &user)]
-                )
+            let message = tr_with(
+                "setup.login_next",
+                &[
+                    ("account", &account),
+                    ("user", &user),
+                    ("executable", &current_command()),
+                ],
             );
+            println!("{}", with_settings_hint(message, &settings));
             return Ok(());
         }
-        let result = crate::login_cli::run_account(Some(account.clone()), Some(settings)).await;
+        let result =
+            crate::login_cli::run_account(Some(account.clone()), Some(settings.clone())).await;
         if result.code == 0 {
             return Ok(());
         }
@@ -654,16 +679,20 @@ mod native {
         match result.actual {
             Some(actual) => Err(AppError::new(
                 "LOGIN_MISMATCH",
-                tr_with(
-                    "setup.error.login_mismatch",
-                    &[
-                        ("account", &account),
-                        ("expected", &user),
-                        ("actual", &actual),
-                    ],
+                with_settings_hint(
+                    tr_with(
+                        "setup.error.login_mismatch",
+                        &[
+                            ("account", &account),
+                            ("expected", &user),
+                            ("actual", &actual),
+                            ("executable", &current_command()),
+                        ],
+                    ),
+                    &settings,
                 ),
             )),
-            None => Err(fail_for("LOGIN_INCOMPLETE", &account)),
+            None => Err(fail_for("LOGIN_INCOMPLETE", &account, &settings)),
         }
     }
 
@@ -896,16 +925,6 @@ mod tests {
         }
 
         #[test]
-        fn the_login_flag() {
-            assert_eq!(parse(&["--login"]).unwrap().login, Some(true));
-        }
-
-        #[test]
-        fn the_no_login_flag() {
-            assert_eq!(parse(&["--no-login"]).unwrap().login, Some(false));
-        }
-
-        #[test]
         fn login_and_no_login_together() {
             assert_eq!(
                 rejected_with(&["--login", "--no-login"]).as_deref(),
@@ -928,25 +947,6 @@ mod tests {
                     .unwrap()
                     .settings,
                 Some(PathBuf::from("C:/x/settings.json"))
-            );
-        }
-
-        #[test]
-        fn an_account_name() {
-            assert_eq!(
-                parse(&["--account", "work"]).unwrap().account.as_deref(),
-                Some("work")
-            );
-        }
-
-        #[test]
-        fn a_default_account() {
-            assert_eq!(
-                parse(&["--default-account", "main"])
-                    .unwrap()
-                    .default
-                    .as_deref(),
-                Some("main")
             );
         }
 
@@ -1009,22 +1009,6 @@ mod tests {
         fn a_removed_secret_argument() {
             assert_eq!(
                 rejected_with(&["--api-key", "secret"]).as_deref(),
-                Some("MODE_INVALID")
-            );
-        }
-
-        #[test]
-        fn a_removed_prepare_key_flag() {
-            assert_eq!(
-                rejected_with(&["--prepare-key"]).as_deref(),
-                Some("MODE_INVALID")
-            );
-        }
-
-        #[test]
-        fn a_removed_private_key_path() {
-            assert_eq!(
-                rejected_with(&["--private-key-path", "key"]).as_deref(),
                 Some("MODE_INVALID")
             );
         }

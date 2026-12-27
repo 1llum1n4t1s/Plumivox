@@ -65,7 +65,7 @@ macOSでは`"$pluginRoot/dist/plumivox" --setup --set-default-account blog_posti
 
 ## 2. Xにログインする
 
-`--setup`の最後で`y`と答えるか`--login`を付けた場合、続けて始まります。後から行うときは、次のコマンドを実行します。複数のアカウントがあって既定が無いときは`--account 設定名`を付けます。
+`--setup`の最後で`y`と答えるか`--login`を付けた場合、続けて始まります。後から行うときは、次のコマンドを実行します。`--setup`で`--settings-path`に既定と違う場所を指定した場合は、`--login`を実行する前に環境変数`PLUMIVOX_SECRETS_FILE`へ同じパスを設定してください。MCPサーバー（Claude Code・Codexの登録）にも同じ環境変数が必要です（`--login`とMCPは設定の場所を引数で受け取りません）。複数のアカウントがあって既定が無いときは`--account 設定名`を付けます。
 
 ```powershell
 & (Join-Path $pluginRoot 'dist/plumivox.exe') --login --account main
@@ -76,7 +76,7 @@ macOSでは`"$pluginRoot/dist/plumivox" --login --account main`を使います�
 コマンドを使いたくないときは、AIに頼めます。AIが`check_session`で未ログインを知ると、MCPツール`login_account`で同じChromeの窓を開き、利用者に伝えます。利用者が窓でログインして閉じたことをAIへ伝えると、AIが`check_session`で確かめます。`login_account`は窓を開くだけで、Xのユーザー名・パスワード・2FAの入力は代行も保存もしません。窓が開いている間は、ほかの操作が`BROWSER_PROFILE_IN_USE`になります。
 
 1. 普通のChrome（そのアカウント専用のプロファイル。ポートもCDPも付けない）が開き、Xのログイン画面を表示します。
-2. 利用者が、Chromeの画面でユーザー名・パスワード・2FAを入力してログインし、終わったらChromeの窓を閉じます。Plumivoxはこの間、ブラウザに一切接続せず、窓が閉じられるまで待ちます（時間制限なし。Ctrl+Cで待つのをやめられ、Chromeは閉じません）。
+2. 利用者が、Chromeの画面でユーザー名・パスワード・2FAを入力してログインし、終わったらChromeの窓を閉じます（macOSは窓を閉じてもChromeが終わらないので、Cmd+Qで終了します）。Plumivoxはこの間、ブラウザに一切接続せず、窓が閉じられるまで待ちます（時間制限なし。Ctrl+Cで待つのをやめられ、Chromeは閉じません）。
 3. 窓が閉じたら、画面なしで1回だけ、ログイン中のアカウントが設定の`user_name`と同じかを確かめ、同じなら「ログインしました」と表示します。ログイン状態は、専用プロファイルに残ります。
 
 そのプロファイルを別のChromeが使っているときは、そのChromeを閉じてから実行し直してください。
@@ -118,7 +118,7 @@ macOSでは`"$pluginRoot/dist/plumivox" --setup --check`を使います。確認
 | `BROWSER_UNAVAILABLE` | Google Chromeを入れる。別のブラウザ（Edge・Braveなど）は使えない |
 | `SESSION_REQUIRED` | AIに`login_account`で窓を開いてもらい（または`plumivox --login --account 設定名`）、Chromeの画面からログインし直す |
 | `ACCOUNT_MISMATCH` | プロファイルが別のXアカウントでログインしている。Chromeの画面でログアウトして、設定のユーザーでログインし直す（`login_account`または`--login`）。または設定の`user_name`を直す |
-| `BROWSER_PROFILE_IN_USE` | ログインで開いたChromeの画面（`--login`または`login_account`）が残っている。そのウィンドウを閉じてやり直す |
+| `BROWSER_PROFILE_IN_USE` | ログインで開いたChromeの画面（`--login`または`login_account`）が残っている。そのウィンドウを閉じて（macOSはCmd+QでChromeを終了して）やり直す |
 | `BROWSER_BUSY` | 同じアカウントの別の操作が使用中。少し待ってやり直す |
 | `BROWSER_UNEXPECTED_SCREEN` | Xの画面が想定と違う。AIが`browser_snapshot`・`browser_action`で邪魔なものを閉じて、続行できる（[想定外の画面で止まったとき](configuration.md#想定外の画面で止まったときbrowser_snapshotbrowser_action)） |
 | `RATE_LIMITED` | Xのレート制限。自動では再試行しない。時間をおく |

@@ -4,7 +4,8 @@
 //! Plumivox の登録・解除の手順（`mcp get` → 必要なときだけ `mcp remove` → `mcp add`）を確かめるために使う。
 //! - 名前（実行ファイル名の幹）で `claude` / `codex` を演じ分ける。
 //! - 呼び出しの引数を `<PLUMIVOX_CLI_STUB_DIR>/calls.jsonl` に1行ずつ記録する。
-//! - MCP の登録を `<dir>/<tool>-mcp.json` で模倣する（`mcp get/add/remove`）。
+//! - MCP の登録を `<dir>/<tool>-mcp.json` で模倣する（`mcp get/add/remove`）。`mcp get` の出力は本物の形式にし、
+//!   codex は `--json` と `"enabled": false`（無効な登録）に対応する。呼び出し時の作業フォルダーも記録する。
 //! - `<dir>/faults.json` で遅延・失敗を注入する（例: `{"claude":{"add_delay_ms":5000,"fail":["remove"]}}`）。
 //!   遅延は記録の後、登録の前に入れる（フックの3秒の打ち切りで止められた add は登録を残さない）。
 //! - `PLUMIVOX_CLI_STUB_DIR` が無ければ何もせず失敗する（誤って本物の環境で動かないようにする）。
@@ -33,6 +34,7 @@ fn record(dir: &Path, tool: &str, args: &[String]) {
     let line = json!({
         "tool": tool,
         "args": args,
+        "cwd": std::env::current_dir().ok(),
         "pid": std::process::id(),
         "at_ms": SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
     });
@@ -71,6 +73,54 @@ fn split_scope(tool: &str, args: &[String]) -> Option<Vec<String>> {
     }
 }
 
+/// `mcp get`。claude は利用者単位の `Scope:` の行を持つ形式、codex は本物と同じ形式（無効な登録は
+/// 理由の行だけ。`--json` は有効・無効のどちらも指し先を返す）。
+fn get(tool: &str, registry: &Value, name: &str, as_json: bool, fail: bool) -> i32 {
+    if fail {
+        return 1;
+    }
+    let Some(entry) = registry.get(name) else {
+        if tool == "codex" {
+            eprintln!("Error: No MCP server named '{name}' found.");
+        } else {
+            eprintln!("No MCP server found with name: {name}");
+        }
+        return 1;
+    };
+    let enabled = entry["enabled"].as_bool().unwrap_or(true);
+    let command = entry["command"].as_str().unwrap_or_default();
+    let entry_args = entry["args"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    if as_json {
+        let value = json!({
+            "name": name,
+            "enabled": enabled,
+            "disabled_reason": null,
+            "transport": {"type": "stdio", "command": command, "args": entry["args"], "env": null, "env_vars": [], "cwd": null},
+        });
+        println!("{}", serde_json::to_string_pretty(&value).unwrap());
+    } else if tool == "codex" && !enabled {
+        println!("{name} (disabled)");
+    } else if tool == "codex" {
+        println!(
+            "{name}\n  enabled: true\n  transport: stdio\n  command: {command}\n  args: {entry_args}"
+        );
+    } else {
+        println!(
+            "{name}:\n  Scope: User config (available in all your projects)\n  Type: stdio\n  Command: {command}\n  Args: {entry_args}"
+        );
+    }
+    0
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(dir) = std::env::var_os("PLUMIVOX_CLI_STUB_DIR").map(PathBuf::from) else {
@@ -103,29 +153,9 @@ fn main() {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["mcp", "get", name] => {
-            if fail("get") {
-                1
-            } else if let Some(entry) = registry.get(*name) {
-                let entry_args = entry["args"]
-                    .as_array()
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    })
-                    .unwrap_or_default();
-                println!(
-                    "{name}:\n  Scope: User config\n  Type: stdio\n  Command: {}\n  Args: {entry_args}",
-                    entry["command"].as_str().unwrap_or_default()
-                );
-                0
-            } else {
-                eprintln!("No MCP server found with name: {name}");
-                1
-            }
+        ["mcp", "get", name] => get(&tool, &registry, name, false, fail("get")),
+        ["mcp", "get", name, "--json"] if tool == "codex" => {
+            get(&tool, &registry, name, true, fail("get"))
         }
         ["mcp", "add", ..] => {
             let Some(rest) = split_scope(&tool, &args[2..]) else {

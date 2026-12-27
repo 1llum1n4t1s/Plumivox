@@ -13,12 +13,15 @@ Windows x64 또는 Apple Silicon Mac, Google Chrome, 그리고 Claude Code 또�
 - **Windows:** [PlumivoxApp-win-Setup.exe](https://plumivox-updates.kagayoi.com/velopack/PlumivoxApp-win-Setup.exe)(서명됨, 사용자 단위)를 실행합니다. `%LOCALAPPDATA%\PlumivoxApp\current\plumivox.exe`에 설치되고, PATH에 있는 `claude`와 `codex` CLI에 MCP 서버 `plumivox`(`--stdio`)를 등록합니다. 업데이트는 로그온 시 적용되며 Plumivox가 실행 중일 때는 적용되지 않습니다(`app-update\app-update.json`의 `{"auto_update": false}`로 끌 수 있습니다). 제거는 설정 > 앱에서 하며, 설정과 프로필은 남습니다.
 - **macOS:** `codex plugin marketplace add https://github.com/1llum1n4t1s/Plumivox.git --ref main`을 실행한 다음 `codex plugin add plumivox@plumivox-local`을 실행합니다. 업데이트는 `codex plugin marketplace upgrade plumivox-local`로 합니다.
 - **Toolport:** Toolport가 이미 Plumivox를 제공하고 있으면 Setup은 직접 등록을 건너뜁니다(`mcp_registration`: `auto`, `direct`, `off`). 그렇지 않으면 stdio 서버(`--stdio`, 타임아웃 300000 ms)를 직접 추가하세요.
+- **이전 플러그인 버전 제거(Windows Setup):** 이전 플러그인이 아직 사용 중이라는 경고가 나오면 `codex plugin remove plumivox@plumivox-local`(Codex) 또는 `claude plugin uninstall plumivox@plumivox-local`(Claude Code)으로 제거하세요. Codex에서 MCP만 끄려면 `~/.codex/config.toml`에 `[plugins."plumivox@plumivox-local".mcp_servers.plumivox]`와 `enabled = false`를 추가하고, Claude Code에서는 `claude plugin disable plumivox@plumivox-local`로 플러그인을 비활성화하세요.
 
 ## 초기 설정
 
-1. `plumivox.exe --setup`으로 계정을 등록합니다(설정 이름과 `@`를 뺀 X 사용자 이름). `--set-default-account <name>`은 기본 계정만 바꿉니다.
-2. `plumivox --login [--account NAME]`은 해당 계정 전용 Chrome을 엽니다. 직접 로그인한 다음 닫으세요. 명령을 쓰고 싶지 않다면 AI가 `login_account`로 같은 창을 엽니다. 로그인하고 창을 닫았다면 AI에게 알려 주세요.
-3. `plumivox --setup --check`는 Chrome이나 네트워크 없이 로컬 설정을 확인합니다. 그런 다음 AI에게 `list_accounts`와 `check_session`을 호출하게 하세요.
+아래 명령은 Windows Setup 버전을 PowerShell에서 실행하는 방식입니다. PATH에 없으므로 이 README에서 `plumivox --…`로 적은 곳도 같은 전체 경로를 사용하세요. macOS에서는 `"$pluginRoot/dist/plumivox"`를 사용합니다(설정 가이드 참고).
+
+1. `& "$env:LOCALAPPDATA\PlumivoxApp\current\plumivox.exe" --setup`으로 계정을 등록합니다(설정 이름과 `@`를 뺀 X 사용자 이름). `--set-default-account <name>`은 기본 계정만 바꿉니다.
+2. `& "$env:LOCALAPPDATA\PlumivoxApp\current\plumivox.exe" --login [--account NAME]`은 해당 계정 전용 Chrome을 엽니다. 직접 로그인한 다음 닫으세요(macOS에서는 Cmd+Q로 종료). 명령을 쓰고 싶지 않다면 AI가 `login_account`로 같은 창을 엽니다. 로그인하고 창을 닫았다면 AI에게 알려 주세요.
+3. `& "$env:LOCALAPPDATA\PlumivoxApp\current\plumivox.exe" --setup --check`는 Chrome이나 네트워크 없이 로컬 설정을 확인합니다. 그런 다음 AI에게 `list_accounts`와 `check_session`을 호출하게 하세요.
 
 [설정 가이드](docs/setup.md)와 [계정 구성](docs/configuration.md)을 참조하세요.
 

@@ -62,7 +62,7 @@ Plumivox は設定ファイルの `x_accounts` 以下にある各アカウント
 
 Plumivoxは、Xのパスワード・認証コード・Cookieを保存せず、読みません。ログインは、`plumivox --login`またはAIが呼ぶMCPツール`login_account`で開いたChromeの画面で、利用者が手で行います。ログイン状態は、専用プロファイルのChromeだけが持ちます。そのプロファイルのフォルダーは、Xのログインと同等の秘密として扱い、開く・コピーする・共有するなどはしないでください。対応するブラウザはGoogle Chromeだけです。
 
-通常の投稿・読み取りは、画面なし（ウィンドウを出さない）のChromeを裏で起動し、終わると閉じます。同じアカウントのプロファイルを使う操作は、1つずつ順番に行います。待ちきれない場合は`BROWSER_BUSY`になります。ログインのために開いたChromeのウィンドウ（`--login`・`login_account`）が残っている間は、その画面ありのChromeが同じプロファイルを使うため、投稿・読み取りは`BROWSER_PROFILE_IN_USE`になります。ウィンドウを閉じてからやり直してください。
+通常の投稿・読み取りは、画面なし（ウィンドウを出さない）のChromeを裏で起動し、終わると閉じます。同じアカウントのプロファイルを使う操作は、1つずつ順番に行います。待ちきれない場合は`BROWSER_BUSY`になります。ログインのために開いたChromeのウィンドウ（`--login`・`login_account`）が残っている間は、その画面ありのChromeが同じプロファイルを使うため、投稿・読み取りは`BROWSER_PROFILE_IN_USE`になります。ウィンドウを閉じて（macOSはCmd+QでChromeを終了して）からやり直してください。
 
 状態ルートの`browser`フォルダーは、WindowsのSetup版では導入時に作ります。
 
@@ -81,7 +81,7 @@ WindowsのSetup版は、データフォルダーの子`%LOCALAPPDATA%\Kagayoi\Pl
 
 | ファイル | 内容 |
 | --- | --- |
-| `app-update.json` | `auto_update`（既定`true`。`false`で確認・取得・適用を止める）と、前回の確認・失敗の時刻（UNIX秒）。壊れた値は項目ごとに既定へ戻す |
+| `app-update.json` | `auto_update`（既定`true`。`false`で確認・取得・適用を止める）と、前回の確認・失敗の時刻（UNIX秒）、任意の`mcp_registration`（`auto`既定・`direct`・`off`。不正値は`auto`扱い。[MCPの登録](agents/mcp-registration.md)）。壊れた値は項目ごとに既定へ戻す |
 | `app-update.log` | 確認・取得・適用・登録の結果の短い記録（64KiBを超えると作り直す） |
 | `setup-registration.json` | 登録した実行ファイル・版・登録を済ませたCLI（`claude`・`codex`）・ログオン時の適用の登録の有無 |
 | `app-update.lock`・`setup-registration.lock` | 複数のPlumivoxが同時に確認・登録しないための排他 |

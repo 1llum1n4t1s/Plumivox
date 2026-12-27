@@ -271,17 +271,44 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_slow_command_times_out_and_its_tree_is_stopped() {
-        // ping で約5秒待つ子を、1秒で子孫ごと止める。
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0,
+            System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+        };
+
+        // cmd の子（このテストから見て孫）の powershell が自分の ID を書いてから、期限より長く眠る。
+        let pid_file =
+            std::env::temp_dir().join(format!("plumivox-process-tree-{}", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+        let mut command = cmd("powershell.exe -NoProfile -NonInteractive -Command \
+             [IO.File]::WriteAllLines($env:PLUMIVOX_TEST_PID_FILE, [string[]]$PID); Start-Sleep 30");
+        command.env("PLUMIVOX_TEST_PID_FILE", &pid_file);
         let started = Instant::now();
-        assert_eq!(
-            run(
-                cmd("ping -n 6 127.0.0.1 >nul"),
-                Duration::from_secs(1),
-                1024
-            ),
-            Err(RunError::Timeout)
-        );
-        assert!(started.elapsed() < Duration::from_secs(4));
+        let runner = thread::spawn(move || run(command, Duration::from_secs(8), 1024));
+
+        // 生きているうちにハンドルを開き、ID の使い回しに左右されないようにする。
+        let pid: u32 = loop {
+            let text = std::fs::read_to_string(&pid_file).unwrap_or_default();
+            if text.ends_with('\n') {
+                break text.trim().parse().unwrap();
+            }
+            assert!(
+                !runner.is_finished(),
+                "the grandchild never reported its ID"
+            );
+            thread::sleep(Duration::from_millis(25));
+        };
+        // SAFETY: 待つだけの権限で開き、得たハンドルは OwnedHandle が閉じる。
+        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        assert!(!raw.is_null(), "cannot open the grandchild");
+        let grandchild = unsafe { OwnedHandle::from_raw_handle(raw) };
+
+        assert_eq!(runner.join().unwrap(), Err(RunError::Timeout));
+        assert!(started.elapsed() < Duration::from_secs(20));
+        let waited = unsafe { WaitForSingleObject(grandchild.as_raw_handle(), 5_000) };
+        let _ = std::fs::remove_file(&pid_file);
+        assert_eq!(waited, WAIT_OBJECT_0, "the grandchild is still running");
     }
 
     #[cfg(windows)]
