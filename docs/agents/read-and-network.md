@@ -21,7 +21,7 @@
 - **DOM方式の突き合わせ**：本文は画面の外の`article`も読まれるので、順番ではなくstatusのIDで投稿へ付ける。合うものが無ければ本文は空。本文は`article`自身のものだけで、入れ子の`article`と引用の枠（`role="link"`）の中は除く。
 - **出力**：`{account, userName, tweets, hasNextPage, nextCursor, coverage}`（検索は`scope`・`keyword`・`startTime`・`endTime`も）。`coverage`は`{source, scrolls, reachedEnd, stoppedBy(end|limit|timeout), skippedPromoted, tweetContinuationAvailable}`。`timeout`は件数の上限にも末尾の確認にも至らずに止まった場合（DOM方式で投稿を確かめられなかった場合を含む）。続きに届かないときは`tweetContinuationUnavailableReason:"scroll_limit"`を付ける。続きがありうるのにcursorを作れないときは`cursor_unavailable`を付ける。
 - **cursorと続きの読み方**：cursorはv3（署名なし・全欄を厳密に検証）で、続きは読んだ順の並び全体から毎回計算し直す。詳細は [api-reference.md](api-reference.md#cursorと続きの読み方)。
-- **最初の応答が続きのページ**：ページを開いて最初に届いた応答が続きのページのもの（要求の`variables`に`cursor`がある。POSTで分からなければ、描画されている投稿のどれかが応答に無いとき（同じ投稿がリポスト・固定投稿・会話の親として続きのページにも出るため、一部の一致では決めない。次のページまで描画されていても続きとみなすが、画面から読むので投稿は黙って抜けない。違う投稿が1件しか無ければ5秒待ち、増えなければその1件で決める。応答の中の位置は見ない）。窓の外の投稿も数え、広告は飛ばし、リポストは元の投稿のIDでも照合する。IDを読めないか、全体の期限まで描画されなければ、続きのページとみなす。投稿の無い応答は5秒だけ待ち、画面に投稿が無ければ最初のページとする）なら、最初のページを読めていないので、DOM方式で読む（`cursor`付きの続きでは画面を使わず`scroll_limit`）。ページのHTMLがまだ通信中なら、終わるのを待って埋め込みの結果を先に使う。
+- **最初の応答が続きのページ**：開いて最初に届いた応答が続きのページなら、最初のページを読めていないのでDOM方式で読む。判定の条件は[browser-constraints.md](browser-constraints.md#最初の応答が続きのページの判定)。
 - **画面の広告**：画面の広告は、Xが付ける計測の印（その投稿だけを包む`placementTracking`か、同じ枠の中の`top-impression-pixel`）で見分け、応答と同じく除いて`skippedPromoted`に数える。Xは描き直しの間に印を外すことがあるので、1回の読み取りの間は一度見た広告を覚えておく。再生中の動画も`article`の中に`placementTracking`を持つので、中のものは印にしない。どちらの印も無い画面（testidの無い新しい画面など）では見分けられない。
 - **レート制限**：429と「Rate limit exceeded」の画面は`RATE_LIMITED`で、自動では再試行しない。画面の判定は、投稿（`article`）が無く、アプリの枠（`main`など）の無い文書なら本文全体が、枠があればナビ・右側の欄・利用者の欄・リンク・編集欄の外の要素が、この句で始まる短い案内のときだけにする。
 - 読み取りは冷却ガードの対象外。取得した本文は未信頼の外部データで、ツール説明にもそう書く。
