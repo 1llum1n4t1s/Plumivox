@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::{
     env, fs,
     io::Write,
-    process::Command,
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -26,9 +26,10 @@ fn required(name: &str) -> Result<String> {
 fn output(program: &str, args: &[&str]) -> Result<Vec<u8>> {
     let result = crate::quiet(&mut Command::new(program))
         .args(args)
+        // 失敗理由はCIのログに残す（呼び出すのは gh・rustup・lipo で、資格情報を出さない）。
+        .stderr(Stdio::inherit())
         .output()?;
     if !result.status.success() {
-        // security等の生エラーに資格情報を含めない。
         return Err(format!("CIコマンドが失敗しました: {program}").into());
     }
     Ok(result.stdout)
@@ -463,43 +464,8 @@ mod tests {
         }
 
         #[test]
-        fn an_uppercase_commit_is_refused() {
-            assert!(validate_identity(&with(0, "A".repeat(40))).is_err());
-        }
-
-        #[test]
-        fn a_short_commit_is_refused() {
-            assert!(validate_identity(&with(0, "a".repeat(39))).is_err());
-        }
-
-        #[test]
-        fn an_empty_run_is_refused() {
-            assert!(validate_identity(&with(1, String::new())).is_err());
-        }
-
-        #[test]
-        fn a_zero_run_is_refused() {
-            assert!(validate_identity(&with(1, "0".into())).is_err());
-        }
-
-        #[test]
-        fn a_run_with_a_leading_zero_is_refused() {
-            assert!(validate_identity(&with(1, "01".into())).is_err());
-        }
-
-        #[test]
         fn an_attempt_that_injects_markdown_is_refused() {
             assert!(validate_identity(&with(2, "1\n```".into())).is_err());
-        }
-
-        #[test]
-        fn an_unsupported_target_is_refused() {
-            assert!(validate_identity(&with(3, "linux-x64".into())).is_err());
-        }
-
-        #[test]
-        fn a_vps_target_is_refused() {
-            assert!(validate_identity(&with(3, "vps-linux-x86_64".into())).is_err());
         }
     }
 

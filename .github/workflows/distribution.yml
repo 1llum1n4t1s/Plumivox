@@ -260,29 +260,17 @@ jobs:
                       return Err("Configure R2 repository variables and secrets".into());
                   }
               }
-              let exact = env::var("CHECKOUT_MODE").as_deref() == Ok("exact");
-              let reference = if exact {
-                  let sha = env::var("CHECKOUT_SHA")?;
-                  if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-                      return Err("Invalid checkout SHA".into());
-                  }
-                  sha
-              } else {
-                  let branch = env::var("DEFAULT_BRANCH")?;
-                  if branch.is_empty() { return Err("Missing default branch".into()); }
-                  let reference = format!("refs/heads/{branch}");
-                  run(&["check-ref-format", &reference])?;
-                  reference
-              };
+              let sha = env::var("CHECKOUT_SHA")?;
+              if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                  return Err("Invalid checkout SHA".into());
+              }
               run(&["init", "."])?;
               run(&["remote", "add", "origin", "https://github.com/1llum1n4t1s/Plumivox.git"])?;
-              run(&["fetch", "--no-tags", "--depth=1", "origin", &reference])?;
+              run(&["fetch", "--no-tags", "--depth=1", "origin", &sha])?;
               run(&["checkout", "--detach", "FETCH_HEAD"])?;
-              if exact {
-                  let head = Command::new("git").args(["rev-parse", "HEAD"]).output()?;
-                  if !head.status.success() || String::from_utf8(head.stdout)?.trim() != reference {
-                      return Err("Checkout SHA mismatch".into());
-                  }
+              let head = Command::new("git").args(["rev-parse", "HEAD"]).output()?;
+              if !head.status.success() || String::from_utf8(head.stdout)?.trim() != sha {
+                  return Err("Checkout SHA mismatch".into());
               }
               Ok(())
           }
@@ -290,7 +278,6 @@ jobs:
         name: Check out trusted workflow source
         shell: rustup run stable ./plumivox-ci-bootstrap.exe {0}
         env:
-          CHECKOUT_MODE: exact
           CHECKOUT_SHA: ${{ github.sha }}
           CHECK_R2: 'true'
           PLUMIVOX_R2_ACCOUNT_ID: ${{ vars.PLUMIVOX_R2_ACCOUNT_ID }}

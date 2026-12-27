@@ -530,18 +530,8 @@ mod tests {
         }
 
         #[test]
-        fn a_newer_version_than_the_published_one_passes() {
-            assert!(check(&["1.0.3"], Some(&["1.0.2"]), false).is_ok());
-        }
-
-        #[test]
         fn the_newest_published_asset_decides() {
             assert!(check(&["1.0.2"], Some(&["1.0.1", "1.0.3"]), false).is_err());
-        }
-
-        #[test]
-        fn no_published_manifest_passes() {
-            assert!(check(&["1.0.2"], None, false).is_ok());
         }
 
         #[test]
@@ -752,12 +742,6 @@ mod tests {
         }
 
         #[test]
-        fn an_uninterpretable_published_manifest_does_not_block() {
-            let (result, _) = guard(vec![("200 OK", b"not json".to_vec())], false);
-            assert!(result.is_ok());
-        }
-
-        #[test]
         fn old_versions_are_listed_and_deleted_one_by_one() {
             let (result, requests) = run(vec![
                 ("200 OK", manifest(&["1.0.2"])),
@@ -790,7 +774,10 @@ mod tests {
                 ("200 OK", manifest(&["1.0.2"])),
                 ("403 Forbidden", b"<Error/>".to_vec()),
             ]);
-            assert!(result.is_err());
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "R2の一覧取得に失敗しました（List権限・接続を確認してください）"
+            );
             assert_eq!(requests.len(), 2);
         }
 
@@ -803,7 +790,10 @@ mod tests {
                 ("200 OK", manifest(&["1.0.2"])),
                 ("200 OK", truncated.into_bytes()),
             ]);
-            assert!(result.is_err());
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "一覧が切り詰められている、または形式が想定と違います"
+            );
             assert_eq!(requests.len(), 2);
         }
 

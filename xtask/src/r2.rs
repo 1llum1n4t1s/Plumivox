@@ -126,6 +126,25 @@ fn quote(value: &str) -> Result<String> {
         value.replace('\\', "\\\\").replace('"', "\\\"")
     ))
 }
+/// 時間をおけば成功し得る失敗（curl の接続・転送失敗と HTTP 5xx）。`velopack-publish` が再試行の判定に使う。
+#[derive(Debug)]
+pub(crate) struct Transient(&'static str);
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Transient {}
+
+/// 想定外の status の失敗。5xx だけを再試行できる失敗にする。
+fn status_failure(code: u16, message: &'static str) -> Box<dyn std::error::Error> {
+    if code >= 500 {
+        Box::new(Transient(message))
+    } else {
+        message.into()
+    }
+}
+
 pub(crate) struct Store {
     endpoint: String,
     user: String,
@@ -178,7 +197,7 @@ impl Store {
     }
     /// `--fail` を付けずに1回の要求を行い、HTTP status と本文（`limit` まで）を返す。
     /// 412（条件付き PUT の既存）や 404（未作成）を呼び出し側で区別するために使う。資格情報は
-    /// [`Self::request`] と同じく curl の設定（標準入力）だけで渡し、argv・ログへ出さない。
+    /// curl の設定（標準入力）だけで渡し、argv・ログへ出さない。
     fn exchange(&self, key: &str, extra: &str, limit: usize) -> Result<(u16, Vec<u8>)> {
         let config = format!(
             "url = {}\nuser = {}\n{extra}",
@@ -196,153 +215,6 @@ impl Store {
             "--config",
             "-",
             "--silent",
-            "--proto",
-            protocol,
-            "--noproxy",
-            "*",
-            "--aws-sigv4",
-            "aws:amz:auto:s3",
-            "--connect-timeout",
-            "20",
-            "--max-time",
-            "300",
-            "--write-out",
-            "\n%{http_code}",
-        ]))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| "curlを起動できません（AWS SigV4対応curlが必要です）")?;
-        let write_result = child.stdin.take().unwrap().write_all(config.as_bytes());
-        if write_result.is_err() {
-            let _ = child.kill();
-            child.wait().map_err(|_| "R2転送プロセスを回収できません")?;
-            return Err("R2転送設定を渡せません".into());
-        }
-        let mut bytes = Vec::new();
-        let read_result = child
-            .stdout
-            .take()
-            .unwrap()
-            .take(limit as u64 + 5)
-            .read_to_end(&mut bytes);
-        if read_result.is_err() || bytes.len() > limit + 4 {
-            let _ = child.kill();
-            child.wait().map_err(|_| "R2転送プロセスを回収できません")?;
-            return Err(if read_result.is_err() {
-                "R2応答を読み取れません"
-            } else {
-                "R2応答がサイズ上限を超えています"
-            }
-            .into());
-        }
-        let status = child
-            .wait()
-            .map_err(|_| "R2転送プロセスの完了を確認できません")?;
-        if !status.success() || bytes.len() < 4 || bytes[bytes.len() - 4] != b'\n' {
-            return Err("R2転送失敗（接続を確認してください）".into());
-        }
-        let code = std::str::from_utf8(&bytes[bytes.len() - 3..])
-            .ok()
-            .and_then(|text| text.parse::<u16>().ok())
-            .ok_or("R2応答のstatusを読み取れません")?;
-        bytes.truncate(bytes.len() - 4);
-        Ok((code, bytes))
-    }
-
-    /// ファイルを1つ置く。`CreateOnly` で既存なら 412 を返す（呼び出し側が内容を照合する）。
-    /// 成功（200・201・204）と 412 以外は失敗にする。
-    pub(crate) fn put_object(
-        &self,
-        key: &str,
-        path: &Path,
-        mode: PutMode,
-        content_type: &str,
-        cache_control: &str,
-    ) -> Result<u16> {
-        let mut extra = format!(
-            "upload-file = {}\nheader = {}\nheader = {}\n",
-            quote(path.to_str().ok_or("成果物パスがUTF-8ではありません")?)?,
-            quote(&format!("Content-Type: {content_type}"))?,
-            quote(&format!("Cache-Control: {cache_control}"))?
-        );
-        if mode == PutMode::CreateOnly {
-            extra.push_str("header = \"If-None-Match: *\"\n");
-        }
-        match self.exchange(key, &extra, MAX_MANIFEST)?.0 {
-            code @ (200 | 201 | 204) => Ok(code),
-            412 if mode == PutMode::CreateOnly => Ok(412),
-            _ => Err("R2への保存に失敗しました（認証・権限・接続を確認してください）".into()),
-        }
-    }
-
-    /// オブジェクトを取得する。無ければ None（404）。それ以外の失敗は Err。
-    pub(crate) fn get_object(&self, key: &str, limit: usize) -> Result<Option<Vec<u8>>> {
-        match self.exchange(key, "", limit)? {
-            (200, body) => Ok(Some(body)),
-            (404, _) => Ok(None),
-            _ => Err("R2からの取得に失敗しました（認証・権限・接続を確認してください）".into()),
-        }
-    }
-
-    /// `prefix` 配下の一覧（S3 ListObjectsV2 の XML）を取得する。切り詰め・形式の判定は呼び出し側が行う。
-    /// 問い合わせはキー名の昇順に並べ、値は事前にエンコードして、SigV4 の正規化と一致させる。
-    pub(crate) fn list_objects(&self, prefix: &str) -> Result<String> {
-        let query = format!("?list-type=2&prefix={}", prefix.replace('/', "%2F"));
-        match self.exchange(&query, "", MAX_LISTING)? {
-            (200, body) => Ok(String::from_utf8(body)?),
-            _ => Err("R2の一覧取得に失敗しました（List権限・接続を確認してください）".into()),
-        }
-    }
-
-    /// オブジェクトを1つ削除する。成功（200・204）以外は失敗にする。
-    pub(crate) fn delete_object(&self, key: &str) -> Result {
-        match self.exchange(key, "request = \"DELETE\"\n", 4096)?.0 {
-            200 | 204 => Ok(()),
-            _ => Err("R2からの削除に失敗しました（Delete権限・接続を確認してください）".into()),
-        }
-    }
-
-    fn request(
-        &self,
-        key: &str,
-        upload: Option<&Path>,
-        body: Option<&[u8]>,
-        limit: usize,
-    ) -> Result<Vec<u8>> {
-        let mut config = format!(
-            "url = {}\nuser = {}\n",
-            quote(&format!("{}{key}", self.endpoint))?,
-            quote(&self.user)?
-        );
-        if let Some(path) = upload {
-            config.push_str(&format!(
-                "upload-file = {}\n",
-                quote(path.to_str().ok_or("成果物パスがUTF-8ではありません")?)?
-            ));
-        }
-        if let Some(body) = body {
-            config.push_str(&format!(
-                "request = \"PUT\"\ndata-binary = {}\n",
-                quote(std::str::from_utf8(body)?)?
-            ));
-        }
-        if upload.is_some() || body.is_some() {
-            config.push_str("header = \"If-None-Match: *\"\n");
-        }
-        let protocol = if cfg!(test) && self.endpoint.starts_with("http://127.0.0.1:") {
-            "=http"
-        } else {
-            "=https"
-        };
-        // 子プロセスのコンソール窓を出さない（CREATE_NO_WINDOW。xtask共通の quiet 経由）。
-        let mut child = crate::quiet(Command::new("curl").args([
-            "-q",
-            "--config",
-            "-",
-            "--silent",
-            "--fail",
             "--proto",
             protocol,
             "--noproxy",
@@ -389,12 +261,108 @@ impl Store {
         let status = child
             .wait()
             .map_err(|_| "R2転送プロセスの完了を確認できません")?;
-        let success =
-            bytes.len() >= 4 && matches!(&bytes[bytes.len() - 4..], b"\n200" | b"\n201" | b"\n204");
-        if !status.success() || !success {
-            return Err("R2転送失敗（認証・権限・接続・objectの存在を確認してください）".into());
+        if !status.success() || bytes.len() < 4 || bytes[bytes.len() - 4] != b'\n' {
+            return Err(Transient("R2転送失敗（接続を確認してください）").into());
         }
-        let bytes = bytes[..bytes.len() - 4].to_vec();
+        let code = std::str::from_utf8(&bytes[bytes.len() - 3..])
+            .ok()
+            .and_then(|text| text.parse::<u16>().ok())
+            .ok_or("R2応答のstatusを読み取れません")?;
+        bytes.truncate(bytes.len() - 4);
+        Ok((code, bytes))
+    }
+
+    /// ファイルを1つ置く。`CreateOnly` で既存なら 412 を返す（呼び出し側が内容を照合する）。
+    /// 成功（200・201・204）と 412 以外は失敗にする。
+    pub(crate) fn put_object(
+        &self,
+        key: &str,
+        path: &Path,
+        mode: PutMode,
+        content_type: &str,
+        cache_control: &str,
+    ) -> Result<u16> {
+        let mut extra = format!(
+            "upload-file = {}\nheader = {}\nheader = {}\n",
+            quote(path.to_str().ok_or("成果物パスがUTF-8ではありません")?)?,
+            quote(&format!("Content-Type: {content_type}"))?,
+            quote(&format!("Cache-Control: {cache_control}"))?
+        );
+        if mode == PutMode::CreateOnly {
+            extra.push_str("header = \"If-None-Match: *\"\n");
+        }
+        match self.exchange(key, &extra, MAX_MANIFEST)?.0 {
+            code @ (200 | 201 | 204) => Ok(code),
+            412 if mode == PutMode::CreateOnly => Ok(412),
+            code => Err(status_failure(
+                code,
+                "R2への保存に失敗しました（認証・権限・接続を確認してください）",
+            )),
+        }
+    }
+
+    /// オブジェクトを取得する。無ければ None（404）。それ以外の失敗は Err。
+    pub(crate) fn get_object(&self, key: &str, limit: usize) -> Result<Option<Vec<u8>>> {
+        match self.exchange(key, "", limit)? {
+            (200, body) => Ok(Some(body)),
+            (404, _) => Ok(None),
+            (code, _) => Err(status_failure(
+                code,
+                "R2からの取得に失敗しました（認証・権限・接続を確認してください）",
+            )),
+        }
+    }
+
+    /// `prefix` 配下の一覧（S3 ListObjectsV2 の XML）を取得する。切り詰め・形式の判定は呼び出し側が行う。
+    /// 問い合わせはキー名の昇順に並べ、値は事前にエンコードして、SigV4 の正規化と一致させる。
+    pub(crate) fn list_objects(&self, prefix: &str) -> Result<String> {
+        let query = format!("?list-type=2&prefix={}", prefix.replace('/', "%2F"));
+        match self.exchange(&query, "", MAX_LISTING)? {
+            (200, body) => Ok(String::from_utf8(body)?),
+            _ => Err("R2の一覧取得に失敗しました（List権限・接続を確認してください）".into()),
+        }
+    }
+
+    /// オブジェクトを1つ削除する。成功（200・204）以外は失敗にする。
+    pub(crate) fn delete_object(&self, key: &str) -> Result {
+        match self.exchange(key, "request = \"DELETE\"\n", 4096)?.0 {
+            200 | 204 => Ok(()),
+            _ => Err("R2からの削除に失敗しました（Delete権限・接続を確認してください）".into()),
+        }
+    }
+
+    /// CI 成果物用の要求。200・201・204 以外は失敗にする。書き込み（`upload`・`body`）は新規作成のみ。
+    fn request(
+        &self,
+        key: &str,
+        upload: Option<&Path>,
+        body: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        let mut extra = String::new();
+        if let Some(path) = upload {
+            extra.push_str(&format!(
+                "upload-file = {}\n",
+                quote(path.to_str().ok_or("成果物パスがUTF-8ではありません")?)?
+            ));
+        }
+        if let Some(body) = body {
+            extra.push_str(&format!(
+                "request = \"PUT\"\ndata-binary = {}\n",
+                quote(std::str::from_utf8(body)?)?
+            ));
+        }
+        if upload.is_some() || body.is_some() {
+            extra.push_str("header = \"If-None-Match: *\"\n");
+        }
+        // 上限が小さい要求でも失敗の status を読めるように、エラー本文の分の余裕を持って受ける。
+        let (code, bytes) = self.exchange(key, &extra, limit.max(MAX_MANIFEST))?;
+        if !matches!(code, 200 | 201 | 204) {
+            return Err(format!(
+                "R2転送失敗（認証・権限・接続・objectの存在を確認してください）（HTTP {code}）"
+            )
+            .into());
+        }
         if bytes.len() > limit {
             return Err("R2応答がサイズ上限を超えています".into());
         }
@@ -964,30 +932,46 @@ pub(crate) mod tests {
         };
         (id, serde_json::to_vec(&m).unwrap(), files)
     }
+    /// 偽サーバーの終了の合図。テストの対象が終わった後の `join` だけが送る。
+    const STOP: &[u8] = b"STOP\r\n\r\n";
+
+    pub(crate) struct Server {
+        address: std::net::SocketAddr,
+        expected: usize,
+        handle: thread::JoinHandle<Vec<Vec<u8>>>,
+    }
+    impl Server {
+        /// 受けた要求を返す。応答の数と要求の数が違えば（余分な要求を含む）失敗にする。
+        pub(crate) fn join(self) -> thread::Result<Vec<Vec<u8>>> {
+            // 接続は届いた順に受けるので、これより前の要求はすべて記録される。
+            // 接続できないのはサーバーのスレッドが panic した場合で、下の join が失敗になる。
+            let _ = std::net::TcpStream::connect(self.address)
+                .and_then(|mut socket| socket.write_all(STOP));
+            let requests = self.handle.join()?;
+            let text: Vec<_> = requests
+                .iter()
+                .map(|request| String::from_utf8_lossy(request))
+                .collect();
+            assert_eq!(
+                requests.len(),
+                self.expected,
+                "想定と違う数の要求: {text:?}"
+            );
+            Ok(requests)
+        }
+    }
+
     // 実curlを別プロセスで動かし、署名付き要求と実際の転送内容を確認する。
-    pub(crate) fn server(
-        responses: Vec<(&'static str, Vec<u8>)>,
-    ) -> (Store, thread::JoinHandle<Vec<Vec<u8>>>) {
+    pub(crate) fn server(responses: Vec<(&'static str, Vec<u8>)>) -> (Store, Server) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
+        let endpoint = format!("http://{address}/");
+        let expected = responses.len();
         let handle = thread::spawn(move || {
             let mut requests = Vec::new();
-            for (status, body) in responses {
-                let start = Instant::now();
-                let (mut socket, _) = loop {
-                    match listener.accept() {
-                        Ok(socket) => break socket,
-                        Err(e)
-                            if e.kind() == std::io::ErrorKind::WouldBlock
-                                && start.elapsed() < Duration::from_secs(10) =>
-                        {
-                            thread::sleep(Duration::from_millis(10))
-                        }
-                        Err(e) => panic!("fixture accept: {e}"),
-                    }
-                };
-                socket.set_nonblocking(false).unwrap();
+            let mut responses = responses.into_iter();
+            loop {
+                let (mut socket, _) = listener.accept().unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
@@ -1000,6 +984,11 @@ pub(crate) mod tests {
                         break;
                     }
                 }
+                if request == STOP {
+                    break;
+                }
+                // 想定外の要求にも応答して記録し、`join` で失敗にする。
+                let (status, body) = responses.next().unwrap_or(("400 Bad Request", Vec::new()));
                 let headers = String::from_utf8(request.clone()).unwrap().to_lowercase();
                 assert!(
                     headers.contains("authorization: aws4-hmac-sha256 credential=fake-access/")
@@ -1017,6 +1006,11 @@ pub(crate) mod tests {
                 let mut payload = vec![0; length];
                 socket.read_exact(&mut payload).unwrap();
                 request.extend(payload);
+                // 空の status は、要求を受け切ってから応答せずに切断する（転送失敗の再現）。
+                if status.is_empty() {
+                    requests.push(request);
+                    continue;
+                }
                 socket
                     .write_all(
                         format!(
@@ -1036,7 +1030,11 @@ pub(crate) mod tests {
                 endpoint,
                 user: "fake-access:fake-secret".into(),
             },
-            handle,
+            Server {
+                address,
+                expected,
+                handle,
+            },
         )
     }
     /// テスト用の一時ディレクトリ。破棄時に中身ごと削除する。
@@ -1342,7 +1340,11 @@ pub(crate) mod tests {
     #[test]
     fn corrupted_download_never_creates_output() {
         let (id, m, _) = fixture();
-        let (store, handle) = server(vec![("200 OK", m), ("200 OK", b"corruption".to_vec())]);
+        // 長さは同じで内容だけが違うので、SHA256の照合でしか拒否できない。
+        let (store, handle) = server(vec![
+            ("200 OK", m),
+            ("200 OK", b"native binary fixturE".to_vec()),
+        ]);
         let temporary = directory("corrupt");
         let output = temporary.join("new");
         assert_eq!(
@@ -1483,17 +1485,18 @@ pub(crate) mod tests {
             let (store, handle) = server(vec![("302 Found", vec![])]);
             assert_eq!(
                 error_text(store.request("manifest.json", None, None, MAX_MANIFEST)),
-                "R2転送失敗（認証・権限・接続・objectの存在を確認してください）"
+                "R2転送失敗（認証・権限・接続・objectの存在を確認してください）（HTTP 302）"
             );
             handle.join().unwrap();
         }
 
         #[test]
         fn a_missing_object_is_rejected() {
-            let (store, handle) = server(vec![("404 Not Found", vec![])]);
+            // エラー本文が上限より長くても、本文は出さず status の数字を伝える。
+            let (store, handle) = server(vec![("404 Not Found", b"secret detail".to_vec())]);
             assert_eq!(
-                error_text(store.request("manifest.json", None, None, MAX_MANIFEST)),
-                "R2転送失敗（認証・権限・接続・objectの存在を確認してください）"
+                error_text(store.request("manifest.json", None, None, 4)),
+                "R2転送失敗（認証・権限・接続・objectの存在を確認してください）（HTTP 404）"
             );
             handle.join().unwrap();
         }

@@ -12,4 +12,4 @@
 
 ## 依存更新の自動化
 
-`.github/dependabot.yml` はCargo依存とGitHub Actionsを週次で更新し、minor／patchをまとめ、majorは個別PRにする。`dependency-validation.yml` はDependabot PRまたは手動起動でWindows上で`cargo xtask`の`build-unsigned`・`check`・`test-e2e`（ビルド・構文確認・全E2E）を別々のjobで並列に実行する（同じrefの古い実行は新しい実行で打ち切る）。Cargoの更新PRはWindows・macOS双方の正式配布物の再生成が必要なため自動マージせず、配布物を含めて手動で統合する。
+`.github/dependabot.yml` はCargo依存とGitHub Actionsを週次で更新し、minor／patchをまとめ、majorは個別PRにする。`dependency-validation.yml` はDependabot PRまたは手動起動でWindows上で`cargo xtask`の`build-unsigned`・`check`・`test-e2e`（ビルド・構文確認・全E2E）を別々のjobで並列に実行する（同じrefの古い実行は新しい実行で打ち切る）。Cargoとrust-toolchainの更新PRはWindows・macOS双方の正式配布物の再生成（rust-toolchainは版を書いた文書の更新も）が必要なため自動マージせず、配布物を含めて手動で統合する。

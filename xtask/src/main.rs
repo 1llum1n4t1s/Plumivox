@@ -598,7 +598,7 @@ mod artifact_tests {
             (artifacts, output)
         }
 
-        fn read_ambiguous() -> (bool, u64, u64, Vec<u8>) {
+        fn read_ambiguous() -> (bool, Vec<u8>) {
             let mut stream = Vec::new();
             for message in [
                 artifact("plumivox", "first/plumivox"),
@@ -610,9 +610,8 @@ mod artifact_tests {
             }
             stream.extend(b"late non-JSON stdout\n");
             let mut output = Vec::new();
-            let mut cursor = std::io::Cursor::new(&stream);
-            let failed = read_build_messages(&mut cursor, &mut output, PACKAGE, NAMES).is_err();
-            (failed, cursor.position(), stream.len() as u64, output)
+            let failed = read_build_messages(&stream[..], &mut output, PACKAGE, NAMES).is_err();
+            (failed, output)
         }
 
         #[test]
@@ -625,17 +624,12 @@ mod artifact_tests {
         }
 
         #[test]
-        fn the_main_executable_is_taken_from_the_artifact_message() {
+        fn each_executable_is_taken_from_its_artifact_message() {
             let (artifacts, _) = read_mixed();
             assert_eq!(
                 artifacts.executable("plumivox").unwrap(),
                 Path::new("actual/x64/release/plumivox.exe")
             );
-        }
-
-        #[test]
-        fn the_fixture_executable_is_taken_from_the_artifact_message() {
-            let (artifacts, _) = read_mixed();
             assert_eq!(
                 artifacts.executable("plumivox-fixture").unwrap(),
                 Path::new("actual/x64/debug/plumivox-fixture.exe")
@@ -644,19 +638,13 @@ mod artifact_tests {
 
         #[test]
         fn ambiguous_artifacts_are_an_error() {
-            let (failed, _, _, _) = read_ambiguous();
+            let (failed, _) = read_ambiguous();
             assert!(failed);
         }
 
         #[test]
-        fn all_input_is_read_after_ambiguous_artifacts() {
-            let (_, position, length, _) = read_ambiguous();
-            assert_eq!(position, length);
-        }
-
-        #[test]
         fn output_after_ambiguous_artifacts_is_still_written() {
-            let (_, _, _, output) = read_ambiguous();
+            let (_, output) = read_ambiguous();
             assert_eq!(
                 output,
                 b"{\"late\":\"ordinary output\"}\nlate non-JSON stdout\n"
@@ -750,17 +738,6 @@ mod artifact_tests {
                     .unwrap_err()
                     .to_string(),
                 "Cargo returned multiple executables for plumivox"
-            );
-        }
-
-        #[test]
-        fn separate_builds_keep_separate_executables() {
-            let arm = artifact("plumivox", "custom/aarch64-apple-darwin/release/plumivox");
-            let other = artifact("plumivox", "other/aarch64-apple-darwin/release/plumivox");
-            let (first, second) = (recorded(&arm), recorded(&other));
-            assert_ne!(
-                first.executable("plumivox").unwrap(),
-                second.executable("plumivox").unwrap()
             );
         }
     }

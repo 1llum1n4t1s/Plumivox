@@ -27,7 +27,7 @@ GitHub Actionsの「Distribution」（`distribution.yml`）は、`main`のコミ
 - `windows`：Windows x64のビルド・署名・保存。Environment `release`（版タグ`v[0-9]*.[0-9]*.[0-9]*`限定、承認待ちなし）で実行し、署名用Secretsはこのjobの署名stepだけへ渡します。
 - `velopack`：`windows`と検証の成功後に、Environment `r2-velopack`（版タグ限定）でWindowsのSetupを梱包・署名して公開R2へ配信します（[Setup（Velopack）の配信](#setupvelopackの配信)）。
 
-`main`の手動起動で動くのは`unix`のmacOSだけで、非公開R2へ成果物を保存します（`guard`・`windows`・`velopack`は版タグ以外では動きません）。CIは固定Git URLから対象のcommit SHAを取得・照合し、各runnerでRust/Cargo 1.100.1を使って次を実行します。Node製Actionは使いません（Windowsの署名に使うSigiluneのactionはPowerShellのcomposite actionです）。
+`main`の手動起動で動くのは`unix`のmacOSだけで、非公開R2へ成果物を保存します（`guard`・`windows`・`velopack`は版タグ以外では動きません）。CIは固定Git URLから対象のcommit SHAを取得・照合し、各runnerでRust/Cargo 1.101.0を使って次を実行します。Node製Actionは使いません（Windowsの署名に使うSigiluneのactionはPowerShellのcomposite actionです）。
 
 1. 依存の固定取得、`cargo xtask check`、`cargo xtask test-e2e`（Windowsは`cargo xtask test-setup-velopack-e2e`も）。`verify-macos`・`verify-windows`・`verify-setup`のjobが、2のビルドと並行して1つずつ別のrunnerで実行する。
 2. fixture機能なしで準備用成果物を再ビルド。Windowsは続くstepでSigiluneが署名し、`cargo xtask ci-windows-verify-signature`が本人の署名・発行者・タイムスタンプを確認してから保存する（[コード署名](#windows配布物のコード署名)）。macOSはaarch64-apple-darwinを明示してビルドし、ARM64単独を確認。
@@ -48,7 +48,7 @@ CIのE2Eは偽Chromeを使い、本物のChromeにもx.comにも触れません�
 
 ## 検証して取得する
 
-開発端末にはRust/Cargo 1.100.1とcurl（AWS SigV4対応）が必要です。上の4変数をプロセスの環境変数へ設定します。値は秘密ストアから取り込み、シェル履歴に直接書かないでください。
+開発端末にはRust/Cargo 1.101.0とcurl（AWS SigV4対応）が必要です。上の4変数をプロセスの環境変数へ設定します。値は秘密ストアから取り込み、シェル履歴に直接書かないでください。
 
 成功したジョブのSummaryに表示されるコマンドの`<new-directory>`を新しい出力先に置き換えます。次はPowerShellの例です。`<commit>`は40桁の小文字SHA、`<run>`と`<attempt>`はその実行の正整数です。
 
@@ -105,11 +105,11 @@ WindowsのSetupは、上記の非公開成果物とは別の公開バケット`p
 
 `v<版>`タグ（Cargo.tomlの版と一致する、`main`の祖先の軽量タグ）のpushで、「Distribution」の`velopack` jobが起動します。ビルドは`windows`と並行して進め、署名と配信は`windows`・`verify-windows`・`verify-setup`の成功を`cargo xtask ci-wait-jobs`で待ってから行うため、どれかが失敗すると配信されません（`workflow_run`は既定ブランチのrefで動き、版タグ限定のEnvironmentに拒否されるため使いません）。公開済みの版を同じ`v<版>`で再実行すると、再梱包で内容が変わるため版付きの成果物の照合で失敗し、固定名と`releases.win.json`は変わりません。公開済みより**古い**版のタグでの再実行（古いrunのRe-runを含む）は、旧版の成果物が[旧版の清掃](#旧版の清掃)で消えていると版付きの照合で止まらないため、`velopack-publish`が最初のPUTより前に公開済みの`releases.win.json`の最大版と比べて拒否し、何も置きません。意図したロールバックだけ、版タグからの手動起動（`gh workflow run distribution.yml --ref v<版> -f allow_older=true`）で許可します（`velopack-publish --allow-older`）。公開済みの一覧が無い（初回配信、404）ときは通し、一覧を解釈できないときは新版での修復を妨げないよう警告つきで通します。一覧の取得が通信エラーなどで失敗したときは、古い版でないことを確かめられないため最初のPUTより前に中止します（`--allow-older`指定時は警告つきで進みます）。ジョブは次を順に行います。
 
-1. 固定Git URLから対象commitを取得・照合し、Rust 1.100.1とVelopack CLI（NuGetの最新安定版を解決して`dotnet tool install --global vpk --version <版>`で導入する。Cargo.tomlのvelopack crateの版と違えば`cargo xtask`が止まる。ローカルでも`cargo xtask`が同じ方法で入れ直す）を用意する。
+1. 固定Git URLから対象commitを取得・照合し、Rust 1.101.0とVelopack CLI（NuGetの最新安定版を解決して`dotnet tool install --global vpk --version <版>`で導入する。Cargo.tomlのvelopack crateの版と違えば`cargo xtask`が止まる。ローカルでも`cargo xtask`が同じ方法で入れ直す）を用意する。
 2. `cargo xtask ci-velopack-tag`でタグ（`GITHUB_REF_TYPE=tag`）名`v<版>`とCargo.tomlの版の一致を確かめる。`cargo xtask check`は`verify-windows`、`cargo xtask test-setup-velopack-e2e`（未署名のテスト用packIdで隔離E2E）は`verify-setup`が並行して実行する。
 3. 既定の機能だけで`plumivox.exe`をreleaseビルドし、`cargo xtask licenses`も済ませる。その後、`windows`・`verify-windows`・`verify-setup`の成功を待ち、31秒置く。
 4. 署名用Secretsを渡すstepでは**cargoを動かさず**、先にビルドしたxtaskを直接実行して`velopack-pack --sign --binary <plumivox.exe>`を行う（Sigiluneの署名テンプレートで全PEとSetupに署名し、Setupとnupkg内の全PEの署名者・Certumの発行者・タイムスタンプを検証する）。
-5. Sigiluneからサインアウトし、R2のSecretsだけを渡すstepで`velopack-publish`を実行する。版付きの成果物（nupkg・版付きSetup）は`If-None-Match: *`の新規作成のみで、既存なら内容を照合して違えば失敗する。固定名（`PlumivoxApp-win-Setup.exe`・`assets.win.json`・`RELEASES`）は置き換え、`releases.win.json`を最後に置く。置いた全オブジェクトを読み直してSHA256を照合する。
+5. Sigiluneからサインアウトし、R2のSecretsだけを渡すstepで`velopack-publish`を実行する。版付きの成果物（nupkg・版付きSetup）は`If-None-Match: *`の新規作成のみで、既存なら内容を照合して違えば失敗する。固定名（`PlumivoxApp-win-Setup.exe`・`assets.win.json`・`RELEASES`）は置き換え、`releases.win.json`を最後に置く。置いた全オブジェクトを読み直してSHA256を照合する。PUT・読み直しは、接続・転送の失敗とHTTP 5xxだけを短い間隔を空けて合計3回まで試す（4xxは試し直さない）。
 6. 配信の全工程に成功した後にだけ、旧版を清掃する（[旧版の清掃](#旧版の清掃)）。
 
 ### 旧版の清掃

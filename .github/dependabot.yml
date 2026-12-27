@@ -1,5 +1,5 @@
 # 更新方針: 毎週月曜09:00（日本時間）、minor/patchを集約、majorは個別PR。
-# Cargoは両OS配布物の更新が必要なため手動対応し、他のマージ可否は最新CIで判定します。
+# Cargoとrust-toolchainは両OS配布物と文書の更新が必要なため手動対応し、他のマージ可否は最新CIで判定します。
 version: 2
 updates:
 - package-ecosystem: rust-toolchain

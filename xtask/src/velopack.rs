@@ -20,7 +20,7 @@ mod prune;
 
 use crate::{
     Result, cargo_build, cargo_build_package, quiet,
-    r2::{MAX_FILE, PutMode, Store},
+    r2::{MAX_FILE, PutMode, Store, Transient},
     root,
 };
 use sha2::{Digest, Sha256};
@@ -28,6 +28,8 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command,
+    thread,
+    time::Duration,
 };
 
 /// 本番の packId（`Plumivox` は既存の `%LOCALAPPDATA%\Plumivox` と衝突するため使わない）。
@@ -195,6 +197,20 @@ impl PackOptions {
     }
 }
 
+/// `child` が `parent` 自身かその配下か。Windows はパスの大小文字と区切りを区別しないため、そろえて比べる。
+fn inside(child: &Path, parent: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let normalize = |path: &Path| path.to_string_lossy().replace('/', "\\").to_lowercase();
+        let (child, parent) = (normalize(child), normalize(parent));
+        child == parent || child.starts_with(&format!("{}\\", parent.trim_end_matches('\\')))
+    }
+    #[cfg(not(windows))]
+    {
+        child.starts_with(parent)
+    }
+}
+
 /// 作業フォルダーが、リンク（reparse point）を含まない既存の空フォルダーか。
 fn require_empty_plain_directory(work: &Path) -> Result {
     let metadata = fs::symlink_metadata(work)
@@ -217,8 +233,7 @@ fn require_empty_plain_directory(work: &Path) -> Result {
             return Err(format!("作業パスにリンクがあります: {}", ancestor.display()).into());
         }
     }
-    let repository = root();
-    if work.starts_with(&repository) {
+    if inside(work, &root()) {
         return Err("作業フォルダーはリポジトリの外にしてください".into());
     }
     Ok(())
@@ -726,6 +741,26 @@ fn publish(options: &PublishOptions) -> Result {
     Ok(())
 }
 
+/// 配信の PUT・読み直し1件あたりの試行回数と間隔。同じタグの再実行は再梱包で内容が変わるため、
+/// 一時的な失敗はこの実行の中で吸収する。
+const PUBLISH_ATTEMPTS: u32 = 3;
+const PUBLISH_RETRY_DELAY: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
+
+/// 接続・転送の失敗と 5xx（[`Transient`]）だけを再試行する。4xx（412 を含む）はそのまま返す。
+fn retry<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut attempt = 1;
+    loop {
+        match operation() {
+            Err(error) if attempt < PUBLISH_ATTEMPTS && error.is::<Transient>() => {
+                eprintln!("警告: 再試行します: {error}");
+                thread::sleep(PUBLISH_RETRY_DELAY);
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
 /// 計画どおりに置き、置いた内容を読み直して照合する。
 fn publish_uploads(store: &Store, directory: &Path, uploads: &[Upload]) -> Result {
     for upload in uploads {
@@ -740,11 +775,13 @@ fn publish_uploads(store: &Store, directory: &Path, uploads: &[Upload]) -> Resul
         } else {
             PutMode::Overwrite
         };
-        let status =
-            store.put_object(&key, &path, mode, upload.content_type, upload.cache_control)?;
+        // PUT が実は成功していて応答だけ失った場合、再試行は 412 になり、下の内容照合で成功になる。
+        let status = retry(|| {
+            store.put_object(&key, &path, mode, upload.content_type, upload.cache_control)
+        })?;
         // 版付きの既存オブジェクトは上書きせず、内容が同じなら成功（再実行）とし、違えば失敗にする。
-        let remote = store
-            .get_object(&key, local.len())?
+        // 手元より長い別内容も照合まで進めるため、取得の上限は手元の長さではなく MAX_FILE にする。
+        let remote = retry(|| store.get_object(&key, MAX_FILE))?
             .ok_or_else(|| format!("{key}を保存後に読み直せません"))?;
         if sha256_hex(&remote) != sha256_hex(&local) {
             return Err(if status == 412 {
@@ -790,7 +827,7 @@ fn e2e(args: &[String]) -> Result {
                 .as_nanos()
         )),
     };
-    if work.starts_with(root()) {
+    if inside(&work, &root()) {
         return Err("E2Eの出力先はリポジトリの外にしてください".into());
     }
     if work.exists() {
@@ -1390,6 +1427,22 @@ mod tests {
             fs::remove_dir(&directory).unwrap();
             assert_eq!(error, "作業フォルダーはリポジトリの外にしてください");
         }
+
+        #[cfg(windows)]
+        #[test]
+        fn a_folder_inside_the_repository_written_in_another_case_is_refused() {
+            let name = format!("velopack-dir-case-{}", std::process::id());
+            let directory = root().join("target").join(name);
+            fs::create_dir_all(&directory).unwrap();
+            let other = directory
+                .to_str()
+                .unwrap()
+                .to_uppercase()
+                .replace('\\', "/");
+            let error = refused(Path::new(&other));
+            fs::remove_dir(&directory).unwrap();
+            assert_eq!(error, "作業フォルダーはリポジトリの外にしてください");
+        }
     }
 
     mod order {
@@ -1462,15 +1515,6 @@ mod tests {
             let plan = plan(&names());
             let immutable: Vec<_> = plan.iter().map(|upload| upload.immutable).collect();
             assert_eq!(immutable, [true, true, false, false, false, false]);
-        }
-
-        #[test]
-        fn the_manifest_is_json_and_must_be_revalidated() {
-            let plan = plan(&names());
-            assert_eq!(
-                (plan[5].content_type, plan[5].cache_control),
-                ("application/json", "no-cache, must-revalidate")
-            );
         }
 
         #[test]
@@ -1596,8 +1640,9 @@ mod tests {
             (result, text, requests)
         }
 
-        fn fresh() -> (Result, Vec<String>, Vec<Vec<u8>>) {
-            publish_with(
+        #[test]
+        fn a_fresh_publish_creates_the_version_and_replaces_the_manifest() {
+            let (result, text, requests) = publish_with(
                 vec![
                     ("200 OK", vec![]),
                     ("200 OK", NUPKG.to_vec()),
@@ -1605,66 +1650,18 @@ mod tests {
                     ("200 OK", MANIFEST.to_vec()),
                 ],
                 false,
-            )
-        }
-
-        #[test]
-        fn a_fresh_publish_succeeds() {
-            let (result, _, _) = fresh();
-            assert!(result.is_ok());
-        }
-
-        #[test]
-        fn the_versioned_object_is_created_only_if_absent() {
-            let (_, text, _) = fresh();
-            assert_eq!(
-                (
-                    text[0].starts_with("put /velopack/plumivoxapp-1.0.15-full.nupkg "),
-                    text[0].contains("if-none-match: *"),
-                ),
-                (true, true)
             );
-        }
-
-        #[test]
-        fn the_versioned_object_is_cached_forever() {
-            let (_, text, _) = fresh();
+            assert!(result.is_ok(), "{result:?}");
+            // 版付きは無いときだけ作り、恒久キャッシュにして、直後に読み直す。
+            assert!(text[0].starts_with("put /velopack/plumivoxapp-1.0.15-full.nupkg "));
+            assert!(text[0].contains("if-none-match: *"));
             assert!(text[0].contains("cache-control: public, max-age=31536000, immutable"));
-        }
-
-        #[test]
-        fn the_versioned_object_is_read_back_right_after_it_is_put() {
-            let (_, text, _) = fresh();
             assert!(text[1].starts_with("get /velopack/plumivoxapp-1.0.15-full.nupkg "));
-        }
-
-        #[test]
-        fn the_manifest_is_replaced_without_a_condition() {
-            let (_, text, _) = fresh();
-            assert_eq!(
-                (
-                    text[2].starts_with("put /velopack/releases.win.json "),
-                    text[2].contains("if-none-match"),
-                ),
-                (true, false)
-            );
-        }
-
-        #[test]
-        fn the_manifest_is_json_and_must_be_revalidated() {
-            let (_, text, _) = fresh();
-            assert_eq!(
-                (
-                    text[2].contains("content-type: application/json"),
-                    text[2].contains("cache-control: no-cache, must-revalidate"),
-                ),
-                (true, true)
-            );
-        }
-
-        #[test]
-        fn the_manifest_body_is_sent_unchanged() {
-            let (_, _, requests) = fresh();
+            // 一覧は条件なしで置き換え、毎回の再検証を指示し、内容はそのまま送る。
+            assert!(text[2].starts_with("put /velopack/releases.win.json "));
+            assert!(!text[2].contains("if-none-match"));
+            assert!(text[2].contains("content-type: application/json"));
+            assert!(text[2].contains("cache-control: no-cache, must-revalidate"));
             assert!(requests[2].ends_with(MANIFEST));
         }
 
@@ -1684,7 +1681,7 @@ mod tests {
 
         #[test]
         fn an_existing_object_with_other_bytes_is_refused() {
-            let (result, _, _) = publish_with(
+            let (result, _, requests) = publish_with(
                 vec![
                     ("412 Precondition Failed", vec![]),
                     ("200 OK", b"other bytes".to_vec()),
@@ -1695,18 +1692,67 @@ mod tests {
                 result.unwrap_err().to_string(),
                 "velopack/PlumivoxApp-1.0.15-full.nupkgは既に別の内容で公開されています（上書きしません）"
             );
+            // 拒否した後は一覧を置かない。
+            assert_eq!(requests.len(), 2);
         }
 
         #[test]
-        fn the_manifest_is_not_put_after_a_refused_object() {
-            let (_, _, requests) = publish_with(
+        fn a_longer_existing_object_is_refused_as_other_bytes() {
+            let (result, _, _) = publish_with(
                 vec![
                     ("412 Precondition Failed", vec![]),
-                    ("200 OK", b"other bytes".to_vec()),
+                    ("200 OK", [NUPKG, b" and more"].concat()),
                 ],
                 false,
             );
-            assert_eq!(requests.len(), 2);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "velopack/PlumivoxApp-1.0.15-full.nupkgは既に別の内容で公開されています（上書きしません）"
+            );
+        }
+
+        #[test]
+        fn server_errors_are_retried() {
+            let (result, _, _) = publish_with(
+                vec![
+                    ("500 Internal Server Error", vec![]),
+                    ("200 OK", vec![]),
+                    ("503 Service Unavailable", vec![]),
+                    ("200 OK", MANIFEST.to_vec()),
+                ],
+                true,
+            );
+            // skip_nupkg なので対象は一覧だけ: PUT 500→200、読み直し 503→200。
+            assert!(result.is_ok(), "{result:?}");
+        }
+
+        #[test]
+        fn a_lost_put_response_followed_by_412_is_a_success_when_the_bytes_match() {
+            let (result, text, _) = publish_with(
+                vec![
+                    ("", vec![]),
+                    ("412 Precondition Failed", vec![]),
+                    ("200 OK", NUPKG.to_vec()),
+                    ("200 OK", vec![]),
+                    ("200 OK", MANIFEST.to_vec()),
+                ],
+                false,
+            );
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(text.len(), 5);
+        }
+
+        #[test]
+        fn a_server_error_is_tried_three_times_in_total() {
+            let failure = || ("500 Internal Server Error", vec![]);
+            let (result, text, _) = publish_with(vec![failure(), failure(), failure()], true);
+            assert_eq!((result.is_err(), text.len()), (true, 3));
+        }
+
+        #[test]
+        fn a_client_error_is_not_retried() {
+            let (result, text, _) = publish_with(vec![("403 Forbidden", vec![])], true);
+            assert_eq!((result.is_err(), text.len()), (true, 1));
         }
 
         #[test]
