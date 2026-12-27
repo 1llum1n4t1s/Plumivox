@@ -362,6 +362,12 @@ async fn answered(args: &[&str], env: &[(String, String)], input: &str) -> Resul
 async fn guidance_and_bom(suite: &Suite) -> Result<()> {
     let base = suite.output().join("guidance");
     fs::create_dir_all(base.join("home"))?;
+    // 本番と同じく、設定の置き場は本人だけが読める権限にする（他者が読めると ACL_UNSAFE になる）。
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700))?;
+    }
     let settings = base.join("settings.json");
     let target = settings.display().to_string();
     let state = base.join("state");
